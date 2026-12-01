@@ -33,7 +33,8 @@ from the caller (`TerrainBlocks`). Other crates depend on it, never the other wa
 | `RayHit` | `block`, `id`, `face`, `distance`. | `id` is never air. |
 
 Units: world positions are `[i32; 3]` in blocks; `ChunkPos` is in chunks; `LocalPos` is 0..32
-inside a chunk; a tile of level `k` is 32 cells of `cell_size(k)` = `2^k` blocks.
+inside a chunk; a tile of level `k` is 32 cells of `cell_extent(k)` blocks per axis: `2^k` wide, at most
+`MAX_VERTICAL_CELL` = 2 tall.
 
 ## Public API
 
@@ -90,8 +91,9 @@ pub fn generate_lod_chunk(seed: u32, tile: TilePos, blocks: &TerrainBlocks) -> C
 pub fn tile_layers(level: u8) -> RangeInclusive<i32>;    // layers that can hold terrain
 pub fn tile_layers_in(level: u8) -> RangeInclusive<i32>; // minus the uniform layers under the sea
 pub fn tile_layer_bound(level: u8) -> usize;             // mesh count per tile; 1 for level 0
-pub const fn cell_size(level: u8) -> i32;                // 2^level, level clamped to MAX_LOD_LEVEL
-pub const fn cell_extent(level: u8) -> [i32; 3];         // cell size per axis [x, y, z]; today [2^level; 3]
+pub const fn cell_size(level: u8) -> i32;                // 2^level (X and Z), level clamped to MAX_LOD_LEVEL
+pub const fn cell_extent(level: u8) -> [i32; 3];         // cell size per axis [x, y, z]: [2^level, min(2^level, MAX_VERTICAL_CELL), 2^level]
+pub const MAX_VERTICAL_CELL: i32;                        // 2 blocks; TilePos::height() = 32 * cell_extent[1]
 pub fn solid_chunk(block: BlockId) -> Chunk;
 pub fn build_tile_mesh_into(tile: &Chunk, below: &Chunk, textures: &FaceTextures, mesh: &mut ChunkMesh);
 pub fn skirt_quads(mesh: &ChunkMesh) -> usize;
@@ -116,7 +118,7 @@ impl BlockRegistry {
 }
 impl FaceTextures { pub fn from_layers(layers: Vec<[TextureLayer; Face::COUNT]>) -> Self; pub fn get(&self, block: BlockId, face: Face) -> TextureLayer; }
 ```
-- Tiles: a tile chunk holds **cells**, not blocks; the renderer scales its mesh by `cell_size`.
+- Tiles: a tile chunk holds **cells**, not blocks; the renderer scales its mesh by `cell_extent`.
   Tiles have no trees at any level.
 - Packed quads: `pack_quads` derives the `ChunkQuad`s from the vertices, in the quad order of
   `vertices` (so grouped by face, `face_quads` applies). Tests check, for chunk meshes and tile
@@ -193,15 +195,18 @@ stamps all logs, then all leaves, into air only, so neighbouring chunks agree wi
 top over the 32 x 32 columns, raised by `TREE_MAX_HEIGHT` (9) wherever a tree may stand in the
 36 x 36 area. Clamped to the world layers.
 
-**Level of detail** (`lod.rs`). A tile of level `k` is a `Chunk` of 32^3 cells of `2^k` blocks,
-fixed to the world grid. From level 1 up, a tile samples the landscape at its 33 x 33 cell
+**Level of detail** (`lod.rs`). A tile of level `k` is a `Chunk` of 32^3 cells of `cell_extent(k)` blocks (`2^k` wide, at most 2
+tall), fixed to the world grid: a tile is `32 * 2^k` blocks wide (`TilePos::extent`) and
+`32 * min(2^k, 2)` tall (`TilePos::height`), and `origin` uses both. From level 1 up, a tile samples the landscape at its 33 x 33 cell
 corners (one row kept for the next, so each corner is sampled once) and a cell column takes the
 mean of its 4 corners' ground and water level, rounded to the nearest block, and the biome of
-its lowest corner. Corners of level `k + 1` are corners of level `k`, so neighbouring levels
+its lowest corner; the height then rounds to the nearest 2-block cell, so the terraces of a far
+tile are 2 blocks at every level. Corners of level `k + 1` are corners of level `k`, so neighbouring levels
 share samples. Level 0 is the block itself. Cells are solid up to the top cell (nearest rounding, ties up), water between ground and top, the
 ground cell is the surface block, cells below follow the same layer rule. `MAX_LOD_LEVEL` = 4
-(cells of 16, tiles of 512 blocks). Level 1 needs `tile_layers` 0..=2, level 2 0..=1, levels 3
-and 4 just 0. A tile is meshed alone over a solid stand-in, so its sides become walls (skirts)
+(cells of 16 x 2 x 16, tiles of 512 x 64 x 512 blocks). Every level from 1 up needs
+`tile_layers` 0..=2 (`tile_layers_in` 1..=2, two meshes per tile). Measured quads of a crown
+layer: mean 269 (level 1), 456, 613, 622 (levels 2 to 4), at most 2,290. A tile is meshed alone over a solid stand-in, so its sides become walls (skirts)
 that close cracks between levels.
 
 **Mesher** (`mesh.rs`). For each face in `Face::ALL` order, for each of 32 slices, the visible

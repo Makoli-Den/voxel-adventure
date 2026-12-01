@@ -2,9 +2,11 @@
 //! horizon, made by the same generator and meshed by the same mesher.
 //!
 //! A tile of level `k` is an ordinary [`Chunk`] of 32 x 32 x 32 **cells**, each cell
-//! `2^k` blocks on a side, so it covers `32 * 2^k` blocks per axis. Level 0 is a chunk.
+//! `2^k` blocks wide but at most [`MAX_VERTICAL_CELL`] blocks tall ([`cell_extent`]), so it
+//! covers `32 * 2^k` blocks on X and Z and `32 * min(2^k, 2)` on Y. Level 0 is a chunk.
 //! Tiles are fixed to the world grid (tile `(x, y, z)` of level `k` starts at block
-//! `32 * 2^k * (x, y, z)`), never to the camera, so point sampling does not shimmer.
+//! `32 * (2^k * x, min(2^k, 2) * y, 2^k * z)`), never to the camera, so point sampling does
+//! not shimmer.
 //!
 //! The module holds the tile position ([`TilePos`]), the generator
 //! ([`generate_lod_chunk`]) and the two small helpers that mesh a tile alone with a solid
@@ -35,7 +37,12 @@ pub const MAX_LOD_LEVEL: u8 = 4;
 /// at the end of the `i32` range does not fit `i32`.
 const CHUNK_SIZE_I64: i64 = CHUNK_SIZE as i64;
 
-/// Edge length in blocks of one cell of a tile of `level`: `2^level`.
+/// The tallest a cell of a far tile may be, in blocks (decision 0019): terraces are then at most
+/// this high at every level. 2 keeps a far tile near the quads of a level-1 tile; 4 is the
+/// fallback if tiles cost too much.
+pub const MAX_VERTICAL_CELL: i32 = 2;
+
+/// Width in blocks of one cell of a tile of `level` on X and Z: `2^level`.
 ///
 /// A level above [`MAX_LOD_LEVEL`] counts as [`MAX_LOD_LEVEL`], so the function is total
 /// (a shift by 32 or more would overflow).
@@ -57,19 +64,26 @@ pub const fn cell_size(level: u8) -> i32 {
     1 << level
 }
 
-/// Size in blocks of one cell of a tile of `level` on each axis `[x, y, z]`. Today every axis
-/// is [`cell_size`]`(level)`; a renderer scales a tile mesh by this and never assumes the three
-/// are equal, so the vertical size can be capped later (decision 0019).
+/// Size in blocks of one cell of a tile of `level` on each axis `[x, y, z]`: [`cell_size`] on X
+/// and Z, and at most [`MAX_VERTICAL_CELL`] on Y. A renderer scales a tile mesh by this, axis
+/// by axis.
 ///
 /// # Example
 ///
 /// ```
 /// use vox_world::cell_extent;
 ///
-/// assert_eq!(cell_extent(3), [8, 8, 8]);
+/// assert_eq!(cell_extent(1), [2, 2, 2]);
+/// assert_eq!(cell_extent(3), [8, 2, 8]);
 /// ```
 pub const fn cell_extent(level: u8) -> [i32; 3] {
-    [cell_size(level); 3]
+    let wide = cell_size(level);
+    let tall = if wide < MAX_VERTICAL_CELL {
+        wide
+    } else {
+        MAX_VERTICAL_CELL
+    };
+    [wide, tall, wide]
 }
 
 /// Where a tile sits in the world: its level and its position in that level's own grid.
@@ -113,9 +127,14 @@ impl TilePos {
         Self::new(0, pos)
     }
 
-    /// Edge length of the tile in blocks: 32 cells of [`cell_size`] blocks each.
+    /// Edge length of the tile in blocks on X and Z: 32 cells of [`cell_size`] blocks each.
     pub const fn extent(self) -> i32 {
         CHUNK_SIZE_I32 * cell_size(self.level)
+    }
+
+    /// Height of the tile (one layer) in blocks on Y: 32 cells of [`cell_extent`]`[1]` blocks.
+    pub const fn height(self) -> i32 {
+        CHUNK_SIZE_I32 * cell_extent(self.level)[1]
     }
 
     /// World position of the tile's lowest corner in blocks. Saturates like
@@ -124,7 +143,7 @@ impl TilePos {
         let extent = self.extent();
         [
             self.pos.x.saturating_mul(extent),
-            self.pos.y.saturating_mul(extent),
+            self.pos.y.saturating_mul(self.height()),
             self.pos.z.saturating_mul(extent),
         ]
     }
@@ -136,21 +155,25 @@ const fn half_cell(cell: i32) -> i32 {
     cell / 2
 }
 
-/// The cell row (cell index along Y, in the level's grid) that holds the surface block at
-/// `height`: `height / 2^level` rounded to the nearest integer, a tie rounding up. As
-/// integer arithmetic that is `floor((height + 2^level / 2) / 2^level)`, which is also
-/// right for negative heights (`div_euclid` floors, so -3 at level 2 gives -1, not 0).
-/// At level 0 it is `height` itself.
-fn surface_cell(height: i32, level: u8) -> i32 {
-    let cell = cell_size(level);
+/// `height / cell` rounded to the nearest integer, a tie rounding up. As integer arithmetic
+/// that is `floor((height + cell / 2) / cell)`, which is also right for negative heights
+/// (`div_euclid` floors, so -3 with a cell of 4 gives -1, not 0). With a cell of 1 it is
+/// `height` itself.
+fn round_to_cell(height: i32, cell: i32) -> i32 {
     height.saturating_add(half_cell(cell)).div_euclid(cell)
+}
+
+/// The cell row (cell index along Y, in the level's grid) that holds the surface block at
+/// `height`: the height in cells of [`cell_extent`]`(level)[1]` blocks, rounded to nearest.
+fn surface_cell(height: i32, level: u8) -> i32 {
+    round_to_cell(height, cell_extent(level)[1])
 }
 
 /// The tile layers (tile `y` coordinates, inclusive) of level `level` that can hold terrain:
 /// from layer 0, whose bottom is below the lowest possible ground, to the layer of the highest
-/// possible ground cell ([`MAX_SURFACE`]). A level-1 tile is 64 blocks tall, so the mountains
-/// (up to block 160) need layers 0 to 2; at level 3 and 4 layer 0 holds everything. A tile
-/// of any level shows its terrain in these layers.
+/// possible ground cell ([`MAX_SURFACE`]). A tile of level 1 or more is 64 blocks tall (cells
+/// of 2 blocks), so the mountains (up to block 160) need layers 0 to 2 at every such level.
+/// A tile of any level shows its terrain in these layers.
 ///
 /// # Example
 ///
@@ -158,7 +181,7 @@ fn surface_cell(height: i32, level: u8) -> i32 {
 /// use vox_world::tile_layers;
 ///
 /// assert_eq!(tile_layers(1), 0..=2);
-/// assert_eq!(tile_layers(4), 0..=0);
+/// assert_eq!(tile_layers(4), 0..=2);
 /// ```
 pub fn tile_layers(level: u8) -> RangeInclusive<i32> {
     let top_cell = surface_cell(MAX_SURFACE, level);
@@ -181,9 +204,9 @@ pub fn tile_layers(level: u8) -> RangeInclusive<i32> {
 /// ```
 /// use vox_world::tile_layers_in;
 ///
-/// // Level 1 tiles are 64 blocks tall; the sea level (64) is the bottom of layer 1.
+/// // Tiles of level 1 or more are 64 blocks tall; the sea level (64) is the bottom of layer 1.
 /// assert_eq!(tile_layers_in(1), 1..=2);
-/// assert_eq!(tile_layers_in(4), 0..=0);
+/// assert_eq!(tile_layers_in(4), 1..=2);
 /// ```
 pub fn tile_layers_in(level: u8) -> RangeInclusive<i32> {
     let first = surface_cell(SEA_LEVEL, level).div_euclid(CHUNK_SIZE_I32);
@@ -199,7 +222,7 @@ pub fn tile_layers_in(level: u8) -> RangeInclusive<i32> {
 /// use vox_world::tile_layer_bound;
 ///
 /// assert_eq!(tile_layer_bound(0), 1);
-/// assert!(tile_layer_bound(1) >= tile_layer_bound(4));
+/// assert_eq!(tile_layer_bound(1), tile_layer_bound(4));
 /// ```
 pub fn tile_layer_bound(level: u8) -> usize {
     if level == 0 {
@@ -219,9 +242,9 @@ pub fn tile_layer_bound(level: u8) -> usize {
 /// the corners of level `k + 1` are corners of level `k`, so levels share samples. The ground
 /// height and the water level are averaged and rounded to the nearest block; the biome is that
 /// of the lowest corner. Level 0 is the column's own block. With `g` the ground height and `t`
-/// the top (the water surface where the column has water, else `g`), the cells are solid up to and including row `surface_cell(t)` (see
-/// that function: `t / 2^level` rounded to nearest, ties up, floor-based for negative
-/// heights). Which block a solid cell holds follows the full-detail column:
+/// the top (the water surface where the column has water, else `g`), the cells are solid up to
+/// and including row `surface_cell(t)` (see that function: `t` in cells of [`cell_extent`]`[1]`
+/// blocks, rounded to nearest, ties up, floor-based for negative heights). Which block a solid cell holds follows the full-detail column:
 ///
 /// - the cells between the ground cell (`surface_cell(g)`) and the top cell are water,
 ///   the top cell included;
@@ -270,10 +293,10 @@ pub fn tile_layer_bound(level: u8) -> usize {
 pub fn generate_lod_chunk(seed: u32, tile: TilePos, blocks: &TerrainBlocks) -> Chunk {
     let mut chunk = Chunk::new();
     let level = tile.level();
-    let cell = cell_size(level);
+    let [cell, cell_height, _] = cell_extent(level);
     let [origin_x, _, origin_z] = tile.origin();
     let base_row = i64::from(tile.pos().y) * CHUNK_SIZE_I64;
-    let floor_row = i64::from(WORLD_FLOOR_Y).div_euclid(i64::from(cell));
+    let floor_row = i64::from(WORLD_FLOOR_Y).div_euclid(i64::from(cell_height));
     // One block more than the tile, for the far corners of the last cells.
     let last = tile.extent();
     let landscape = Landscape::for_area(
@@ -303,7 +326,7 @@ pub fn generate_lod_chunk(seed: u32, tile: TilePos, blocks: &TerrainBlocks) -> C
                 ground_row: i64::from(surface_cell(info.ground, level)),
                 floor_row,
                 ground: info.ground,
-                cell,
+                cell_height,
                 layers: Layers::of(&info, blocks),
                 water: blocks.water,
             };
@@ -415,8 +438,8 @@ struct CellColumn {
     floor_row: i64,
     /// Ground height in blocks, sampled at the column's centre.
     ground: i32,
-    /// Cell size in blocks.
-    cell: i32,
+    /// Cell height in blocks.
+    cell_height: i32,
     /// The blocks of the column's layers.
     layers: Layers,
     /// The water block.
@@ -452,7 +475,7 @@ fn cell_block(row: i64, column: &CellColumn, bedrock: BlockId) -> BlockId {
     if row == column.ground_row {
         return column.layers.surface;
     }
-    let cell = i64::from(column.cell);
+    let cell = i64::from(column.cell_height);
     let highest_block = row * cell + (cell - 1);
     // At most one below the ground: a cell under the ground cell is never the surface.
     let sampled = highest_block.min(i64::from(column.ground) - 1);
@@ -584,22 +607,39 @@ mod tests {
     }
 
     #[test]
-    fn cell_extent_is_the_cell_size_on_every_axis() {
-        for level in [0, 1, MAX_LOD_LEVEL, u8::MAX] {
-            assert_eq!(cell_extent(level), [cell_size(level); 3]);
+    fn cell_extent_caps_the_vertical_cell() {
+        assert_eq!(cell_extent(0), [1, 1, 1]);
+        assert_eq!(cell_extent(1), [2, 2, 2]);
+        assert_eq!(cell_extent(2), [4, MAX_VERTICAL_CELL, 4]);
+        for level in [3, MAX_LOD_LEVEL, u8::MAX] {
+            let wide = cell_size(level);
+            assert_eq!(cell_extent(level), [wide, MAX_VERTICAL_CELL, wide]);
+        }
+    }
+
+    #[test]
+    fn no_cell_is_taller_than_the_cap_or_wider_than_it_is_tall() {
+        for level in 0..=MAX_LOD_LEVEL {
+            let [wide, tall, deep] = cell_extent(level);
+            assert!(tall <= MAX_VERTICAL_CELL && tall <= wide);
+            assert_eq!(wide, deep);
         }
     }
 
     #[test]
     fn tile_origin_and_extent_follow_the_level() {
+        // Level 2: cells of 4 blocks wide and 2 tall, so a tile is 128 wide and 64 tall.
         let tile = TilePos::new(2, ChunkPos::new(1, -1, 3));
         assert_eq!(tile.extent(), 128);
-        assert_eq!(tile.origin(), [128, -128, 384]);
+        assert_eq!(tile.height(), 64);
+        assert_eq!(tile.origin(), [128, -64, 384]);
         assert_eq!(
             TilePos::chunk(ChunkPos::new(1, 2, 3)).origin(),
             [32, 64, 96]
         );
         assert_eq!(TilePos::new(4, ChunkPos::ORIGIN).extent(), 512);
+        assert_eq!(TilePos::new(4, ChunkPos::ORIGIN).height(), 64);
+        assert_eq!(TilePos::chunk(ChunkPos::ORIGIN).height(), 32);
     }
 
     #[test]
@@ -612,38 +652,43 @@ mod tests {
     fn surface_cell_rounds_to_nearest_with_ties_up() {
         // Hand-computed: level 2 has cells of 4, so heights 8..=9 are row 2, 10..=13 row 3.
         for (height, row) in [(8, 2), (9, 2), (10, 3), (11, 3), (12, 3), (13, 3), (14, 4)] {
-            assert_eq!(surface_cell(height, 2), row, "height {height}");
+            assert_eq!(round_to_cell(height, 4), row, "height {height}");
         }
-        // Level 1: cells of 2, ties (odd heights) round up.
+        // Cells of 2: ties (odd heights) round up.
         for (height, row) in [(8, 4), (9, 5), (10, 5), (11, 6)] {
-            assert_eq!(surface_cell(height, 1), row, "height {height}");
+            assert_eq!(round_to_cell(height, 2), row, "height {height}");
         }
-        // Level 4: cells of 16; 8 is exactly the tie, 7 is below it.
-        assert_eq!(surface_cell(7, 4), 0);
-        assert_eq!(surface_cell(8, 4), 1);
-        assert_eq!(surface_cell(23, 4), 1);
-        assert_eq!(surface_cell(24, 4), 2);
-        // Level 0 is the identity, negative heights included.
+        // Cells of 16; 8 is exactly the tie, 7 is below it.
+        assert_eq!(round_to_cell(7, 16), 0);
+        assert_eq!(round_to_cell(8, 16), 1);
+        assert_eq!(round_to_cell(23, 16), 1);
+        assert_eq!(round_to_cell(24, 16), 2);
+        // A cell of 1 is the identity, negative heights included.
         for height in [-513, -1, 0, 24] {
-            assert_eq!(surface_cell(height, 0), height);
+            assert_eq!(round_to_cell(height, 1), height);
         }
+        // The surface row of a level is the rounding to its vertical cell: 2 from level 1 up.
+        for level in 1..=MAX_LOD_LEVEL {
+            assert_eq!(surface_cell(9, level), 5);
+        }
+        assert_eq!(surface_cell(9, 0), 9);
     }
 
     #[test]
     fn surface_cell_rounds_negative_heights_down_towards_the_nearer_row() {
         // Level 2: -2 is the tie between rows -1 (-4) and 0 (0), and ties go up.
         for (height, row) in [(-1, 0), (-2, 0), (-3, -1), (-5, -1), (-6, -1), (-7, -2)] {
-            assert_eq!(surface_cell(height, 2), row, "height {height}");
+            assert_eq!(round_to_cell(height, 4), row, "height {height}");
         }
         for (height, row) in [(-1, 0), (-2, -1), (-3, -1), (-4, -2), (-5, -2)] {
-            assert_eq!(surface_cell(height, 1), row, "height {height}");
+            assert_eq!(round_to_cell(height, 2), row, "height {height}");
         }
     }
 
     #[test]
     fn surface_cell_is_within_half_a_cell_of_the_height() {
         for level in 0..=MAX_LOD_LEVEL {
-            let cell = cell_size(level);
+            let cell = cell_extent(level)[1];
             for height in -600..600 {
                 let blocks_from_row = i64::from(surface_cell(height, level)) * i64::from(cell);
                 let error = (blocks_from_row - i64::from(height)).abs();
@@ -710,10 +755,9 @@ mod tests {
     #[test]
     fn tile_layers_reach_the_highest_ground() {
         assert_eq!(tile_layers(0), 0..=5);
-        assert_eq!(tile_layers(1), 0..=2);
-        assert_eq!(tile_layers(2), 0..=1);
-        assert_eq!(tile_layers(3), 0..=0);
-        assert_eq!(tile_layers(4), 0..=0);
+        for level in 1..=MAX_LOD_LEVEL {
+            assert_eq!(tile_layers(level), 0..=2);
+        }
         for level in 0..=MAX_LOD_LEVEL {
             // The layer after the last one is air for every column: the highest top cell.
             let top_cell = i64::from(surface_cell(MAX_SURFACE, level));
@@ -785,7 +829,7 @@ mod tests {
         // below the ground) is within 3 blocks of the ground, else stone.
         let seed = 5;
         for level in 1..=MAX_LOD_LEVEL {
-            let cell = cell_size(level);
+            let cell = cell_extent(level)[1];
             for z in (0..CHUNK_SIZE).step_by(3) {
                 for x in (0..CHUNK_SIZE).step_by(3) {
                     let (wx, wz) = corner_of(level, 0, 0, x, z);
@@ -810,16 +854,16 @@ mod tests {
         }
     }
 
-    /// The block of cell row `row` of a column with ground height `ground` and top `top` at
-    /// `level`, grass over dirt, with water.
-    fn column_block(ground: i32, top: i32, level: u8, row: i64) -> BlockId {
+    /// The block of cell row `row` of a column with ground height `ground` and top `top` and
+    /// cells `cell` blocks tall, grass over dirt, with water.
+    fn column_block(ground: i32, top: i32, cell: i32, row: i64) -> BlockId {
         let column = CellColumn {
             base_row: 0,
-            top_row: i64::from(surface_cell(top, level)),
-            ground_row: i64::from(surface_cell(ground, level)),
-            floor_row: WORLD_FLOOR_Y.div_euclid(cell_size(level)).into(),
+            top_row: i64::from(round_to_cell(top, cell)),
+            ground_row: i64::from(round_to_cell(ground, cell)),
+            floor_row: WORLD_FLOOR_Y.div_euclid(cell).into(),
             ground,
-            cell: cell_size(level),
+            cell_height: cell,
             layers: crate::terrain::Layers {
                 surface: GRASS,
                 filler: DIRT,
@@ -832,42 +876,42 @@ mod tests {
 
     #[test]
     fn hand_computed_columns() {
-        // Height 21, level 2 (cells of 4): the surface row is (21 + 2) / 4 = 5. Row 4 has its
+        // Height 21, cells of 4: the surface row is (21 + 2) / 4 = 5. Row 4 has its
         // highest block at 19, 2 below the surface: dirt. Row 3: block 15, 6 below: stone.
-        assert_eq!(column_block(21, 21, 2, 5), GRASS);
-        assert_eq!(column_block(21, 21, 2, 4), DIRT);
-        assert_eq!(column_block(21, 21, 2, 3), STONE);
-        // Height 9, level 1 (cells of 2): surface row (9 + 1) / 2 = 5, whose cell reaches
+        assert_eq!(column_block(21, 21, 4, 5), GRASS);
+        assert_eq!(column_block(21, 21, 4, 4), DIRT);
+        assert_eq!(column_block(21, 21, 4, 3), STONE);
+        // Height 9, cells of 2: surface row (9 + 1) / 2 = 5, whose cell reaches
         // block 11. Row 4 reaches block 9 = the surface, capped to 8 (never grass under the
         // top): dirt. Row 3: block 7, 2 below: dirt. Row 2: block 5, 4 below: stone.
-        assert_eq!(column_block(9, 9, 1, 5), GRASS);
-        assert_eq!(column_block(9, 9, 1, 4), DIRT);
-        assert_eq!(column_block(9, 9, 1, 3), DIRT);
-        assert_eq!(column_block(9, 9, 1, 2), STONE);
-        // Level 0 is the plain layer rule: height 9, rows 8..=6 dirt, 5 stone.
-        assert_eq!(column_block(9, 9, 0, 9), GRASS);
-        assert_eq!(column_block(9, 9, 0, 6), DIRT);
-        assert_eq!(column_block(9, 9, 0, 5), STONE);
+        assert_eq!(column_block(9, 9, 2, 5), GRASS);
+        assert_eq!(column_block(9, 9, 2, 4), DIRT);
+        assert_eq!(column_block(9, 9, 2, 3), DIRT);
+        assert_eq!(column_block(9, 9, 2, 2), STONE);
+        // Cells of 1 are the plain layer rule: height 9, rows 8..=6 dirt, 5 stone.
+        assert_eq!(column_block(9, 9, 1, 9), GRASS);
+        assert_eq!(column_block(9, 9, 1, 6), DIRT);
+        assert_eq!(column_block(9, 9, 1, 5), STONE);
     }
 
     #[test]
     fn hand_computed_columns_with_water() {
-        // Ground 61 under water up to 64. Level 0: 62..=64 water, 61 the surface.
+        // Ground 61 under water up to 64. Cells of 1: 62..=64 water, 61 the surface.
         for row in 62..=64 {
-            assert_eq!(column_block(61, 64, 0, row), WATER);
+            assert_eq!(column_block(61, 64, 1, row), WATER);
         }
-        assert_eq!(column_block(61, 64, 0, 61), GRASS);
-        assert_eq!(column_block(61, 64, 0, 60), DIRT);
-        // Level 2 (cells of 4): ground row (61 + 2) / 4 = 15, top row (64 + 2) / 4 = 16: one
-        // water cell on top of the surface cell; level 3 (cells of 8): both are row 8, so
+        assert_eq!(column_block(61, 64, 1, 61), GRASS);
+        assert_eq!(column_block(61, 64, 1, 60), DIRT);
+        // Cells of 4: ground row (61 + 2) / 4 = 15, top row (64 + 2) / 4 = 16: one
+        // water cell on top of the surface cell; cells of 8: both are row 8, so
         // a shallow river rounds away and shows its bed.
-        assert_eq!(column_block(61, 64, 2, 16), WATER);
-        assert_eq!(column_block(61, 64, 2, 15), GRASS);
-        assert_eq!(column_block(61, 64, 3, 8), GRASS);
-        // A deep sea: ground 30, water 64, level 2: rows 9..=16 are water over the floor cell 8.
-        assert_eq!(column_block(30, 64, 2, 16), WATER);
-        assert_eq!(column_block(30, 64, 2, 9), WATER);
-        assert_eq!(column_block(30, 64, 2, 8), GRASS);
+        assert_eq!(column_block(61, 64, 4, 16), WATER);
+        assert_eq!(column_block(61, 64, 4, 15), GRASS);
+        assert_eq!(column_block(61, 64, 8, 8), GRASS);
+        // A deep sea: ground 30, water 64, cells of 4: rows 9..=16 are water over the floor cell 8.
+        assert_eq!(column_block(30, 64, 4, 16), WATER);
+        assert_eq!(column_block(30, 64, 4, 9), WATER);
+        assert_eq!(column_block(30, 64, 4, 8), GRASS);
     }
 
     #[test]
@@ -920,7 +964,7 @@ mod tests {
     fn the_floor_row_cell_is_bedrock_at_every_level() {
         for level in 0..=MAX_LOD_LEVEL {
             let tile_layer =
-                WORLD_FLOOR_Y.div_euclid(TilePos::new(level, ChunkPos::ORIGIN).extent());
+                WORLD_FLOOR_Y.div_euclid(TilePos::new(level, ChunkPos::ORIGIN).height());
             let tile = lod(1, level, 4, tile_layer, -3);
             for z in 0..CHUNK_SIZE {
                 for x in 0..CHUNK_SIZE {
@@ -935,7 +979,7 @@ mod tests {
     #[test]
     fn layers_below_the_floor_are_bedrock_and_above_the_surface_are_air() {
         for level in 0..=MAX_LOD_LEVEL {
-            let extent = TilePos::new(level, ChunkPos::ORIGIN).extent();
+            let extent = TilePos::new(level, ChunkPos::ORIGIN).height();
             let floor_layer = WORLD_FLOOR_Y.div_euclid(extent);
             let below = lod(1, level, 0, floor_layer - 1, 0);
             assert!(LocalPos::all().all(|pos| below.get(pos) == BEDROCK));
@@ -1104,9 +1148,10 @@ mod tests {
     const SHARE_SEEDS: [u32; 5] = [1, 2, 3, 17, 99];
 
     /// Decision 0017: the most quads of a tile's crown layer over the seeds and tiles tested.
-    /// Measured (the test prints the numbers with `--nocapture`): the most was 1,202 quads at
-    /// level 3 in rugged mountains; the bound is a round number above it.
-    const TILE_MAX_QUADS: usize = 2000;
+    /// Measured with the vertical cell cap of 2 (the test prints the numbers with
+    /// `--nocapture`): the most was 2,290 quads at level 3 in rugged mountains, the mean 269
+    /// (level 1), 456, 613 and 622 (levels 2 to 4); the bound is a round number above the most.
+    const TILE_MAX_QUADS: usize = 3000;
 
     #[test]
     fn tiles_stay_far_cheaper_than_a_chunk_at_every_level() {
@@ -1130,15 +1175,16 @@ mod tests {
     }
 
     /// The mean top height difference in blocks across level borders over [`SHARE_SEEDS`] and
-    /// the borders 0|1 to 3|4 with centre sampling (the code before step 4c1 of decision 0019,
-    /// measured on `main`: 1.2945). Corner sampling measured 1.3805: it does not lower the
-    /// ledges, because the terrain is smooth (the heights of neighbouring samples differ by
-    /// 0.1 to 1.5 blocks before rounding) and the ledges are the rounding of a height to a
-    /// cell of `2^level` blocks; step 4c3's vertical cell cap is what removes them.
+    /// the borders 0|1 to 3|4 with centre sampling (the code before decision 0019's step 4c,
+    /// measured on `main`: 1.2945). Corner sampling alone measured 1.3805: the ledges are the
+    /// rounding of a height to a cell of `2^level` blocks. With the vertical cell cap of 2 the
+    /// mean is 0.7565 (58 percent); a cap of 1 would give 0.6635 and a cap of 4 0.8628, so the
+    /// rest is the real difference between the box-filtered levels, not the rounding.
     const LEDGE_MEAN_CENTRE: f64 = 1.2945;
 
-    /// How much above [`LEDGE_MEAN_CENTRE`] the mean ledge of corner sampling may be.
-    const LEDGE_TOLERANCE: f64 = 1.1;
+    /// The most of [`LEDGE_MEAN_CENTRE`] the mean ledge may be: 60 percent. The decision asked
+    /// for 50; no cell height reaches it (see above).
+    const LEDGE_MAX_SHARE: f64 = 0.6;
 
     /// The mean top height difference in blocks across level borders: for each border between
     /// a level `k` tile (west) and a level `k + 1` tile (east), every fine column along it is
@@ -1157,8 +1203,9 @@ mod tests {
                                 cell_column(seed, level, cx * 2 - 1, fine_z, CHUNK_SIZE - 1, z);
                             let coarse_z = (half as usize * CHUNK_SIZE + z) / 2;
                             let coarse = cell_column(seed, level + 1, cx, cz, 0, coarse_z);
-                            let fine_h = top_of(&fine) as i64 * i64::from(cell_size(level));
-                            let coarse_h = top_of(&coarse) as i64 * i64::from(cell_size(level + 1));
+                            let fine_h = top_of(&fine) as i64 * i64::from(cell_extent(level)[1]);
+                            let coarse_h =
+                                top_of(&coarse) as i64 * i64::from(cell_extent(level + 1)[1]);
                             sum += (fine_h - coarse_h).abs();
                             count += 1;
                         }
@@ -1170,10 +1217,10 @@ mod tests {
     }
 
     #[test]
-    fn ledges_across_level_borders_are_not_worse_than_with_centre_sampling() {
+    fn ledges_across_level_borders_are_far_lower_than_with_centre_sampling() {
         let mean = mean_ledge();
         println!("mean ledge {mean:.4} blocks");
-        assert!(mean <= LEDGE_MEAN_CENTRE * LEDGE_TOLERANCE, "mean {mean}");
+        assert!(mean <= LEDGE_MEAN_CENTRE * LEDGE_MAX_SHARE, "mean {mean}");
     }
 
     #[test]
@@ -1197,10 +1244,9 @@ mod tests {
     #[test]
     fn tile_layers_in_skips_the_layers_under_the_sea() {
         // Level 1 (layers of 64 blocks): the sea level is row 32, the first row of layer 1.
-        assert_eq!(tile_layers_in(1), 1..=2);
-        assert_eq!(tile_layers_in(2), 0..=1);
-        assert_eq!(tile_layers_in(3), 0..=0);
-        assert_eq!(tile_layers_in(4), 0..=0);
+        for level in 1..=MAX_LOD_LEVEL {
+            assert_eq!(tile_layers_in(level), 1..=2);
+        }
     }
 
     #[test]
@@ -1208,8 +1254,8 @@ mod tests {
         assert_eq!(tile_layer_bound(0), 1);
         assert_eq!(tile_layer_bound(1), 2);
         assert_eq!(tile_layer_bound(2), 2);
-        assert_eq!(tile_layer_bound(3), 1);
-        assert_eq!(tile_layer_bound(MAX_LOD_LEVEL), 1);
+        assert_eq!(tile_layer_bound(3), 2);
+        assert_eq!(tile_layer_bound(MAX_LOD_LEVEL), 2);
     }
 
     #[test]

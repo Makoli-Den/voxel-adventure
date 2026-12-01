@@ -685,8 +685,8 @@ instead keeps the edit near 0.9 ms. The game logs every edit that created chunks
 
 ## LOD tile generation (step S4 of decision 0015)
 
-`generate_lod_chunk` fills a chunk of 32 x 32 x 32 cells (cells of `2^level` blocks): one noise
-sample per cell column at its centre block, then one write per solid cell. A tile is meshed
+`generate_lod_chunk` fills a chunk of 32 x 32 x 32 cells (cells of `2^level` blocks wide, at most 2 tall): one noise
+sample per cell column, then one write per solid cell. A tile is meshed
 alone (`build_tile_mesh_into`, solid bedrock chunk below), so its four sides become walls
 (skirts).
 
@@ -1025,3 +1025,25 @@ gave about 4 percent at the edge, and the terrain ran clear into the narrow edge
 (7 percent at 2048, 26 percent at 4096) hazes far mountains softly with no visible edge, and
 near terrain stays as clear as before. The start view looks the same as `main` (the near
 mountain is well inside both fogs).
+
+## Vertical cell cap of 2 (2026-12-01, step 4c3 of decision 0019)
+
+Tiles of level 2 and up have cells of `[2^k, 2, 2^k]` blocks (`MAX_VERTICAL_CELL`), so a tile
+is 64 blocks tall at every level from 1 and has two meshes (`tile_layers_in` 1..=2). Release
+build, RTX 4070 SUPER, `--background --route --view-radius 8 --horizon H`, three runs each,
+alternating with a build of `main`.
+
+| Horizon | Chunk pass flying, `main` | Chunk pass flying, 4c3 | Meshes after the fill | Payload at the end | Triangles by level 0..4 at the end, 4c3 |
+|---|---|---|---|---|---|
+| 2048 | 0.063 ms | 0.073-0.074 ms | 1,165 to 1,231 | 6.8 to 8.3 MiB | 214,794 / 37,754 / 63,290 / 80,660 / 0 |
+| 4096 | 0.073 ms | 0.096-0.097 ms | 1,395 to 1,600 | 7.8 to 11.1 MiB | 214,794 / 37,754 / 63,290 / 125,902 / 95,904 |
+
+Triangles of `main` at 4096: levels 2, 3, 4 had 41,430 / 61,636 / 37,500, so the far levels
+cost 1.5 to 2.6 times the triangles. Quads of a tile's crown layer (unit test, 5 seeds, 9
+tiles per level): mean 269 / 456 / 613 / 622 at levels 1 to 4 (`main`: 269 / 324 / 547 / 545),
+at most 2,290 (`main`: 1,114). `generate_lod_level_{1,2,4}`: 152 / 162 / 158 us against 151 /
+177 / 153 us on `main` (same session, no spread across runs). The mean ledge height across
+level borders is 0.7565 blocks against 1.2945 (a cap of 1: 0.6635, a cap of 4: 0.8628).
+Worst flying frames were 2.6 to 9.4 ms in all runs except single frames of 337 ms and 470 ms
+(2 of 5 runs of 4c3 at 2048) and 231 ms (1 of 3 runs of `main` at 4096); the 4d section above
+saw the same kind of spike on both builds. *Hypothesis, not isolated:* the machine.
