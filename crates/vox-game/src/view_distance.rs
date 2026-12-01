@@ -7,11 +7,14 @@
 //! colour, so the edge of the terrain melts into the sky. The far plane
 //! lies just beyond the fog end: everything farther would be drawn fully fogged, that is
 //! invisible, so the renderer's frustum test may skip it.
+//!
+//! With the eye in water the fog turns water-coloured and dense (decision 0020): the
+//! renderer clears with the fog colour, so the whole view, sky included, becomes water.
 
 use std::f32::consts::SQRT_2;
 
 use vox_render::Fog;
-use vox_world::CHUNK_SIZE;
+use vox_world::{BlockId, CHUNK_SIZE, World};
 
 use crate::streaming::lod;
 
@@ -52,6 +55,14 @@ const MIN_FOG_END: f32 = CHUNK_SIZE_F32;
 /// rounding in the depth mapping from clipping a face whose last fragments are not quite
 /// fully fogged yet.
 const FAR_PLANE_MARGIN: f32 = 1.0;
+
+/// The colour of the fog with the eye in water: a dark blue-green, darker than the water
+/// surface seen from the air, since little light reaches below it. Checked by eye on screenshots.
+const UNDERWATER_FOG_COLOR: [f32; 3] = [0.06, 0.20, 0.32];
+
+/// Where the haze hides half of a colour with the eye in water, in blocks: decision 0020's
+/// value. A nearby bed stays clear, and nothing is left beyond about four times this.
+const UNDERWATER_HAZE_HALF_DISTANCE: f32 = 12.0;
 
 /// What lowered the horizon below the one asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +152,25 @@ pub fn fog(view_radius: i32, horizon: i32) -> Fog {
         start: (1.0 - EDGE_FADE_FRACTION) * end,
         end,
         haze_half_distance: HAZE_HALF_DISTANCE,
+        color: Fog::SKY_COLOR,
+    }
+}
+
+/// The fog the eye at `eye` sees: `air` (from [`fog`]), or with the eye in a cell of `liquid`
+/// the dense water-coloured haze of [`UNDERWATER_HAZE_HALF_DISTANCE`]. The edge fade of `air`
+/// stays, so the far plane still matches. [`BlockId::AIR`] as `liquid` means no liquid.
+///
+/// No hysteresis: the eye's cell changes exactly where the drawn water surface is, so the fog
+/// switches on the same plane the picture does.
+pub fn eye_fog(air: Fog, world: &World, liquid: BlockId, eye: [f32; 3]) -> Fog {
+    let cell = eye.map(|axis| axis.floor() as i32);
+    if liquid == BlockId::AIR || world.block_at(cell) != Some(liquid) {
+        return air;
+    }
+    Fog {
+        haze_half_distance: UNDERWATER_HAZE_HALF_DISTANCE,
+        color: UNDERWATER_FOG_COLOR,
+        ..air
     }
 }
 
@@ -273,6 +303,28 @@ mod tests {
             ..Fog::OFF
         }
         .amount(distance)
+    }
+
+    #[test]
+    fn the_eye_in_water_gets_the_underwater_fog() {
+        let water = BlockId(7);
+        let mut world = World::new();
+        world.insert(vox_world::ChunkPos::ORIGIN, vox_world::Chunk::new());
+        world.set_block([1, 3, 1], water);
+        let air = fog(DEFAULT_VIEW_RADIUS, 0);
+        let under = eye_fog(air, &world, water, [1.5, 3.2, 1.5]);
+        assert_eq!(under.color, UNDERWATER_FOG_COLOR);
+        assert_eq!(under.haze_half_distance, UNDERWATER_HAZE_HALF_DISTANCE);
+        assert_eq!((under.start, under.end), (air.start, air.end));
+        // Most of the colour is gone a few half distances away.
+        assert!(under.amount(4.0 * UNDERWATER_HAZE_HALF_DISTANCE) > 0.99);
+        // Another block, no liquid, or an unloaded cell: the air fog.
+        assert_eq!(eye_fog(air, &world, BlockId(8), [1.5, 3.2, 1.5]), air);
+        assert_eq!(eye_fog(air, &world, BlockId::AIR, [1.5, 3.2, 1.5]), air);
+        assert_eq!(eye_fog(air, &world, water, [1.5, -0.5, 1.5]), air);
+        // Just above the water cell: its top is the surface, so the air fog.
+        assert_eq!(eye_fog(air, &world, water, [1.5, 4.01, 1.5]), air);
+        assert_eq!(air.color, Fog::SKY_COLOR);
     }
 
     #[test]

@@ -17,7 +17,7 @@ internals (object ownership, synchronisation, memory, texture upload) are on
 |---|---|---|
 | Tile meshes | packed quads `&[vox_world::ChunkQuad]` plus `face_quads` and `water_quads` with a `vox_world::TilePos` | the mesher in `vox-world` (`ChunkMesh::pack_quads_into`, called by the game) |
 | Camera | `CameraView { view_projection, position }` | the game |
-| Fog | `Fog { start, end, haze_half_distance }` | the game |
+| Fog | `Fog { start, end, haze_half_distance, color }` | the game |
 | Overlay | `&[OverlayRect]` | the game (HUD, menus, text as rectangles) |
 | Block textures | `TextureLayers { size, layer_count, pixels }` | the game, from resource packs |
 | Shaders | `ShaderSources` (GLSL text plus a name per stage) | the game, from resource packs |
@@ -50,7 +50,7 @@ outlives the surface.
 | `set_tile_mesh(tile, &quads, face_quads, water_quads)` | Adds or replaces the mesh of a chunk (`TilePos::chunk(pos)`, level 0) or a level-of-detail tile, given as packed 8-byte quads (`ChunkQuad`) grouped by face in `Face::ALL` order, `face_quads[i]` of each, then `water_quads` water quads (decision 0020; the game passes 0 until the mesher writes them). Cells count **cells** of the tile, `0..=32` per axis at the corners; a cell is `vox_world::cell_extent(level)` blocks per axis (the axes may differ). No quads removes the entry. Copies the quads on the calling thread into a free range of the mesh pool (section 4); the replaced range returns to the pool a few frames later. Waits for the GPU only when the pool is full (then it waits for idle, returns every retired range and tries once more). Errors: `RenderError::InvalidMesh` (`face_quads` plus `water_quads` not adding up to the quads, more than `MAX_MESH_QUADS` = 98,304 quads), `RenderError::OutOfMeshMemory` (no free range even after the wait, or a new tile beyond `MAX_MESHES` = 8,192), or a backend error from the wait. **On error the previous mesh is kept.** |
 | `remove_tile_mesh(tile)` | Removes the mesh if there is one and retires its pool range. Never waits, no driver call. |
 | `set_camera(&CameraView)` | `view_projection` is column-major (`glam::Mat4::to_cols_array_2d()`), **without translation** (camera at the origin), mapping to Vulkan clip space (Y down, depth 0..1) with the depth direction `depth_mode()` reports. `position` is the eye in blocks (`f32`). Default: identity at the origin. |
-| `set_fog(Fog)` | Faces fade into the sky colour with the radial distance: a haze, half at `haze_half_distance` blocks, plus an edge fade between `start` and `end`. The edge fade is off unless `Fog::is_enabled` (finite, `end > start`, finite inverse span); the haze is off unless `haze_half_distance` is positive with a finite, non-zero `1 / haze_half_distance^2`. `Fog::amount(distance)` gives the fraction the built-in shader fogs. Default `Fog::OFF`. The overlay is never fogged. |
+| `set_fog(Fog)` | Faces fade into `Fog::color` with the radial distance, and the frame is cleared with it: a haze, half at `haze_half_distance` blocks, plus an edge fade between `start` and `end`. The edge fade is off unless `Fog::is_enabled` (finite, `end > start`, finite inverse span); the haze is off unless `haze_half_distance` is positive with a finite, non-zero `1 / haze_half_distance^2`. `Fog::amount(distance)` gives the fraction the built-in shader fogs. Default `Fog::OFF` (no fog, colour `Fog::SKY_COLOR` = `[0.53, 0.81, 0.92]`). Only stores the value, so the game sets it every frame. The overlay is never fogged. |
 | `depth_mode()` | `DepthMode::Reversed` or `DepthMode::Standard`, fixed for the renderer's life. The game builds its projection to match and keeps its horizon within `DepthMode::max_horizon()`. |
 | `set_overlay(&[OverlayRect])` | Replaces the overlay. Window pixels from the top-left, drawn in slice order, blended by alpha, re-mapped every frame to the current size. Rectangles with width or height `<= 0` are skipped; an empty slice (or nothing with area) removes the overlay. Never waits. Errors: `RenderError::InvalidOverlay` (a non-finite coordinate or size, more than `u32::MAX / 6` rectangles, out of memory) or a backend error. **The previous overlay is kept on error.** |
 | `set_block_textures(&TextureLayers)` | Replaces the texture array. RGBA8, square power-of-two layers, base level only; the renderer builds the mips. **Waits for the GPU twice**: for its own upload fence, then for device idle before the swap. Meant for startup and pack reloads. Errors: `RenderError::InvalidTextures` (size not a power of two or above `TextureLayers::MAX_SIZE` = 256, layers 0 or above `TextureLayers::MAX_LAYERS` = 256 or the device limit, wrong pixel length, mip chain out of memory) before any GPU allocation; or a backend error. **The previous textures stay bound on error.** Until first called, a 2x2 magenta and black checker (`MISSING_SIZE`) is bound. |
@@ -108,7 +108,7 @@ the water draws are sorted):
 
 1. Begin the command buffer; if the slot has a query pool, reset it and write the start
    timestamp (`TOP_OF_PIPE`).
-2. Begin the render pass: clear colour to `SKY_COLOR` = `[0.53, 0.81, 0.92, 1.0]`, depth to
+2. Begin the render pass: clear colour to the fog colour with alpha 1 (`Fog::color_values`), depth to
    `DepthMode::far_depth()` (1.0 standard, 0.0 reversed). Set the dynamic viewport (depth
    `0..MAX_DEPTH`) and scissor to the full image.
 3. If there are opaque commands (`record_meshes`): bind the chunk pipeline, the slot's
@@ -141,7 +141,7 @@ values for every draw of a frame, pushed after each mesh pipeline bind):
 |---|---|---|---|
 | 0..64 | (offset 0) | `mat4` | view-projection without translation, column-major |
 | 64..80 | `FOG_OFFSET` | `vec4` | edge start, end, `1 / (end - start)` (all three zero when the edge fade is off), `1 / haze_half_distance^2` (zero for no haze) |
-| 80..96 | `FOG_COLOR_OFFSET` | `vec4` | fog colour = `SKY_COLOR` |
+| 80..96 | `FOG_COLOR_OFFSET` | `vec4` | fog colour, alpha 1 (`Fog::color_values`, the same value as the clear colour) |
 
 `PUSH_CONSTANT_SIZE` = 96, within `GUARANTEED_PUSH_CONSTANT_SIZE` = 128 (checked at compile
 time). The per-draw origin and cell size live in the draws storage buffer (binding 3), not in push
@@ -154,7 +154,8 @@ constants. The overlay range is 8 bytes (`vec2` image size), vertex stage only.
 - the amount `1 - (1 - haze) * (1 - edge)`, mixed towards `fog_color`.
 
 With the edge fade off `fog.z` is 0 and without haze `fog.w` is 0, so each part is 0 without
-a branch. Because the fog colour equals the clear colour, a fully fogged face looks like sky.
+a branch. Because the fog colour equals the clear colour, a fully fogged face looks like the
+background.
 
 **Water look.** `chunk.vert` writes `v_water_depth` (location 4, `flat float`): the depth
 cells in word 1 bits 16..22 of the quad times `cell.y`, in blocks (0 for opaque quads; 63
@@ -356,7 +357,6 @@ Limits:
 - **Validation layer:** enabled only in debug builds and only if
   `VK_LAYER_KHRONOS_validation` is installed; no debug messenger is set up. CI runs unit
   tests only; no test creates a Vulkan device.
-- Fog colour is the constant `SKY_COLOR`; it cannot be set.
 - Errors from `render_frame` are not recoverable.
 
 ## 9. How to test

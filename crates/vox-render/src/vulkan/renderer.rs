@@ -42,17 +42,13 @@ use crate::{
     TextureLayers,
 };
 
-/// The sky: everything the meshes do not cover is cleared to this color, and it is the fog
-/// color too, so a fully fogged face looks exactly like the sky behind it.
-const SKY_COLOR: [f32; 4] = [0.53, 0.81, 0.92, 1.0];
-
 /// Where the viewport's depth range ends, in both depth modes: the projection maps the view
 /// volume to depths 0 to 1, and which end is near is up to `DepthMode`.
 const MAX_DEPTH: f32 = 1.0;
 
 /// Draws into a window with Vulkan.
 ///
-/// A frame is the chunk meshes in front of a plain sky color, then their water blended over
+/// A frame is the chunk meshes in front of a plain fog color, then their water blended over
 /// them, then the overlay on top.
 pub struct VulkanRenderer {
     // Rust drops fields in declaration order, so each object comes before the
@@ -301,7 +297,7 @@ impl VulkanRenderer {
     }
 
     /// Records one frame into the command buffer of `slot` (slot number `slot_index`): the
-    /// render pass clears the swapchain image `image_index` to the sky color and the depth
+    /// render pass clears the swapchain image `image_index` to the fog color and the depth
     /// buffer to the far plane of the depth mode, then the chunk and tile meshes are drawn
     /// from `self.draw_list`, opaque first and water after, then the overlay over them. The
     /// render pass also moves the image to the present layout, so no barriers are needed. If
@@ -330,7 +326,9 @@ impl VulkanRenderer {
         };
         let clear_values = [
             vk::ClearValue {
-                color: vk::ClearColorValue { float32: SKY_COLOR },
+                color: vk::ClearColorValue {
+                    float32: self.fog.color_values(),
+                },
             },
             vk::ClearValue {
                 depth_stencil: vk::ClearDepthStencilValue {
@@ -424,7 +422,7 @@ impl VulkanRenderer {
         let frame_push = frame_bytes(
             &self.camera.view_projection,
             self.fog.push_values(),
-            SKY_COLOR,
+            self.fog.color_values(),
         );
         // Lossless: a list holds at most `MAX_DRAWS` commands, far below `u32::MAX`.
         let count = commands.len() as u32;
