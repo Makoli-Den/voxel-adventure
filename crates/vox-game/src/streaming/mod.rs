@@ -6,7 +6,7 @@
 //! The unit of full detail is a column of chunks, of which only the layers of its span are
 //! generated (decision 0015); far away the unit is a tile of level 1 or more, which keeps only
 //! its mesh. The decisions live in pure code ([`area`], [`lod`], `plan`, `tracker`,
-//! `scheduler`), the threads in `workers`, the work of one job in `job`; this module wires
+//! `scheduler`, `swap`), the threads in `workers`, the work of one job in `job`; this module wires
 //! them together (decisions 0010 and 0015).
 
 pub mod area;
@@ -15,6 +15,7 @@ mod job;
 pub mod lod;
 mod plan;
 mod scheduler;
+mod swap;
 mod tracker;
 mod workers;
 
@@ -63,7 +64,8 @@ pub struct LoadedColumn {
 pub struct Changes {
     /// Columns that are unloaded: every chunk of them ([`Column::chunks`]) leaves the game's
     /// world and the renderer, also chunks an edit created. Applied before the uploads, so the
-    /// memory of a removed mesh is released first.
+    /// memory of a removed mesh is released first. A column that a tile replaces is listed in
+    /// the frame that tile's group is uploaded.
     pub removed: Vec<Column>,
     /// Freshly generated columns for the game's world. Each column appears at most once and
     /// never together with its removal in one frame.
@@ -71,7 +73,7 @@ pub struct Changes {
     /// Meshes to hand to the renderer: the non-empty meshes of the columns in `loaded`.
     pub uploads: Vec<(ChunkPos, ChunkMesh)>,
     /// Tiles of level 1 or more that left the selection: their meshes leave the renderer,
-    /// before the uploads.
+    /// before the uploads. Replaced tiles go in the frame of their group's upload.
     pub removed_tiles: Vec<TilePos>,
     /// Non-empty meshes of tiles of level 1 or more for the renderer. Together with `uploads`
     /// at most [`MAX_UPLOADS_PER_FRAME`], unless one column alone has more.
@@ -137,7 +139,7 @@ impl ChunkStreamer {
     /// # Errors
     /// [`StreamError::WorkerStopped`] when a worker thread has died.
     pub fn update(&mut self, camera_chunk: ChunkPos) -> Result<Changes, StreamError> {
-        let removed = self.scheduler.set_centre(Column::of(camera_chunk));
+        let mut removed = self.scheduler.set_centre(Column::of(camera_chunk));
         self.workers.check()?;
         while let Some(result) = self.workers.try_recv()? {
             match result.job {
@@ -147,7 +149,10 @@ impl ChunkStreamer {
             self.scheduler.finish(result.output);
         }
         // Uploads come before new jobs: they free the slots the new jobs take.
-        let taken = self.scheduler.take_loaded(MAX_UPLOADS_PER_FRAME);
+        let mut taken = self.scheduler.take_loaded(MAX_UPLOADS_PER_FRAME);
+        // Old keys of an uploaded group leave in the frame their replacements arrive.
+        removed.columns.append(&mut taken.removed.columns);
+        removed.tiles.append(&mut taken.removed.tiles);
         for job in self.scheduler.next_jobs() {
             self.workers.send(job)?;
         }
