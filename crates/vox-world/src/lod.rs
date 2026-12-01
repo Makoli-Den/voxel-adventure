@@ -859,6 +859,19 @@ mod tests {
         mesh_chunk(&lod(1, level, 0, 0, 0))
     }
 
+    #[test]
+    fn tile_meshes_pack_to_the_same_quads_at_every_level() {
+        for level in 0..=MAX_LOD_LEVEL {
+            for tile in [
+                lod(1, level, 0, 0, 0),
+                lod(2, level, -3, 0, 4),
+                solid_chunk(BEDROCK),
+            ] {
+                crate::quad::assert_packs_to_the_same_quads(&mesh_chunk(&tile));
+            }
+        }
+    }
+
     const SIDES: [Face; 4] = [Face::PosX, Face::NegX, Face::PosZ, Face::NegZ];
 
     /// The cell column `(x, z)` that lies along border `side` at position `index`.

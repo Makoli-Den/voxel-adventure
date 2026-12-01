@@ -24,6 +24,7 @@ from the caller (`TerrainBlocks`). Other crates depend on it, never the other wa
 | `Face` | One of six directions. | `Face::ALL` = `[PosX, NegX, PosY, NegY, PosZ, NegZ]`, `index()` 0..=5 in that order. Opposite faces are neighbours. |
 | `ChunkVertex` | `position: [u8; 3]`, `face: u8`, `texture: TextureLayer`. | `#[repr(C)]`, 6 bytes. Positions are 0..=32 (blocks, or cells for a tile). |
 | `ChunkMesh` | `vertices`, `indices: Vec<u32>`, `face_quads: [u32; 6]`. | Quads are grouped by direction in `Face::ALL` order; `face_quads` sums to `quad_count()`. |
+| `ChunkQuad(pub [u32; 2])` | One merged quad in 8 bytes: cell x, y, z (5 bits each), width - 1 and height - 1 (5 bits each), face (3 bits), texture layer (16 bits). | Layout of decision 0018: word 0 bits 0..15 cell, 15..20 width - 1, 20..25 height - 1, 25..28 face; word 1 bits 0..16 layer; the rest zero. Width and height run along the face's U and V axes: +-X use (Z, Y), +-Y use (X, Z), +-Z use (X, Y). A positive face lies on the upper side of its cell. |
 | `TerrainBlocks` | The ten ids the generator writes: grass, dirt, stone, sand, gravel, snow, water, log, leaves, bedrock. | Resolved by name by the caller. |
 | `Biome` | `Ocean`, `River`, `Lake`, `Beach`, `Shingle`, `Plains`, `Forest`, `Desert`, `Mountains`, `SnowPeaks`. | `has_trees()` only for `Plains` and `Forest`. |
 | `TilePos` | A level (0..=`MAX_LOD_LEVEL`) and a `ChunkPos` in that level's grid. | Private fields; `new` clamps the level, so equal tiles are equal map keys. |
@@ -98,7 +99,11 @@ impl TilePos { pub const fn new(level: u8, pos: ChunkPos) -> TilePos; pub const 
 pub fn build_mesh(chunk: &Chunk, textures: &FaceTextures) -> ChunkMesh;
 pub fn build_mesh_into(chunk: &Chunk, textures: &FaceTextures, mesh: &mut ChunkMesh);
 pub fn build_mesh_with_neighbours_into(chunk: &Chunk, neighbours: &Neighbours<'_>, textures: &FaceTextures, mesh: &mut ChunkMesh);
-impl ChunkMesh { pub fn quad_count(&self) -> usize; pub fn face_index_range(&self, face: Face) -> Range<u32>; }
+impl ChunkMesh { pub fn quad_count(&self) -> usize; pub fn face_index_range(&self, face: Face) -> Range<u32>;
+                 pub fn pack_quads(&self) -> Vec<ChunkQuad>; pub fn pack_quads_into(&self, out: &mut Vec<ChunkQuad>); }
+impl ChunkQuad { pub const fn new(cell: [u8; 3], width: u8, height: u8, face: Face, texture: TextureLayer) -> ChunkQuad;
+                 pub const fn cell/width/height/face_index/texture(self); pub fn face(self) -> Face;
+                 pub fn corners(self) -> [[u8; 3]; 4]; } // corners: reference unpack, the old vertex positions
 pub fn raycast(world: &World, origin: [f32; 3], direction: [f32; 3], max_distance: f32) -> Option<RayHit>;
 pub fn raycast_with(block_at: impl Fn([i32; 3]) -> Option<BlockId>, origin: [f32; 3], direction: [f32; 3], max_distance: f32) -> Option<RayHit>;
 impl RayHit { pub fn adjacent(&self) -> [i32; 3]; } // the cell where a placed block goes
@@ -112,6 +117,10 @@ impl FaceTextures { pub fn from_layers(layers: Vec<[TextureLayer; Face::COUNT]>)
 ```
 - Tiles: a tile chunk holds **cells**, not blocks; the renderer scales its mesh by `cell_size`.
   Tiles have no trees at any level.
+- Packed quads: `pack_quads` derives the `ChunkQuad`s from the vertices, in the quad order of
+  `vertices` (so grouped by face, `face_quads` applies). Tests check, for chunk meshes and tile
+  meshes at every level, that `corners()` equals the four vertices and that face and layer match.
+  The mesher still writes vertices and indices; the renderer switches to the packed form later.
 - Mesher: the `_into` forms clear and refill `mesh`, keeping its capacity. A missing neighbour
   counts as air, so a chunk meshed before its neighbour arrives must be meshed again.
   `face_index_range` is valid only for meshes of this mesher (or hand-built ones with consistent
