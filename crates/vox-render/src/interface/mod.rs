@@ -1,5 +1,5 @@
 //! What each pipeline provides to its shaders: vertex attributes, push constants and
-//! descriptor resources.
+//! descriptor resources (images, samplers and read-only storage buffers).
 //!
 //! Every pipeline has one [`PipelineInterface`], defined in its own module. It is the
 //! single description of that contract: the Vulkan backend builds the pipeline's vertex
@@ -22,10 +22,6 @@ const F32_SIZE: u32 = size_of::<f32>() as u32;
 /// How an attribute is stored in the vertex buffer, and therefore what the shader sees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttributeFormat {
-    /// Four `u8` values; the shader sees a `uvec4`.
-    Uint8x4,
-    /// One `u16` value; the shader sees a `uint`.
-    Uint16,
     /// Two `f32` values; the shader sees a `vec2`.
     Float32x2,
     /// Four `u8` values normalized to `0.0..=1.0` (`value / 255`); the shader sees a `vec4`.
@@ -36,17 +32,15 @@ impl AttributeFormat {
     /// Number of components the shader input has.
     pub(crate) const fn components(self) -> u32 {
         match self {
-            Self::Uint8x4 | Self::Unorm8x4 => 4,
+            Self::Unorm8x4 => 4,
             Self::Float32x2 => 2,
-            Self::Uint16 => 1,
         }
     }
 
-    /// The scalar type of each component as the shader sees it: integer formats arrive
-    /// as 32-bit unsigned integers, float and normalized formats as 32-bit floats.
+    /// The scalar type of each component as the shader sees it: float and normalized formats
+    /// arrive as 32-bit floats.
     pub(crate) const fn shader_scalar(self) -> Scalar {
         match self {
-            Self::Uint8x4 | Self::Uint16 => Scalar::U32,
             Self::Float32x2 | Self::Unorm8x4 => Scalar::F32,
         }
     }
@@ -54,8 +48,6 @@ impl AttributeFormat {
     /// The GLSL type a shader must declare for this attribute.
     pub(crate) const fn glsl_type(self) -> &'static str {
         match self {
-            Self::Uint8x4 => "uvec4",
-            Self::Uint16 => "uint",
             Self::Float32x2 => "vec2",
             Self::Unorm8x4 => "vec4",
         }
@@ -70,8 +62,7 @@ impl AttributeFormat {
     /// Bytes one component is stored in, in the vertex buffer.
     const fn component_size(self) -> u32 {
         match self {
-            Self::Uint8x4 | Self::Unorm8x4 => size_of::<u8>() as u32,
-            Self::Uint16 => size_of::<u16>() as u32,
+            Self::Unorm8x4 => size_of::<u8>() as u32,
             Self::Float32x2 => F32_SIZE,
         }
     }
@@ -139,6 +130,10 @@ pub(crate) enum ResourceKind {
     SampledImage2DArray,
     /// A sampler on its own, without comparison; the shader declares a `sampler`.
     Sampler,
+    /// A storage buffer the shader only reads; it declares a `readonly buffer` block. Writes
+    /// from the vertex stage would need an optional device feature
+    /// (`vertexPipelineStoresAndAtomics`), so the check rejects them.
+    StorageBuffer,
 }
 
 impl ResourceKind {
@@ -147,6 +142,7 @@ impl ResourceKind {
         match self {
             Self::SampledImage2DArray => "texture2DArray",
             Self::Sampler => "sampler",
+            Self::StorageBuffer => "readonly buffer",
         }
     }
 }
@@ -167,9 +163,10 @@ pub(crate) struct ResourceBinding {
 /// Everything a pipeline provides to its shaders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PipelineInterface {
-    /// Bytes from one vertex to the next, in a single buffer binding.
+    /// Bytes from one vertex to the next, in a single buffer binding; 0 for a pipeline without
+    /// vertex attributes, which then has no vertex buffer at all.
     pub(crate) vertex_stride: u32,
-    /// Every vertex attribute, each at a distinct location.
+    /// Every vertex attribute, each at a distinct location; may be empty.
     pub(crate) attributes: &'static [VertexAttribute],
     /// The push-constant range.
     pub(crate) push_constants: PushConstants,
@@ -214,8 +211,8 @@ mod tests {
     #[test]
     fn attributes_cover_the_whole_stride() {
         for interface in ALL {
-            let last = interface.attributes.iter().map(end).max();
-            assert_eq!(last, Some(interface.vertex_stride), "{interface:?}");
+            let last = interface.attributes.iter().map(end).max().unwrap_or(0);
+            assert_eq!(last, interface.vertex_stride, "{interface:?}");
         }
     }
 
@@ -267,7 +264,8 @@ mod tests {
         assert!(overlay::INTERFACE.resources.is_empty());
         let chunk = chunk::INTERFACE;
         assert_eq!(chunk.resource(RESOURCE_SET, 0), Some(chunk.resources[0]));
-        assert_eq!(chunk.resource(RESOURCE_SET, 2), None);
+        assert_eq!(chunk.resource(RESOURCE_SET, 2), Some(chunk.resources[2]));
+        assert_eq!(chunk.resource(RESOURCE_SET, 4), None);
         assert_eq!(chunk.resource(1, 0), None);
     }
 
@@ -275,16 +273,15 @@ mod tests {
     fn formats_match_their_glsl_types() {
         assert_eq!(AttributeFormat::Float32x2.size(), 8);
         assert_eq!(AttributeFormat::Unorm8x4.size(), 4);
-        assert_eq!(AttributeFormat::Uint16.size(), 2);
         assert_eq!(AttributeFormat::Unorm8x4.shader_scalar(), Scalar::F32);
-        assert_eq!(AttributeFormat::Uint8x4.shader_scalar(), Scalar::U32);
         assert_eq!(AttributeFormat::Unorm8x4.glsl_type(), "vec4");
     }
 
     #[test]
     fn lookup_by_location() {
-        let chunk = chunk::INTERFACE;
-        assert_eq!(chunk.attribute(1), Some(chunk.attributes[1]));
-        assert_eq!(chunk.attribute(2), None);
+        let overlay = overlay::INTERFACE;
+        assert_eq!(overlay.attribute(1), Some(overlay.attributes[1]));
+        assert_eq!(overlay.attribute(2), None);
+        assert_eq!(chunk::INTERFACE.attribute(0), None);
     }
 }

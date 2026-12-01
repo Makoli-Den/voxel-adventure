@@ -8,9 +8,13 @@ use ash::vk;
 
 use crate::interface::{AttributeFormat, PipelineInterface, ResourceKind, Stage};
 
-/// The vertex buffer binding: one tightly packed vertex after another.
-pub fn vertex_bindings(interface: &PipelineInterface) -> [vk::VertexInputBindingDescription; 1] {
-    [vk::VertexInputBindingDescription {
+/// The vertex buffer binding: one tightly packed vertex after another. None for a pipeline
+/// without attributes, which pulls its data from storage buffers instead.
+pub fn vertex_bindings(interface: &PipelineInterface) -> Vec<vk::VertexInputBindingDescription> {
+    if interface.attributes.is_empty() {
+        return Vec::new();
+    }
+    vec![vk::VertexInputBindingDescription {
         binding: 0,
         stride: interface.vertex_stride,
         input_rate: vk::VertexInputRate::VERTEX,
@@ -82,19 +86,17 @@ fn stage_flags(stage: Stage) -> vk::ShaderStageFlags {
 
 /// The descriptor type of a resource kind. Separate image and sampler descriptors, as the
 /// shader declares them (see `crate::interface::chunk`).
-fn descriptor_type(kind: ResourceKind) -> vk::DescriptorType {
+pub fn descriptor_type(kind: ResourceKind) -> vk::DescriptorType {
     match kind {
         ResourceKind::SampledImage2DArray => vk::DescriptorType::SAMPLED_IMAGE,
         ResourceKind::Sampler => vk::DescriptorType::SAMPLER,
+        ResourceKind::StorageBuffer => vk::DescriptorType::STORAGE_BUFFER,
     }
 }
 
-/// The Vulkan format of an attribute. All four are required vertex formats in Vulkan
-/// 1.0; `R8G8B8_UINT` is not, which is why the chunk position is read as four bytes.
+/// The Vulkan format of an attribute. Both are required vertex formats in Vulkan 1.0.
 fn vk_format(format: AttributeFormat) -> vk::Format {
     match format {
-        AttributeFormat::Uint8x4 => vk::Format::R8G8B8A8_UINT,
-        AttributeFormat::Uint16 => vk::Format::R16_UINT,
         AttributeFormat::Float32x2 => vk::Format::R32G32_SFLOAT,
         AttributeFormat::Unorm8x4 => vk::Format::R8G8B8A8_UNORM,
     }
@@ -106,12 +108,9 @@ mod tests {
     use crate::interface::{chunk, overlay};
 
     #[test]
-    fn chunk_attributes_follow_the_interface() {
-        let attributes = vertex_attributes(&chunk::INTERFACE);
-        assert_eq!(attributes[0].format, vk::Format::R8G8B8A8_UINT);
-        assert_eq!(attributes[1].format, vk::Format::R16_UINT);
-        assert_eq!((attributes[1].location, attributes[1].offset), (1, 4));
-        assert_eq!(vertex_bindings(&chunk::INTERFACE)[0].stride, 6);
+    fn the_chunk_pipeline_has_no_vertex_buffer() {
+        assert!(vertex_attributes(&chunk::INTERFACE).is_empty());
+        assert!(vertex_bindings(&chunk::INTERFACE).is_empty());
     }
 
     #[test]
@@ -131,7 +130,7 @@ mod tests {
             chunk_range.stage_flags,
             vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
         );
-        assert_eq!((chunk_range.offset, chunk_range.size), (0, 112));
+        assert_eq!((chunk_range.offset, chunk_range.size), (0, 96));
         let [overlay_range] = push_constant_ranges(&overlay::INTERFACE);
         assert_eq!(overlay_range.stage_flags, vk::ShaderStageFlags::VERTEX);
         assert_eq!((overlay_range.offset, overlay_range.size), (0, 8));
@@ -140,18 +139,22 @@ mod tests {
     #[test]
     fn descriptor_bindings_follow_the_interface() {
         let bindings = descriptor_set_bindings(&chunk::INTERFACE);
-        assert_eq!(bindings.len(), 2);
-        assert_eq!(bindings[0].binding, 0);
+        let seen: Vec<_> = bindings
+            .iter()
+            .map(|b| (b.binding, b.descriptor_type, b.stage_flags))
+            .collect();
+        let fragment = vk::ShaderStageFlags::FRAGMENT;
+        let vertex = vk::ShaderStageFlags::VERTEX;
         assert_eq!(
-            bindings[0].descriptor_type,
-            vk::DescriptorType::SAMPLED_IMAGE
+            seen,
+            [
+                (0, vk::DescriptorType::SAMPLED_IMAGE, fragment),
+                (1, vk::DescriptorType::SAMPLER, fragment),
+                (2, vk::DescriptorType::STORAGE_BUFFER, vertex),
+                (3, vk::DescriptorType::STORAGE_BUFFER, vertex),
+            ]
         );
-        assert_eq!(bindings[1].binding, 1);
-        assert_eq!(bindings[1].descriptor_type, vk::DescriptorType::SAMPLER);
-        for binding in &bindings {
-            assert_eq!(binding.descriptor_count, 1);
-            assert_eq!(binding.stage_flags, vk::ShaderStageFlags::FRAGMENT);
-        }
+        assert!(bindings.iter().all(|b| b.descriptor_count == 1));
         assert!(descriptor_set_bindings(&overlay::INTERFACE).is_empty());
     }
 }

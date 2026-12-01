@@ -72,12 +72,12 @@ Details: [vox-game, One frame](../crates/vox-game.md#one-frame).
    finished mesh is an exact-size copy.
 4. **Handed out** by the scheduler within the upload budget. The chunk goes into the game's
    `World` (unless one is already there); the mesh goes to `Renderer::set_tile_mesh`.
-5. **Uploaded**: one GPU buffer per mesh, vertices then indices. Vertices are 6 bytes
-   (position in cells, face, texture layer).
+5. **Uploaded**: the game packs the mesh into 8-byte quads (cell, size, face, texture layer)
+   and the renderer copies them into a range of its one mesh pool (decision 0018).
 6. **Drawn** every frame its box is in view: placed relative to the camera, culled per face
    direction, textured from the block texture array, faded by fog.
 7. **Edited** (maybe): `World::set_block`, then a remesh on the main thread and a new upload.
-   The old buffer is freed once no frame in flight can use it.
+   The old pool range is returned once no frame in flight can use it.
 8. **Unloaded** when the plan no longer keeps its column: the chunk leaves the `World` and its
    mesh leaves the renderer. Edits are lost.
 
@@ -96,7 +96,7 @@ keeps only its mesh, never blocks.
 | Hysteresis | columns unload one chunk beyond the radius | [vox-game](../crates/vox-game.md#what-is-wanted-area-lod-plan) |
 | Hidden faces | faces between solid blocks, also across chunk borders, are never built | `vox-world` mesher |
 | Greedy meshing | neighbouring equal faces merge into one quad | `vox-world` mesher |
-| Compact vertices | 6 bytes per vertex, no texture coordinates | `vox-render` `interface::chunk` |
+| Packed quads | 8 bytes per quad, pulled by the vertex shader, no texture coordinates | `vox-render` `interface::chunk` |
 | Frustum culling | meshes outside the view are not drawn | `vox-render` `frustum` |
 | Per-direction culling | face groups that cannot face the camera are not drawn | `vox-render` `face_culling` |
 | Fog and far plane | the far plane ends just past the fog, so hidden terrain is culled | [vox-game](../crates/vox-game.md#horizon-and-fog) |

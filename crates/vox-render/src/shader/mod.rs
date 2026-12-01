@@ -277,25 +277,24 @@ void main() { broken }
 
     #[test]
     fn push_constants_of_exactly_the_range_are_accepted() {
-        // 112 bytes: the matrix, the chunk origin, the fog and its colour, like the built-in
-        // shaders.
+        // 96 bytes: the matrix, the fog and its colour, like the built-in shaders.
         let source = "#version 450
-            layout(push_constant) uniform Draw { mat4 m; vec4 origin; vec4 fog; vec4 fog_color; } draw;
-            void main() { gl_Position = draw.m * draw.origin + draw.fog * draw.fog_color; }";
+            layout(push_constant) uniform Frame { mat4 m; vec4 fog; vec4 fog_color; } frame;
+            void main() { gl_Position = frame.m * frame.fog * frame.fog_color; }";
         assert!(compiles_for(source, ShaderStage::Vertex, &CHUNK));
     }
 
     #[test]
     fn push_constants_one_vec4_past_the_range_are_rejected() {
-        // 128 bytes: one `vec4` more than the pipeline provides, though every device has 128.
+        // 112 bytes: the per-mesh origin push that decision 0018 removed.
         let source = "#version 450
             layout(push_constant) uniform Draw {
-                mat4 m; vec4 origin; vec4 fog; vec4 fog_color; vec4 extra;
+                mat4 m; vec4 origin; vec4 fog; vec4 fog_color;
             } draw;
-            void main() { gl_Position = draw.m * draw.origin + draw.extra; }";
+            void main() { gl_Position = draw.m * draw.origin + draw.fog_color; }";
         let text = compile_error(source, ShaderStage::Vertex);
         assert!(
-            text.contains("128 bytes") && text.contains("112 bytes"),
+            text.contains("112 bytes") && text.contains("96 bytes"),
             "{text}"
         );
     }
@@ -304,7 +303,7 @@ void main() { broken }
     fn chunk_push_constants_in_the_fragment_stage_are_accepted() {
         // The fragment stage reads the fog from the same block.
         let source = "#version 450
-            layout(push_constant) uniform Draw { mat4 m; vec4 origin; vec4 fog; vec4 fog_color; } draw;
+            layout(push_constant) uniform Draw { mat4 m; vec4 fog; vec4 fog_color; } draw;
             layout(location = 0) out vec4 out_color;
             void main() { out_color = draw.fog_color * draw.fog.x; }";
         assert!(compiles_for(source, ShaderStage::Fragment, &CHUNK));
@@ -341,18 +340,20 @@ void main() { broken }
             .filter(|c| !c.is_whitespace())
             .collect();
         for expression in [
-            "floatt=clamp((distance-draw.fog.x)*draw.fog.z,0.0,1.0);",
+            "floatt=clamp((distance-frame.fog.x)*frame.fog.z,0.0,1.0);",
             "returnt*t*(3.0-2.0*t);",
-            "mix(texel*v_shade,draw.fog_color.rgb,fog_amount(length(v_offset)))",
+            "mix(texel*v_shade,frame.fog_color.rgb,fog_amount(length(v_offset)))",
         ] {
             assert!(source.contains(expression), "chunk.frag lacks {expression}");
         }
     }
 
-    /// The built-in `chunk.vert` places and textures a vertex exactly as `interface/chunk.rs`
-    /// documents: the position in cells times the pushed cell size gives blocks, the vertex
-    /// lies at the origin plus that, and the texture coordinates come from the blocks.
-    /// Compared with all whitespace removed, so formatting does not matter.
+    /// The built-in `chunk.vert` unpacks, places and textures a vertex exactly as
+    /// `interface/chunk.rs` documents and [`unpack`] below repeats: the quad and corner come
+    /// from the vertex index, the origin from the instance index, the position in cells times
+    /// the cell size gives blocks, the vertex lies at the origin plus that, and the texture
+    /// coordinates come from the blocks. Compared with all whitespace removed, so formatting
+    /// does not matter.
     #[test]
     fn built_in_chunk_placement_and_uvs_match_the_documented_formula() {
         let source: String = built_in("chunk.vert")
@@ -361,9 +362,19 @@ void main() { broken }
             .filter(|c| !c.is_whitespace())
             .collect();
         for expression in [
-            "vec3local=vec3(in_pos_face.xyz)*draw.chunk_origin.w;",
-            "vec3offset=local+draw.chunk_origin.xyz;",
+            "uvec2quad=quads[uint(gl_VertexIndex)>>2];",
+            "uintcorner=uint(gl_VertexIndex)&3u;",
+            "vec4origin=origins[gl_InstanceIndex];",
+            "uvec3cell=uvec3(quad.x,quad.x>>5,quad.x>>10)&31u;",
+            "uintface=min((quad.x>>25)&7u,5u);",
+            "floatwidth=float((quad.x>>15)&31u);",
+            "floatheight=float((quad.x>>20)&31u);",
+            "vec3size=vec3(1.0)+width*abs(FACE_U[face])+height*abs(FACE_V[face]);",
+            "vec3position=vec3(cell)+FACE_CORNERS[face*4u+corner]*size;",
+            "vec3local=position*origin.w;",
+            "vec3offset=local+origin.xyz;",
             "v_uv=vec2(dot(local,FACE_U[face]),dot(local,FACE_V[face]));",
+            "v_layer=quad.y&65535u;",
         ] {
             assert!(source.contains(expression), "chunk.vert lacks {expression}");
         }
@@ -409,10 +420,8 @@ void main() { broken }
 
     #[test]
     fn built_in_chunk_shaders_declare_the_documented_push_block() {
-        use crate::interface::chunk::{
-            CHUNK_ORIGIN_OFFSET, FOG_COLOR_OFFSET, FOG_OFFSET, PUSH_CONSTANT_SIZE,
-        };
-        let expected = vec![0, CHUNK_ORIGIN_OFFSET, FOG_OFFSET, FOG_COLOR_OFFSET];
+        use crate::interface::chunk::{FOG_COLOR_OFFSET, FOG_OFFSET, PUSH_CONSTANT_SIZE};
+        let expected = vec![0, FOG_OFFSET, FOG_COLOR_OFFSET];
         for (file_name, stage) in [
             ("chunk.vert", ShaderStage::Vertex),
             ("chunk.frag", ShaderStage::Fragment),
@@ -443,13 +452,94 @@ void main() { broken }
     }
 
     #[test]
-    fn wrong_vertex_input_type_is_rejected() {
+    fn any_chunk_vertex_input_is_rejected() {
+        // The chunk pipeline pulls its vertices from storage buffers (decision 0018): the
+        // 6-byte vertex of earlier packs is gone.
         let source = "#version 450
-            layout(location = 1) in vec4 block;
-            void main() { gl_Position = block; }";
+            layout(location = 0) in uvec4 in_pos_face;
+            void main() { gl_Position = vec4(in_pos_face); }";
         let text = compile_error(source, ShaderStage::Vertex);
         assert!(
-            text.contains("location 1") && text.contains("`uint`"),
+            text.contains("location 0") && text.contains("no vertex inputs"),
+            "{text}"
+        );
+    }
+
+    /// A chunk vertex shader reading the quads with `qualifier` before `buffer`.
+    fn quad_reader(qualifier: &str) -> String {
+        format!(
+            "#version 450
+            layout(set = 0, binding = 2) {qualifier} buffer Quads {{ uvec2 quads[]; }};
+            void main() {{ gl_Position = vec4(vec2(quads[gl_VertexIndex]), 0.0, 1.0); }}"
+        )
+    }
+
+    /// Whether `words` contain the SPIR-V literal string `text` (nul-terminated, little-endian
+    /// words, as SPIR-V stores strings).
+    fn spirv_has_string(words: &[u32], text: &str) -> bool {
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut wanted = text.as_bytes().to_vec();
+        wanted.push(0);
+        bytes.windows(wanted.len()).any(|window| window == wanted)
+    }
+
+    /// Decision 0018, "Risks": naga writes read-only storage buffers as SPIR-V 1.0 with the
+    /// `StorageBuffer` storage class, which needs `SPV_KHR_storage_buffer_storage_class`
+    /// (the device extension `Gpu::new` requires), and decorates them `NonWritable`, so the
+    /// vertex stage needs no `vertexPipelineStoresAndAtomics`.
+    #[test]
+    fn naga_writes_read_only_storage_buffers_for_vulkan_1_0() {
+        /// SPIR-V 1.0 in the version word.
+        const SPIRV_1_0: u32 = 0x0001_0000;
+        /// `OpDecorate` with three words (target, decoration); `NonWritable` is decoration 24.
+        const DECORATE_NON_WRITABLE: [u32; 3] = [3 << 16 | 71, 0, 24];
+        let shaders =
+            load_pipeline_shaders(&built_in("chunk.vert"), &built_in("chunk.frag"), &CHUNK)
+                .unwrap();
+        let words = &shaders.vertex;
+        assert_eq!(words[1], SPIRV_1_0);
+        assert!(spirv_has_string(
+            words,
+            "SPV_KHR_storage_buffer_storage_class"
+        ));
+        let non_writable = words
+            .windows(3)
+            .filter(|w| w[0] == DECORATE_NON_WRITABLE[0] && w[2] == DECORATE_NON_WRITABLE[2]);
+        // Both buffers: the quads and the origins.
+        assert!(non_writable.count() >= 2);
+    }
+
+    #[test]
+    fn a_read_only_storage_buffer_in_the_chunk_vertex_shader_is_accepted() {
+        assert!(compiles_for(
+            &quad_reader("readonly"),
+            ShaderStage::Vertex,
+            &CHUNK
+        ));
+    }
+
+    #[test]
+    fn a_writable_storage_buffer_is_rejected() {
+        // (A `writeonly` buffer is refused by naga's own validation already.)
+        let source = "#version 450
+            layout(set = 0, binding = 2) buffer Quads { uvec2 quads[]; };
+            void main() { quads[gl_VertexIndex] = uvec2(1u); gl_Position = vec4(0.0); }";
+        let text = compile_error(source, ShaderStage::Vertex);
+        assert!(text.contains("`readonly buffer`"), "{text}");
+        // Declared without readonly but only read: still refused, the declaration counts.
+        let text = compile_error(&quad_reader(""), ShaderStage::Vertex);
+        assert!(text.contains("`readonly buffer`"), "{text}");
+    }
+
+    #[test]
+    fn the_quads_in_the_fragment_stage_are_rejected() {
+        let source = "#version 450
+            layout(set = 0, binding = 2) readonly buffer Quads { uvec2 quads[]; };
+            layout(location = 0) out vec4 out_color;
+            void main() { out_color = vec4(quads[0].xyxy); }";
+        let text = compile_error(source, ShaderStage::Fragment);
+        assert!(
+            text.contains("only available in the vertex stage"),
             "{text}"
         );
     }
@@ -505,11 +595,11 @@ void main() { broken }
     fn a_resource_at_an_unknown_binding_is_rejected() {
         let source = textured_fragment(
             "layout(set = 0, binding = 0) uniform texture2DArray block_textures;
-             layout(set = 0, binding = 2) uniform sampler block_sampler;",
+             layout(set = 0, binding = 4) uniform sampler block_sampler;",
         );
         let text = compile_error(&source, ShaderStage::Fragment);
         assert!(
-            text.contains("block_sampler") && text.contains("binding 2"),
+            text.contains("block_sampler") && text.contains("binding 4"),
             "{text}"
         );
         assert!(text.contains("set 0, binding 1 (`sampler`"), "{text}");
@@ -559,9 +649,9 @@ void main() { broken }
     }
 
     #[test]
-    fn a_storage_buffer_is_rejected() {
+    fn a_storage_buffer_where_the_textures_are_is_rejected() {
         let source = "#version 450
-            layout(set = 0, binding = 0) buffer Data { vec4 colors[]; } data;
+            layout(set = 0, binding = 0) readonly buffer Data { vec4 colors[]; } data;
             layout(location = 0) out vec4 out_color;
             void main() { out_color = data.colors[0]; }";
         let text = compile_error(source, ShaderStage::Fragment);
@@ -730,9 +820,9 @@ void main() { broken }
         );
     }
 
-    /// The `vec3` entries of the GLSL array constant `name` in `source`, one per face, in
-    /// the order of `Face::ALL`. Expects the plain layout of the built-in shader:
-    /// `const vec3 NAME[6] = vec3[6](vec3(a, b, c), ...);`.
+    /// The `vec3` entries of the GLSL array constant `name` in `source`, in order (one per
+    /// face for the per-face tables). Expects the plain layout of the built-in shader:
+    /// `const vec3 NAME[N] = vec3[N](vec3(a, b, c), ...);`.
     fn vec3_table(source: &str, name: &str) -> Vec<[f32; 3]> {
         let start = source
             .find(&format!("const vec3 {name}["))
@@ -796,5 +886,112 @@ void main() { broken }
                 assert_eq!(v, down, "{face:?} is not upright");
             }
         }
+    }
+
+    /// The tables `chunk.vert` unpacks a quad with.
+    struct ShaderTables {
+        corners: Vec<[f32; 3]>,
+        u_axes: Vec<[f32; 3]>,
+        v_axes: Vec<[f32; 3]>,
+    }
+
+    impl ShaderTables {
+        fn of_built_in() -> Self {
+            let source = built_in("chunk.vert").text;
+            Self {
+                corners: vec3_table(&source, "FACE_CORNERS"),
+                u_axes: vec3_table(&source, "FACE_U"),
+                v_axes: vec3_table(&source, "FACE_V"),
+            }
+        }
+    }
+
+    /// Reference unpack: corner `corner` of the packed quad `quad` in cells, its face and its
+    /// layer, with the same arithmetic as the built-in `chunk.vert` (pinned line by line in
+    /// `built_in_chunk_placement_and_uvs_match_the_documented_formula`) and its own tables.
+    fn unpack(tables: &ShaderTables, quad: [u32; 2], corner: u32) -> ([f32; 3], u32, u32) {
+        let x = quad[0];
+        let cell = [x & 31, (x >> 5) & 31, (x >> 10) & 31];
+        let face = ((x >> 25) & 7).min(5);
+        let width = ((x >> 15) & 31) as f32;
+        let height = ((x >> 20) & 31) as f32;
+        let (u, v) = (tables.u_axes[face as usize], tables.v_axes[face as usize]);
+        let size: [f32; 3] =
+            std::array::from_fn(|k| 1.0 + width * u[k].abs() + height * v[k].abs());
+        let unit = tables.corners[(face * 4 + corner) as usize];
+        let position = std::array::from_fn(|k| cell[k] as f32 + unit[k] * size[k]);
+        (position, face, quad[1] & 0xFFFF)
+    }
+
+    /// Chunks with every kind of face: generated terrain with ten block kinds, a checkerboard
+    /// (the most quads) and a lone corner block.
+    fn test_chunks() -> Vec<vox_world::Chunk> {
+        use vox_world::{BlockId, Chunk, ChunkPos, LocalPos, TerrainBlocks, generate_chunk};
+        let blocks = TerrainBlocks {
+            grass: BlockId(1),
+            dirt: BlockId(2),
+            stone: BlockId(3),
+            sand: BlockId(4),
+            gravel: BlockId(5),
+            snow: BlockId(6),
+            water: BlockId(7),
+            log: BlockId(8),
+            leaves: BlockId(9),
+            bedrock: BlockId(10),
+        };
+        let mut chunks: Vec<Chunk> = (-2..2)
+            .map(|y| generate_chunk(1, ChunkPos::new(3, y, -5), &blocks))
+            .collect();
+        let mut checkerboard = Chunk::new();
+        for pos in LocalPos::all() {
+            if (pos.x() + pos.y() + pos.z()) % 2 == 0 {
+                checkerboard.set(pos, BlockId(2));
+            }
+        }
+        chunks.push(checkerboard);
+        let mut corner = Chunk::new();
+        if let Some(pos) = LocalPos::new(31, 31, 31) {
+            corner.set(pos, BlockId(4));
+        }
+        chunks.push(corner);
+        chunks
+    }
+
+    /// Decision 0018, point 5: for every quad of the test chunks, the shader's arithmetic and
+    /// tables give the four corners, face and layer of the old 6-byte vertices, and the shared
+    /// index buffer the old indices, so the winding is unchanged.
+    #[test]
+    fn the_shader_unpacks_every_quad_to_the_old_vertices_and_winding() {
+        use vox_world::{Face, FaceTextures, TextureLayer, build_mesh};
+
+        use crate::draw_list::quad_index_bytes;
+        let tables = ShaderTables::of_built_in();
+        assert_eq!(tables.corners.len(), Face::COUNT * 4);
+        // A distinct layer for every face of every block, so a swapped face shows.
+        let layers = (0..=10_u16)
+            .map(|block| std::array::from_fn(|face| TextureLayer(block * 6 + face as u16)))
+            .collect();
+        let textures = FaceTextures::from_layers(layers);
+        let mut quads_seen = 0;
+        for chunk in test_chunks() {
+            let mesh = build_mesh(&chunk, &textures);
+            let quads = mesh.pack_quads();
+            for (index, quad) in quads.iter().enumerate() {
+                for corner in 0..4 {
+                    let vertex = mesh.vertices[index * 4 + corner];
+                    let (position, face, layer) = unpack(&tables, quad.0, corner as u32);
+                    assert_eq!(position, vertex.position.map(f32::from), "quad {quad:?}");
+                    assert_eq!(face, u32::from(vertex.face));
+                    assert_eq!(layer, u32::from(vertex.texture.0));
+                }
+            }
+            let indices: Vec<u8> = mesh.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+            assert_eq!(quad_index_bytes(quads.len() as u32), indices);
+            quads_seen += quads.len();
+        }
+        assert!(
+            quads_seen > 98_304,
+            "the checkerboard alone has 98,304 quads"
+        );
     }
 }

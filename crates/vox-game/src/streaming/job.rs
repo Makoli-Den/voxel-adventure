@@ -8,9 +8,9 @@
 //! which is cheap next to meshing.
 
 use vox_world::{
-    Chunk, ChunkMesh, ChunkPos, ChunkVertex, Face, FaceTextures, Neighbours, TerrainBlocks,
-    TilePos, World, build_mesh_with_neighbours_into, build_tile_mesh_into, column_span,
-    generate_chunk, generate_column, generate_lod_chunk, solid_chunk,
+    Chunk, ChunkMesh, ChunkPos, ChunkQuad, Face, FaceTextures, Neighbours, TerrainBlocks, TilePos,
+    World, build_mesh_with_neighbours_into, build_tile_mesh_into, column_span, generate_chunk,
+    generate_column, generate_lod_chunk, solid_chunk,
 };
 
 use super::column::{Column, ColumnSpans, Span};
@@ -94,10 +94,10 @@ impl BuiltColumn {
     }
 }
 
-/// Bytes of a mesh's vertices and indices: what its GPU buffer holds, short of the few bytes
-/// of alignment between the two parts. The estimate of GPU mesh memory adds these up.
+/// Bytes of a mesh's packed quads: what the renderer's mesh pool holds of it, short of the
+/// rounding of its pool block (decision 0018). The estimate of GPU mesh memory adds these up.
 pub fn mesh_bytes(mesh: &ChunkMesh) -> usize {
-    mesh.vertices.len() * size_of::<ChunkVertex>() + mesh.indices.len() * size_of::<u32>()
+    mesh.quad_count() * ChunkQuad::BYTES
 }
 
 /// An exact-size copy of `scratch`, or an empty mesh when nothing is visible.

@@ -1,31 +1,24 @@
-//! Block textures on the GPU: the 2D array image and the descriptor set the chunk pipeline
-//! samples it through (decision 0013, sections "Textures" and "Descriptors").
+//! Block textures on the GPU: the 2D array image the chunk pipeline samples (decision 0013,
+//! section "Textures"; the descriptor sets that point at it are in `chunk_sets`).
 //!
 //! [`TextureArray`] is one device-local `R8G8B8A8_UNORM` image with optimal tiling, filled
 //! once through a host-visible staging buffer, every mip level at once (the chain is built
-//! on the CPU by [`MipChain`]). [`BlockTextureSet`] owns the descriptor set layout, pool, set
-//! and sampler; the set is pointed at a new array when the textures are replaced.
+//! on the CPU by [`MipChain`]).
 
 use ash::vk;
 
 use super::buffer::Buffer;
 use super::gpu::Gpu;
-use super::interface;
 use super::memory;
 use super::one_time::OneTimeCommands;
 use crate::RenderError;
 use crate::TextureLayers;
-use crate::interface::PipelineInterface;
-use crate::interface::chunk::{BLOCK_SAMPLER_BINDING, BLOCK_TEXTURES_BINDING};
 use crate::mipmap::{MipChain, MipLevel, mip_level_count};
 
 /// The image format: 8-bit RGBA used as stored. Vulkan 1.0 requires every device to support
 /// it for sampling with optimal tiling and linear filtering; the sampler's `LINEAR` mip mode
 /// needs the latter (`SAMPLED_IMAGE_FILTER_LINEAR`), so no capability check is required.
 const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
-
-/// The only descriptor set the pool hands out: the block textures'.
-const MAX_SETS: u32 = 1;
 
 /// The whole color image: every layer of every mip level.
 fn color_range(layer_count: u32, mip_levels: u32) -> vk::ImageSubresourceRange {
@@ -262,170 +255,9 @@ fn copy_regions(levels: &[MipLevel], layer_count: u32) -> Vec<vk::BufferImageCop
         .collect()
 }
 
-/// The descriptor set the chunk pipeline reads its block textures through, with its layout,
-/// its pool and the sampler bound in it.
-pub struct BlockTextureSet {
-    device: ash::Device,
-    layout: vk::DescriptorSetLayout,
-    pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
-    sampler: vk::Sampler,
-}
-
-impl BlockTextureSet {
-    /// Creates the layout from `interface` (the chunk pipeline's), one set and the sampler,
-    /// and writes the sampler into the set. The image binding stays empty until
-    /// [`Self::point_at`]; the set must not be bound before that.
-    pub fn new(device: &ash::Device, interface: &PipelineInterface) -> Result<Self, RenderError> {
-        // Null handles until created: `Drop` destroys whatever exists if a step fails.
-        let mut set = Self {
-            device: device.clone(),
-            layout: vk::DescriptorSetLayout::null(),
-            pool: vk::DescriptorPool::null(),
-            set: vk::DescriptorSet::null(),
-            sampler: vk::Sampler::null(),
-        };
-        let bindings = interface::descriptor_set_bindings(interface);
-        let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
-        // SAFETY: the device is alive and the create info with its array outlives the call.
-        // The bindings are distinct (pinned by a test of the interface).
-        set.layout = unsafe { device.create_descriptor_set_layout(&layout_info, None)? };
-        // One descriptor of each binding's type: exactly what the one set needs.
-        let pool_sizes: Vec<vk::DescriptorPoolSize> = bindings
-            .iter()
-            .map(|binding| vk::DescriptorPoolSize {
-                ty: binding.descriptor_type,
-                descriptor_count: binding.descriptor_count,
-            })
-            .collect();
-        let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(MAX_SETS)
-            .pool_sizes(&pool_sizes);
-        // SAFETY: the device is alive and the create info with its array outlives the call.
-        set.pool = unsafe { device.create_descriptor_pool(&pool_info, None)? };
-        let layouts = [set.layout];
-        let allocate_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(set.pool)
-            .set_layouts(&layouts);
-        // SAFETY: pool and layout belong to this device; the pool has room for this set.
-        let sets = unsafe { device.allocate_descriptor_sets(&allocate_info)? };
-        set.set = sets.first().copied().ok_or(RenderError::Unsupported(
-            "the driver returned no descriptor set",
-        ))?;
-        // SAFETY: the device is alive and the create info outlives the call. No optional
-        // feature is used (no anisotropy, no comparison).
-        set.sampler = unsafe { device.create_sampler(&sampler_info(), None)? };
-        set.write_sampler();
-        Ok(set)
-    }
-
-    /// The layout of the set, for the chunk pipeline's layout.
-    pub fn layout(&self) -> vk::DescriptorSetLayout {
-        self.layout
-    }
-
-    /// The set to bind for chunk draws.
-    pub fn set(&self) -> vk::DescriptorSet {
-        self.set
-    }
-
-    /// Points the image binding at `view`.
-    ///
-    /// # Safety
-    /// No pending or recorded-but-unsubmitted command buffer may use the set (the device is
-    /// idle, or the set was never bound). `view` must be a 2D array view in the
-    /// shader-read-only layout and stay alive for as long as the set is bound in any
-    /// submitted frame.
-    pub unsafe fn point_at(&self, view: vk::ImageView) {
-        let image_info = [vk::DescriptorImageInfo {
-            sampler: vk::Sampler::null(),
-            image_view: view,
-            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        }];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
-            .dst_binding(BLOCK_TEXTURES_BINDING)
-            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-            .image_info(&image_info);
-        // SAFETY: the caller guarantees the set is unused and the view valid. The binding
-        // was declared SAMPLED_IMAGE by the layout this set was allocated with.
-        unsafe { self.device.update_descriptor_sets(&[write], &[]) };
-    }
-
-    /// Writes the sampler into its binding. Done once: the sampler never changes.
-    fn write_sampler(&self) {
-        let sampler_info = [vk::DescriptorImageInfo {
-            sampler: self.sampler,
-            image_view: vk::ImageView::null(),
-            image_layout: vk::ImageLayout::UNDEFINED,
-        }];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
-            .dst_binding(BLOCK_SAMPLER_BINDING)
-            .descriptor_type(vk::DescriptorType::SAMPLER)
-            .image_info(&sampler_info);
-        // SAFETY: the set was just allocated and never bound; the sampler is alive and the
-        // binding was declared SAMPLER by the set's layout.
-        unsafe { self.device.update_descriptor_sets(&[write], &[]) };
-    }
-}
-
-impl Drop for BlockTextureSet {
-    fn drop(&mut self) {
-        // SAFETY: the renderer drops this after the device went idle and after the
-        // pipelines whose layout names the set layout. Destroying the pool frees the set.
-        // Null handles are ignored.
-        unsafe {
-            self.device.destroy_sampler(self.sampler, None);
-            self.device.destroy_descriptor_pool(self.pool, None);
-            self.device.destroy_descriptor_set_layout(self.layout, None);
-        }
-    }
-}
-
-/// Pixel-art sampling with mipmaps, the tile repeated across a greedy quad spanning several
-/// blocks. Within a level the filter is `NEAREST` both ways, so near faces keep sharp
-/// texels. Between the two levels nearest the pixel size the mode is `LINEAR`: the GPU
-/// blends them, so no visible line marks where one level hands over to the next. The LOD is
-/// not clamped (`LOD_CLAMP_NONE`): the view's level count limits it, so the one sampler
-/// fits arrays of every tile size. No anisotropy (an optional device feature).
-fn sampler_info() -> vk::SamplerCreateInfo<'static> {
-    vk::SamplerCreateInfo::default()
-        .mag_filter(vk::Filter::NEAREST)
-        .min_filter(vk::Filter::NEAREST)
-        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-        .address_mode_u(vk::SamplerAddressMode::REPEAT)
-        .address_mode_v(vk::SamplerAddressMode::REPEAT)
-        .address_mode_w(vk::SamplerAddressMode::REPEAT)
-        .anisotropy_enable(false)
-        .compare_enable(false)
-        .min_lod(0.0)
-        .max_lod(vk::LOD_CLAMP_NONE)
-        .unnormalized_coordinates(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_sampler_repeats_and_keeps_pixels_sharp() {
-        let info = sampler_info();
-        assert_eq!(info.mag_filter, vk::Filter::NEAREST);
-        assert_eq!(info.min_filter, vk::Filter::NEAREST);
-        assert_eq!(info.mipmap_mode, vk::SamplerMipmapMode::LINEAR);
-        assert_eq!(info.address_mode_u, vk::SamplerAddressMode::REPEAT);
-        assert_eq!(info.address_mode_v, vk::SamplerAddressMode::REPEAT);
-        assert_eq!(info.anisotropy_enable, vk::FALSE);
-    }
-
-    #[test]
-    fn the_sampler_reaches_the_smallest_level_of_the_largest_tile() {
-        let info = sampler_info();
-        assert_eq!(info.min_lod, 0.0);
-        let last_level = mip_level_count(TextureLayers::MAX_SIZE) - 1;
-        assert!(info.max_lod >= last_level as f32);
-    }
 
     #[test]
     fn the_image_is_a_sampled_rgba8_array() {

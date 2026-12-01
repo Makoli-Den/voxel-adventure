@@ -87,6 +87,11 @@ impl Frames {
         self.slots[slot_index(self.submitted)]
     }
 
+    /// The index of the slot [`Self::current_slot`] returns, for resources kept per slot.
+    pub fn current_index(&self) -> usize {
+        slot_index(self.submitted)
+    }
+
     /// Moves on to the next frame in flight. Call once per submitted frame, right after
     /// the submit. If the slot has a query pool, the submitted frame must have written
     /// its timestamps: the slot is flagged as having a measurement to read.

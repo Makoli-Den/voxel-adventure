@@ -2,7 +2,7 @@
 //! the camera.
 //!
 //! The mesher groups the quads of a mesh by face direction in [`Face::ALL`] order, so each
-//! direction is one contiguous range of the index buffer ([`ChunkMesh::face_index_range`]). A
+//! direction is one contiguous range of the mesh's quads (`ChunkMesh::face_quads`). A
 //! face looking along `+X` lies on a plane `x = p` inside the mesh's box
 //! (`crate::tile_box`), and the camera
 //! sees its front only from `x > p`. When the whole box lies on the far side
@@ -20,11 +20,11 @@
 //! vertices out of the box or turns faces would break that contract.
 //!
 //! Pure logic with no graphics API, so it is unit tested; the renderer turns the ranges
-//! into indexed draws.
+//! into draw commands (`crate::draw_list`).
 
 use std::ops::Range;
 
-use vox_world::{ChunkMesh, Face, INDICES_PER_QUAD};
+use vox_world::Face;
 
 /// Number of axes, the number of opposite face pairs.
 const AXIS_COUNT: usize = Face::COUNT / 2;
@@ -35,8 +35,8 @@ const AXIS_COUNT: usize = Face::COUNT / 2;
 /// and a mesh never needs more than one draw per axis.
 pub(crate) const MAX_DRAWS_PER_MESH: usize = AXIS_COUNT;
 
-/// Where the six direction groups of a mesh lie in its index buffer: group `i` (the face
-/// `Face::ALL[i]`) holds the indices `bounds[i]..bounds[i + 1]`. Storing the boundaries
+/// Where the six direction groups of a mesh lie among its quads: group `i` (the face
+/// `Face::ALL[i]`) holds the quads `bounds[i]..bounds[i + 1]`. Storing the boundaries
 /// instead of six ranges makes the groups contiguous and in order by construction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FaceGroups {
@@ -44,50 +44,47 @@ pub(crate) struct FaceGroups {
 }
 
 impl FaceGroups {
-    /// The groups of `mesh`, copied from [`ChunkMesh::face_index_range`], or `None` if the
-    /// quads per direction (`face_quads`) do not add up to the indices: drawing ranges taken
-    /// from such counts could read past the index buffer.
+    /// The groups of a mesh of `quad_count` quads with `face_quads` quads per direction (in
+    /// [`Face::ALL`] order), or `None` if the counts do not add up to `quad_count`: drawing
+    /// ranges taken from such counts could read past the mesh's quads.
     ///
-    /// Only the sum is checked, which is what keeps every draw inside the buffer. That the
+    /// Only the sum is checked, which is what keeps every draw inside the mesh. That the
     /// quads in each range really look in that direction is the mesh's contract (the greedy
     /// mesher keeps it); a mesh that breaks it may lose faces, but never draws out of range.
-    pub(crate) fn from_mesh(mesh: &ChunkMesh) -> Option<Self> {
-        let quads: u64 = mesh.face_quads.iter().map(|&count| u64::from(count)).sum();
-        // Lossless: `usize` is at most 64 bits on every supported target, and a quad count
-        // of at most 6 * u32::MAX times six indices fits a `u64`.
-        let index_count = mesh.indices.len() as u64;
-        if quads * INDICES_PER_QUAD as u64 != index_count {
+    pub(crate) fn new(face_quads: [u32; Face::COUNT], quad_count: usize) -> Option<Self> {
+        let sum: u64 = face_quads.iter().map(|&count| u64::from(count)).sum();
+        // Lossless: `usize` is at most 64 bits on every supported target.
+        if sum != quad_count as u64 {
             return None;
         }
-        let end = u32::try_from(index_count).ok()?;
-        // The sum fits `u32` (checked above), so `face_index_range` cannot overflow, and its
-        // own consistency check holds.
-        let mut bounds = [end; Face::COUNT + 1];
-        for (bound, face) in bounds.iter_mut().zip(Face::ALL) {
-            *bound = mesh.face_index_range(face).start;
+        // The sum fits `u32` once it equals a count that does, so no bound below overflows.
+        u32::try_from(quad_count).ok()?;
+        let mut bounds = [0; Face::COUNT + 1];
+        for (face_index, &count) in face_quads.iter().enumerate() {
+            bounds[face_index + 1] = bounds[face_index] + count;
         }
         Some(Self { bounds })
     }
 
-    /// The indices of the group of the face at `face_index` in [`Face::ALL`].
+    /// The quads of the group of the face at `face_index` in [`Face::ALL`].
     fn group(&self, face_index: usize) -> Range<u32> {
         self.bounds[face_index]..self.bounds[face_index + 1]
     }
 }
 
-/// A part of a mesh's index buffer to draw: `count` indices from `first` on, exactly the
-/// `firstIndex` and `indexCount` of an indexed draw.
+/// A part of a mesh's quads to draw: `count` quads from `first` on, counted from the mesh's
+/// first quad.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IndexRange {
-    /// The first index to draw.
+pub(crate) struct QuadRange {
+    /// The first quad to draw.
     pub(crate) first: u32,
-    /// How many indices to draw, never zero in a [`DrawRanges`].
+    /// How many quads to draw, never zero in a [`DrawRanges`].
     pub(crate) count: u32,
 }
 
-impl IndexRange {
-    /// The index after the last one drawn. Cannot overflow: ranges come from a buffer of at
-    /// most `u32::MAX` indices.
+impl QuadRange {
+    /// The quad after the last one drawn. Cannot overflow: ranges come from a mesh of at
+    /// most `u32::MAX` quads.
     fn end(self) -> u32 {
         self.first + self.count
     }
@@ -96,13 +93,13 @@ impl IndexRange {
 /// The draws of one mesh, at most [`MAX_DRAWS_PER_MESH`], on the stack.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DrawRanges {
-    ranges: [IndexRange; MAX_DRAWS_PER_MESH],
+    ranges: [QuadRange; MAX_DRAWS_PER_MESH],
     len: usize,
 }
 
 impl DrawRanges {
-    /// The draws, in index buffer order, none empty, no two touching.
-    pub(crate) fn as_slice(&self) -> &[IndexRange] {
+    /// The draws, in quad order, none empty, no two touching.
+    pub(crate) fn as_slice(&self) -> &[QuadRange] {
         &self.ranges[..self.len]
     }
 
@@ -123,7 +120,7 @@ impl DrawRanges {
             last.count = range.end - last.first;
             return;
         }
-        self.ranges[self.len] = IndexRange {
+        self.ranges[self.len] = QuadRange {
             first: range.start,
             count,
         };
@@ -131,10 +128,9 @@ impl DrawRanges {
     }
 }
 
-/// The parts of a mesh's index buffer that can face a camera at the origin, for the mesh's
-/// box from `min` to `max` relative to the camera (camera-relative space, as the frustum
-/// test uses). Empty groups are skipped and groups next to each other in the buffer are
-/// merged into one draw.
+/// The parts of a mesh's quads that can face a camera at the origin, for the mesh's box from
+/// `min` to `max` relative to the camera (camera-relative space, as the frustum test uses).
+/// Empty groups are skipped and groups next to each other are merged into one draw.
 // HOT PATH: runs for every chunk in view every frame. Six direction tests of one comparison
 // each over fixed-size arrays on the stack; nothing is allocated.
 pub(crate) fn visible_ranges(min: [f32; 3], max: [f32; 3], groups: &FaceGroups) -> DrawRanges {
@@ -178,34 +174,27 @@ mod tests {
         usize::from(face.index())
     }
 
-    /// Groups with `quads[i]` quads of `Face::ALL[i]`, built from a mesh whose indices
-    /// match, so they go through the same path as a real upload.
+    /// Groups with `quads[i]` quads of `Face::ALL[i]`, through the same path as a real upload.
     fn groups(quads: [u32; Face::COUNT]) -> FaceGroups {
         let total: u32 = quads.iter().sum();
-        let mesh = ChunkMesh {
-            vertices: Vec::new(),
-            indices: vec![0; (total as usize) * INDICES_PER_QUAD],
-            face_quads: quads,
-        };
-        FaceGroups::from_mesh(&mesh).expect("the counts match the indices")
+        FaceGroups::new(quads, total as usize).expect("the counts match")
     }
 
-    /// One quad in every direction: group `i` holds indices `6 * i..6 * (i + 1)`.
+    /// One quad in every direction: group `i` holds quad `i`.
     fn one_quad_each() -> FaceGroups {
         groups([1; Face::COUNT])
     }
 
-    /// The faces whose indices `draws` covers, in `Face::ALL` order, for groups of one quad.
+    /// The faces whose quad `draws` covers, in `Face::ALL` order, for groups of one quad.
     fn faces_drawn(draws: &DrawRanges) -> Vec<Face> {
-        let quad = INDICES_PER_QUAD as u32;
         Face::ALL
             .into_iter()
             .filter(|&face| {
-                let start = index(face) as u32 * quad;
+                let quad = index(face) as u32;
                 draws
                     .as_slice()
                     .iter()
-                    .any(|r| r.first <= start && start + quad <= r.end())
+                    .any(|r| r.first <= quad && quad < r.end())
             })
             .collect()
     }
@@ -232,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_follow_face_index_range_of_a_real_mesh() {
+    fn groups_follow_the_packed_quads_of_a_real_mesh() {
         let mut chunk = Chunk::new();
         for (x, y, z) in [(1, 1, 1), (2, 1, 1), (5, 6, 7)] {
             if let Some(pos) = LocalPos::new(x, y, z) {
@@ -240,23 +229,22 @@ mod tests {
             }
         }
         let mesh = build_mesh(&chunk, &FaceTextures::default());
-        let groups = FaceGroups::from_mesh(&mesh).expect("the mesher fills face_quads");
+        let quads = mesh.pack_quads();
+        let groups = FaceGroups::new(mesh.face_quads, quads.len()).expect("the mesher fills them");
         for face in Face::ALL {
-            assert_eq!(groups.group(index(face)), mesh.face_index_range(face));
+            let range = groups.group(index(face));
+            assert!(!range.is_empty());
+            for quad in &quads[range.start as usize..range.end as usize] {
+                assert_eq!(quad.face(), face);
+            }
         }
-        assert_eq!(groups.bounds[Face::COUNT] as usize, mesh.indices.len());
+        assert_eq!(groups.bounds[Face::COUNT] as usize, quads.len());
     }
 
     #[test]
     fn camera_inside_the_box_draws_all_six_directions_in_one_draw() {
         let draws = visible_ranges([-1.0; 3], [31.0; 3], &one_quad_each());
-        assert_eq!(
-            draws.as_slice(),
-            [IndexRange {
-                first: 0,
-                count: 36
-            }]
-        );
+        assert_eq!(draws.as_slice(), [QuadRange { first: 0, count: 6 }]);
     }
 
     #[test]
@@ -303,8 +291,8 @@ mod tests {
                         assert_eq!(drawn.contains(&face), expected, "{face:?} at {min:?}");
                     }
                     assert!(draws.as_slice().len() <= MAX_DRAWS_PER_MESH);
-                    let triangles: u32 = draws.as_slice().iter().map(|r| r.count).sum();
-                    assert_eq!(triangles as usize, drawn.len() * INDICES_PER_QUAD);
+                    let quads: u32 = draws.as_slice().iter().map(|r| r.count).sum();
+                    assert_eq!(quads as usize, drawn.len());
                 }
             }
         }
@@ -338,28 +326,16 @@ mod tests {
     #[test]
     fn a_box_that_is_not_a_number_draws_everything() {
         let draws = visible_ranges([f32::NAN; 3], [f32::NAN; 3], &one_quad_each());
-        assert_eq!(
-            draws.as_slice(),
-            [IndexRange {
-                first: 0,
-                count: 36
-            }]
-        );
+        assert_eq!(draws.as_slice(), [QuadRange { first: 0, count: 6 }]);
     }
 
     #[test]
     fn empty_groups_are_skipped_and_do_not_split_a_draw() {
         // Only +X and -Y have quads; with the camera inside, both draw, as one range,
-        // because the empty groups between them take no room in the buffer.
+        // because the empty groups between them take no room among the quads.
         let groups = groups([2, 0, 0, 3, 0, 0]);
         let draws = visible_ranges([-1.0; 3], [31.0; 3], &groups);
-        assert_eq!(
-            draws.as_slice(),
-            [IndexRange {
-                first: 0,
-                count: 30
-            }]
-        );
+        assert_eq!(draws.as_slice(), [QuadRange { first: 0, count: 5 }]);
         // A mesh with nothing facing the camera draws nothing.
         let (min, max) = chunk_box([10.0, 10.0, -5.0]);
         let only_up = self::groups([0, 0, 4, 0, 0, 0]);
@@ -377,17 +353,16 @@ mod tests {
             [NegX, PosY, PosZ],
             "the box test itself"
         );
-        let quad = INDICES_PER_QUAD as u32;
         assert_eq!(
             draws.as_slice(),
             [
-                IndexRange {
-                    first: quad * index(NegX) as u32,
-                    count: 2 * quad
+                QuadRange {
+                    first: index(NegX) as u32,
+                    count: 2
                 },
-                IndexRange {
-                    first: quad * index(PosZ) as u32,
-                    count: quad
+                QuadRange {
+                    first: index(PosZ) as u32,
+                    count: 1
                 },
             ]
         );
@@ -400,21 +375,15 @@ mod tests {
     }
 
     #[test]
-    fn counts_that_do_not_add_up_to_the_indices_are_refused() {
-        let mesh = |indices: usize, face_quads| ChunkMesh {
-            vertices: Vec::new(),
-            indices: vec![0; indices],
-            face_quads,
-        };
-        let six = INDICES_PER_QUAD;
-        assert!(FaceGroups::from_mesh(&mesh(six, [1, 0, 0, 0, 0, 0])).is_some());
-        assert!(FaceGroups::from_mesh(&mesh(six, [0; Face::COUNT])).is_none());
-        assert!(FaceGroups::from_mesh(&mesh(six, [1, 1, 0, 0, 0, 0])).is_none());
-        assert!(FaceGroups::from_mesh(&mesh(3, [0; Face::COUNT])).is_none());
+    fn counts_that_do_not_add_up_to_the_quads_are_refused() {
+        assert!(FaceGroups::new([1, 0, 0, 0, 0, 0], 1).is_some());
+        assert!(FaceGroups::new([0; Face::COUNT], 1).is_none());
+        assert!(FaceGroups::new([1, 1, 0, 0, 0, 0], 1).is_none());
         // Counts whose sum overflows u32 must not wrap around to a match.
         let huge = [u32::MAX, 1, 0, 0, 0, 0];
-        assert!(FaceGroups::from_mesh(&mesh(0, huge)).is_none());
-        assert!(FaceGroups::from_mesh(&mesh(0, [0; Face::COUNT])).is_some());
+        assert!(FaceGroups::new(huge, 0).is_none());
+        assert!(FaceGroups::new(huge, u32::MAX as usize + 1).is_none());
+        assert!(FaceGroups::new([0; Face::COUNT], 0).is_some());
     }
 
     #[test]
@@ -426,7 +395,7 @@ mod tests {
         assert_eq!(draws.as_slice().len(), MAX_DRAWS_PER_MESH);
         assert_eq!(
             draws.as_slice()[MAX_DRAWS_PER_MESH - 1],
-            IndexRange {
+            QuadRange {
                 first: 20,
                 count: 15
             }
@@ -495,12 +464,7 @@ mod timing {
                 let n = (x + 2 * z).unsigned_abs() % 7;
                 let quads = [20 + n, 18 + n, 90 + n, n % 2, 19 + n, 21 + n];
                 let total: u32 = quads.iter().sum();
-                let mesh = ChunkMesh {
-                    vertices: Vec::new(),
-                    indices: vec![0; total as usize * INDICES_PER_QUAD],
-                    face_quads: quads,
-                };
-                let groups = FaceGroups::from_mesh(&mesh).expect("counts match");
+                let groups = FaceGroups::new(quads, total as usize).expect("counts match");
                 meshes.push((ChunkPos::new(x, 1, z), groups));
             }
         }
@@ -548,17 +512,17 @@ mod timing {
         // S2b: the same test, then the ranges of the directions facing the camera, summed
         // the way the renderer feeds its statistics.
         let new = || {
-            let mut indices = 0u64;
+            let mut quads = 0u64;
             for (pos, groups) in black_box(&meshes) {
                 let (min, max) = chunk_box(*pos);
                 if !frustum.may_see_box(min, max) {
                     continue;
                 }
                 for range in visible_ranges(min, max, groups).as_slice() {
-                    indices += u64::from(range.count);
+                    quads += u64::from(range.count);
                 }
             }
-            indices
+            quads
         };
         let in_view = old();
         let mut draws = 0;

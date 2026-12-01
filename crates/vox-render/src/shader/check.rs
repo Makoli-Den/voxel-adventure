@@ -8,7 +8,7 @@
 //! Every check compares against the pipeline's own [`PipelineInterface`] from
 //! `crate::interface`. Checked: descriptor resources (every buffer, image or sampler the
 //! module declares, used or not, must be one the interface lists, at its set and binding,
-//! of its kind, in its stage), push constants (only
+//! of its kind, in its stage; storage buffers read-only), push constants (only
 //! in the interface's stages, at most its size in bytes), vertex inputs (locations and
 //! exact types of the interface's attributes, built-ins limited to vertex and instance
 //! index), and every fragment input location against a vertex output of the same scalar
@@ -19,7 +19,7 @@
 use naga::proc::Layouter;
 use naga::{
     AddressSpace, Binding, BuiltIn, EntryPoint, GlobalVariable, Handle, ImageClass, ImageDimension,
-    Module, Scalar, ScalarKind, ShaderStage, Type, TypeInner,
+    Module, Scalar, ScalarKind, ShaderStage, StorageAccess, Type, TypeInner,
 };
 
 use crate::interface::{PipelineInterface, ResourceKind, Stage};
@@ -161,10 +161,19 @@ fn provided_resources(interface: &PipelineInterface) -> String {
     format!("the pipeline provides {}", list.join("; "))
 }
 
-/// Whether a global in `space` with type `inner` is exactly a resource of `kind`.
+/// Whether a global in `space` with type `inner` is exactly a resource of `kind`. A storage
+/// buffer must be read-only; its contents (the block's members) are not compared: reads stay
+/// inside the bound range whatever the shader declares, because the SPIR-V writer clamps every
+/// index (`BoundsCheckPolicy::Restrict`).
 fn is_kind(kind: ResourceKind, space: AddressSpace, inner: &TypeInner) -> bool {
+    if kind == ResourceKind::StorageBuffer {
+        return space
+            == AddressSpace::Storage {
+                access: StorageAccess::LOAD,
+            };
+    }
     if space != AddressSpace::Handle {
-        return false; // buffers: no pipeline provides one
+        return false; // a buffer where an image or a sampler is bound
     }
     match kind {
         ResourceKind::SampledImage2DArray => matches!(
@@ -179,6 +188,7 @@ fn is_kind(kind: ResourceKind, space: AddressSpace, inner: &TypeInner) -> bool {
             }
         ),
         ResourceKind::Sampler => matches!(inner, TypeInner::Sampler { comparison: false }),
+        ResourceKind::StorageBuffer => false, // handled above
     }
 }
 
@@ -252,6 +262,11 @@ fn check_attribute(
     declared: Option<Shape>,
 ) -> Result<(), String> {
     let Some(attribute) = interface.attribute(location) else {
+        if interface.attributes.is_empty() {
+            return Err(format!(
+                "vertex input at location {location} does not exist; the pipeline has no vertex inputs"
+            ));
+        }
         let provided: Vec<String> = interface
             .attributes
             .iter()

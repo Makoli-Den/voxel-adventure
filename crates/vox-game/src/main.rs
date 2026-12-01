@@ -44,7 +44,7 @@ use vox_render::{
     CameraView, DepthMode, Fog, RenderError, RenderStats, Renderer, ShaderSources, TextureLayers,
     create_renderer,
 };
-use vox_world::{BlockId, BlockRegistry, ChunkMesh, TilePos, World, raycast_with};
+use vox_world::{BlockId, BlockRegistry, ChunkMesh, ChunkQuad, TilePos, World, raycast_with};
 use winit::application::ApplicationHandler;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
@@ -99,6 +99,19 @@ const CAMERA_START_PITCH: f32 = -0.35;
 const MOVE_SPEED: f32 = 40.0;
 /// How far the camera turns per pixel of mouse motion, in radians.
 const LOOK_SENSITIVITY: f32 = 0.0025;
+
+/// Hands `mesh` to the renderer as the mesh of `tile`, packed into quads in the reused
+/// `scratch` (decision 0018). An empty mesh removes the tile's entry.
+fn upload(
+    renderer: &mut Box<dyn Renderer>,
+    tile: TilePos,
+    mesh: &ChunkMesh,
+    scratch: &mut Vec<ChunkQuad>,
+) -> Result<(), RenderError> {
+    scratch.clear();
+    mesh.pack_quads_into(scratch);
+    renderer.set_tile_mesh(tile, scratch, mesh.face_quads)
+}
 
 /// Bytes in a mebibyte, for the memory figures of the log lines.
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
@@ -251,6 +264,8 @@ struct App {
     edited: EditedChunks,
     /// Reused for the mesh of every chunk rebuilt after an edit.
     edit_scratch: ChunkMesh,
+    /// Reused for the packed quads of every mesh handed to the renderer.
+    quad_scratch: Vec<ChunkQuad>,
     camera: Camera,
     /// The horizon in blocks the game streams tiles to: the option, lowered for the mesh
     /// budget and the depth buffer when the renderer starts (0: no tiles).
@@ -344,6 +359,7 @@ impl App {
             liquid: content.terrain.water,
             edited: EditedChunks::default(),
             edit_scratch: ChunkMesh::default(),
+            quad_scratch: Vec::new(),
             camera: Camera::new(
                 camera_start(WORLD_SEED),
                 CAMERA_START_YAW,
@@ -551,11 +567,11 @@ impl App {
             .iter()
             .filter(|(pos, _)| !kept.contains(pos))
         {
-            renderer.set_tile_mesh(TilePos::chunk(*pos), mesh)?;
+            upload(renderer, TilePos::chunk(*pos), mesh, &mut self.quad_scratch)?;
             uploaded += 1;
         }
         for (tile, mesh) in &changes.tile_uploads {
-            renderer.set_tile_mesh(*tile, mesh)?;
+            upload(renderer, *tile, mesh, &mut self.quad_scratch)?;
             uploaded += 1;
         }
         if uploaded > 0 {
@@ -578,7 +594,8 @@ impl App {
                 pos,
                 &mut self.edit_scratch,
             ) {
-                renderer.set_tile_mesh(TilePos::chunk(pos), &self.edit_scratch)?;
+                let tile = TilePos::chunk(pos);
+                upload(renderer, tile, &self.edit_scratch, &mut self.quad_scratch)?;
             }
         }
         if let Some(line) = self.fill.line_once(streamer) {
@@ -671,7 +688,8 @@ impl App {
                 &mut self.edit_scratch,
             ) {
                 // An empty mesh removes the chunk's entry, so a chunk that was dug empty vanishes.
-                renderer.set_tile_mesh(TilePos::chunk(*pos), &self.edit_scratch)?;
+                let tile = TilePos::chunk(*pos);
+                upload(renderer, tile, &self.edit_scratch, &mut self.quad_scratch)?;
             }
         }
         let created = done.created + mod_created;

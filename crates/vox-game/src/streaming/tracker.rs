@@ -545,9 +545,9 @@ mod tests {
     #[test]
     fn the_memory_estimate_follows_the_loaded_meshes() {
         let mut tracker: Tracker<u8, ChunkMesh> = Tracker::default();
-        let mesh = |indices: usize| ChunkMesh {
+        let mesh = |quads: usize| ChunkMesh {
             vertices: Vec::new(),
-            indices: vec![0; indices],
+            indices: vec![0; quads * vox_world::INDICES_PER_QUAD],
             face_quads: [0; vox_world::Face::COUNT],
         };
         tracker.retarget(&[(0, 1), (1, 2)], |_| true);
@@ -558,9 +558,9 @@ mod tests {
         tracker.finish(2, mesh(5));
         let (taken, used) = tracker.take_loaded(usize::MAX);
         assert_eq!((taken.len(), used), (2, 2));
-        let index_bytes = std::mem::size_of::<u32>();
-        assert_eq!(tracker.progress().mesh_bytes, 8 * index_bytes);
+        let quad_bytes = vox_world::ChunkQuad::BYTES;
+        assert_eq!(tracker.progress().mesh_bytes, 8 * quad_bytes);
         assert_eq!(tracker.retarget(&[], |key| key == 2), vec![1]);
-        assert_eq!(tracker.progress().mesh_bytes, 5 * index_bytes);
+        assert_eq!(tracker.progress().mesh_bytes, 5 * quad_bytes);
     }
 }

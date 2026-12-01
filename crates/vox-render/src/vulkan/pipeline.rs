@@ -45,20 +45,20 @@ struct Spec<'a> {
 impl Pipeline {
     /// Compiles the chunk shaders of `shaders` and builds the opaque, depth-tested chunk
     /// pipeline for `render_pass`, testing depth the way `depth_mode` maps it.
-    /// `texture_set_layout` must be the layout built from `chunk::INTERFACE` (see
-    /// `texture::BlockTextureSet`); it becomes set 0.
+    /// `set_layout` must be the layout built from `chunk::INTERFACE` (see
+    /// `chunk_sets::ChunkSets`); it becomes set 0.
     pub fn chunk(
         device: &ash::Device,
         render_pass: &RenderPass,
         shaders: &ShaderSources,
-        texture_set_layout: vk::DescriptorSetLayout,
+        set_layout: vk::DescriptorSetLayout,
         depth_mode: DepthMode,
     ) -> Result<Self, RenderError> {
         let spec = Spec {
             vertex: &shaders.chunk_vertex,
             fragment: &shaders.chunk_fragment,
             interface: &chunk::INTERFACE,
-            set_layouts: &[texture_set_layout],
+            set_layouts: &[set_layout],
             cull_mode: vk::CullModeFlags::BACK,
             depth: depth_tested(depth_mode),
             blend: opaque(),
@@ -336,7 +336,10 @@ impl ShaderModule {
         // pipeline's own description in `crate::interface`, the same one its layout's
         // push-constant range, its descriptor set layout and its vertex input state are
         // built from: only the descriptor resources it lists, of their kind, in their
-        // stage; push constants only in the described stages and within the range,
+        // stage, storage buffers read-only (naga decorates them NonWritable, so the vertex
+        // stage needs no `vertexPipelineStoresAndAtomics`; their storage class needs
+        // `VK_KHR_storage_buffer_storage_class`, which `Gpu::new` requires and enables);
+        // push constants only in the described stages and within the range,
         // only the vertex attributes the pipeline feeds with their exact types, and
         // fragment inputs that the vertex stage writes. Do not widen either without
         // changing the device features or the pipeline.

@@ -152,13 +152,16 @@ Far away the unit is a **tile** of level 1 to `MAX_LOD_LEVEL` (4); a tile keeps 
 
 1. `ChunkStreamer::update(camera chunk)` returns `Changes`.
 2. Meshes of removed columns (every layer) and removed tiles leave the renderer first, so their
-   memory is freed before uploads.
+   pool ranges are retired before the uploads ask for new ones.
 3. `editing::apply_streamed`:
    - removed columns: their span, their `EditedChunks` entries and **every** chunk of the
      column (also chunks an edit created) leave the world;
    - loaded columns: span inserted; each chunk inserted **unless the world already has one at
      that position** (the present chunk wins). Those positions are returned as `kept`.
-4. Column meshes are uploaded except for `kept` positions; tile meshes are uploaded.
+4. Column meshes are uploaded except for `kept` positions; tile meshes are uploaded. Every
+   upload (also a remesh after an edit) goes through `upload`: the mesh is packed into 8-byte
+   quads (`ChunkMesh::pack_quads_into`, into the reused `quad_scratch`) on the main thread and
+   handed over with its `face_quads` (`Renderer::set_tile_mesh`, decision 0018).
 5. `create_chunks_beside_edits`: for each column that just arrived, in every layer under its
    span where a side neighbour holds an **edited** chunk, the column's own chunk is generated
    and both are remeshed. This closes the wall of a tunnel dug across the border.
@@ -346,9 +349,12 @@ The panel (top left, F3 hides it) is refreshed every 500 ms over the last 10 s o
 | `Keys`, `Edit` | key reminders |
 | `Place` | the selected block (name without `mod:`) |
 
-Console: with `--route`, one line per route second: FPS, average frame interval, average
-`work`, average GPU time with its chunk-pass and overlay parts (over the frames that had one),
-and the meshes and triangles of the second's last frame. The first time nothing is queued, one line gives the fill time, mesh count and memory,
+Console: with `--route`, one line per route second: FPS, average frame interval and the
+second's worst one, average `work`, average renderer recording time
+(`RenderStats::cpu_record_time`), average GPU time with its chunk-pass and overlay parts (over
+the frames that had one), and the meshes and triangles of the second's last frame. The first
+time nothing is queued, one line gives the fill time, mesh count and memory (the packed-quad
+payload, `job::mesh_bytes`: 8 bytes per quad),
 average job and upload times and the worker count. At exit the run summary adds triangles per
 tile level, the horizon, loaded counts, mesh memory and how often columns or tiles were waiting
 after the first fill.

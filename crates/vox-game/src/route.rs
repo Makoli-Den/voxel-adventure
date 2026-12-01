@@ -47,8 +47,12 @@ struct Tally {
     frames: u32,
     /// Sum of the frame intervals, in seconds.
     interval: f64,
+    /// The longest frame interval: spikes hide in the averages.
+    worst: Duration,
     /// Sum of the work times (CPU, GPU wait included, see `metrics`), in seconds.
     work: f64,
+    /// Sum of the renderer's CPU recording times (`RenderStats::cpu_record_time`), in seconds.
+    record: f64,
     /// Frames that had GPU times.
     gpu_frames: u32,
     /// Sums of the whole-frame, chunk-pass and overlay GPU times, in milliseconds.
@@ -62,7 +66,9 @@ impl Tally {
     fn add(&mut self, interval: Duration, work: Duration, stats: &RenderStats) {
         self.frames += 1;
         self.interval += interval.as_secs_f64();
+        self.worst = self.worst.max(interval);
         self.work += work.as_secs_f64();
+        self.record += stats.cpu_record_time.as_secs_f64();
         if let (Some(total), Some(chunks), Some(overlay)) =
             (stats.gpu_time, stats.gpu_chunk_time, stats.gpu_overlay_time)
         {
@@ -88,10 +94,12 @@ impl Tally {
             format!("gpu {total:.2} ms (chunks {chunks:.2}, overlay {overlay:.2})")
         };
         Some(format!(
-            "Route {second:>2} s: {:.0} fps | frame {:.2} ms | work {:.2} ms | {gpu} | {} meshes, {} triangles",
+            "Route {second:>2} s: {:.0} fps | frame {:.2} ms (worst {:.2}) | work {:.2} ms | record {:.3} ms | {gpu} | {} meshes, {} triangles",
             frames / self.interval,
             millis(Duration::from_secs_f64(self.interval / frames)),
+            millis(self.worst),
             millis(Duration::from_secs_f64(self.work / frames)),
+            millis(Duration::from_secs_f64(self.record / frames)),
             self.meshes,
             self.triangles,
         ))
@@ -197,6 +205,7 @@ mod tests {
             gpu_time: Some(Duration::from_millis(3)),
             gpu_chunk_time: Some(Duration::from_millis(2)),
             gpu_overlay_time: Some(Duration::from_millis(1)),
+            cpu_record_time: Duration::from_micros(250),
             ..RenderStats::default()
         };
         let frame = Duration::from_millis(10);
@@ -208,7 +217,7 @@ mod tests {
         let line = route.record(frame, frame / 2, &stats).unwrap();
         assert_eq!(
             line,
-            "Route  0 s: 100 fps | frame 10.00 ms | work 5.00 ms | gpu 3.00 ms (chunks 2.00, overlay 1.00) | 7 meshes, 900 triangles"
+            "Route  0 s: 100 fps | frame 10.00 ms (worst 10.00) | work 5.00 ms | record 0.250 ms | gpu 3.00 ms (chunks 2.00, overlay 1.00) | 7 meshes, 900 triangles"
         );
         assert!(line.is_ascii());
     }

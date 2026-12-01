@@ -1,7 +1,7 @@
 //! Deferred freeing: GPU resources that frames still in flight may read.
 //!
 //! When a chunk mesh or the overlay is replaced or removed, frames that were already
-//! submitted can still draw its buffer. Waiting for the whole device to go idle on every
+//! submitted can still draw its pool range or buffer. Waiting for the whole device to go idle on every
 //! change would stall the CPU and the GPU, so the old buffer is parked here instead,
 //! stamped with the frame number, and dropped once the fences prove no frame can use it.
 //!
@@ -48,11 +48,22 @@ impl<T> Retired<T> {
 
     /// Drops every item that no unfinished frame can use, given that frames
     /// `0..completed` are known to be finished.
-    // HOT PATH: runs every frame. With nothing retired it is one length check; otherwise
-    // one pass over a list that holds at most the buffers replaced in the last few frames.
     pub fn release(&mut self, completed: u64) {
-        if !self.items.is_empty() {
-            self.items.retain(|(stamp, _)| !can_free(*stamp, completed));
+        self.release_with(completed, drop);
+    }
+
+    /// Hands every item that no unfinished frame can use to `free`, given that frames
+    /// `0..completed` are known to be finished. The order of the rest may change.
+    // HOT PATH: runs every frame. With nothing retired it is one length check; otherwise
+    // one pass over a list that holds at most the items replaced in the last few frames.
+    pub fn release_with(&mut self, completed: u64, mut free: impl FnMut(T)) {
+        let mut index = 0;
+        while index < self.items.len() {
+            if can_free(self.items[index].0, completed) {
+                free(self.items.swap_remove(index).1);
+            } else {
+                index += 1;
+            }
         }
     }
 
@@ -161,6 +172,19 @@ mod tests {
         retired.release(7);
         assert_eq!(retired.len(), 0);
         assert!(retired.is_empty());
+    }
+
+    #[test]
+    fn release_with_hands_over_exactly_the_free_items() {
+        let mut retired = Retired::new();
+        for (item, stamp) in [(1, 3), (2, 7), (3, 2), (4, 9)] {
+            retired.retire(item, stamp);
+        }
+        let mut freed = Vec::new();
+        retired.release_with(7, |item| freed.push(item));
+        freed.sort_unstable();
+        assert_eq!(freed, [1, 2, 3]);
+        assert_eq!(retired.len(), 1);
     }
 
     #[test]

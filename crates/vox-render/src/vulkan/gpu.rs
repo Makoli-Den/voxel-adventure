@@ -5,10 +5,22 @@ use ash::{khr, vk};
 use super::context::{Context, Surface};
 use super::timestamps::TimestampClock;
 use crate::RenderError;
+use crate::draw_list::{DrawPath, draw_path};
 use crate::texture::TextureLimits;
 
 /// The GPU name shown when the driver reports one that is not valid text.
 const UNKNOWN_GPU_NAME: &str = "unknown GPU";
+
+/// The device extensions the renderer needs; a GPU without all of them is skipped.
+/// - The swapchain presents to the window.
+/// - naga writes storage buffers (the chunk shader's quads and origins) in the `StorageBuffer`
+///   storage class, which SPIR-V 1.0 and Vulkan 1.0 accept only with this extension (core in
+///   Vulkan 1.1; the instance asks for 1.0, so it is enabled by name). Practically every Vulkan
+///   driver offers it (decision 0018, "Risks").
+const REQUIRED_EXTENSIONS: [&std::ffi::CStr; 2] = [
+    khr::swapchain::NAME,
+    khr::storage_buffer_storage_class::NAME,
+];
 
 /// A chosen GPU, its logical device and the single queue we use.
 ///
@@ -25,6 +37,8 @@ pub struct Gpu {
     timestamp_clock: Option<TimestampClock>,
     /// How large the block texture array may be on this GPU.
     texture_limits: TextureLimits,
+    /// How chunk draws are submitted, from the optional features the device has.
+    draw_path: DrawPath,
 }
 
 impl Gpu {
@@ -36,7 +50,7 @@ impl Gpu {
 
         let mut best: Option<(u32, vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties)> = None;
         for physical in candidates {
-            if !supports_swapchain(instance, physical)? {
+            if !supports_extensions(instance, physical)? {
                 continue;
             }
             let Some(family) = find_queue_family(instance, surface, physical)? else {
@@ -56,12 +70,17 @@ impl Gpu {
         let queue_infos = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&priorities)];
-        let extensions = [khr::swapchain::NAME.as_ptr()];
+        let extensions = REQUIRED_EXTENSIONS.map(std::ffi::CStr::as_ptr);
+        // SAFETY: `physical` came from this live instance.
+        let supported = unsafe { instance.get_physical_device_features(physical) };
+        let features = draw_features(&supported);
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
-            .enabled_extension_names(&extensions);
+            .enabled_extension_names(&extensions)
+            .enabled_features(&features);
 
-        // SAFETY: `physical` came from this instance and `device_info` outlives the call.
+        // SAFETY: `physical` came from this instance and `device_info` outlives the call. The
+        // extensions were checked to be offered, and only offered features are enabled.
         let device = unsafe { instance.create_device(physical, &device_info, None)? };
         // SAFETY: the queue family and index 0 were requested in `device_info`.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
@@ -90,6 +109,10 @@ impl Gpu {
             memory_properties,
             timestamp_clock,
             texture_limits,
+            draw_path: draw_path(
+                features.multi_draw_indirect == vk::TRUE,
+                features.draw_indirect_first_instance == vk::TRUE,
+            ),
         })
     }
 
@@ -132,6 +155,22 @@ impl Gpu {
     pub fn texture_limits(&self) -> TextureLimits {
         self.texture_limits
     }
+
+    /// How chunk draws are submitted on this GPU.
+    pub fn draw_path(&self) -> DrawPath {
+        self.draw_path
+    }
+}
+
+/// The optional features the renderer enables: those of the multi-draw indirect path, where
+/// the device has them (decision 0018, step 3e). Nothing else is enabled, so nothing else may
+/// be used.
+fn draw_features(supported: &vk::PhysicalDeviceFeatures) -> vk::PhysicalDeviceFeatures {
+    vk::PhysicalDeviceFeatures {
+        multi_draw_indirect: supported.multi_draw_indirect,
+        draw_indirect_first_instance: supported.draw_indirect_first_instance,
+        ..Default::default()
+    }
 }
 
 impl Drop for Gpu {
@@ -151,16 +190,17 @@ fn score_device(properties: &vk::PhysicalDeviceProperties) -> u32 {
     }
 }
 
-/// Whether the device offers the swapchain extension.
-fn supports_swapchain(
+/// Whether the device offers every one of [`REQUIRED_EXTENSIONS`].
+fn supports_extensions(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
 ) -> Result<bool, RenderError> {
     // SAFETY: `physical` was returned by `enumerate_physical_devices` on this live instance.
-    let extensions = unsafe { instance.enumerate_device_extension_properties(physical)? };
-    Ok(extensions.iter().any(|e| {
-        e.extension_name_as_c_str()
-            .is_ok_and(|name| name == khr::swapchain::NAME)
+    let offered = unsafe { instance.enumerate_device_extension_properties(physical)? };
+    Ok(REQUIRED_EXTENSIONS.iter().all(|&wanted| {
+        offered
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(wanted))
     }))
 }
 
@@ -214,6 +254,25 @@ mod tests {
             device_type,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn only_the_draw_features_the_device_has_are_enabled() {
+        let all = vk::PhysicalDeviceFeatures {
+            multi_draw_indirect: vk::TRUE,
+            draw_indirect_first_instance: vk::TRUE,
+            robust_buffer_access: vk::TRUE,
+            geometry_shader: vk::TRUE,
+            ..Default::default()
+        };
+        let enabled = draw_features(&all);
+        assert_eq!(enabled.multi_draw_indirect, vk::TRUE);
+        assert_eq!(enabled.draw_indirect_first_instance, vk::TRUE);
+        assert_eq!(enabled.robust_buffer_access, vk::FALSE);
+        assert_eq!(enabled.geometry_shader, vk::FALSE);
+        let none = draw_features(&vk::PhysicalDeviceFeatures::default());
+        assert_eq!(none.multi_draw_indirect, vk::FALSE);
+        assert_eq!(none.draw_indirect_first_instance, vk::FALSE);
     }
 
     #[test]
