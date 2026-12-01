@@ -151,7 +151,7 @@ level and the biome of one world column; every generator, tile and span scan use
   `LAKE_MIN_RADIUS` (14) plus up to `LAKE_EXTRA_RADIUS` (18), warped by noise, with a `LAKE_RIM`
   (5) rim and a bowl `LAKE_DEPTH` (10) deeper in the middle than the shore. The level is one under
   the lowest of five ground samples and must lie in `SEA_LEVEL + LAKE_MIN_GROUND_ABOVE_SEA` (68) ..=
-  `LAKE_MAX_GROUND` (88). A lake stays inside its cell, so a column needs one lake lookup.
+  `LAKE_MAX_GROUND` (82: the lowest rock line of flat land, 84, minus a margin of 2). A lake stays inside its cell, so a column needs one lake lookup.
 - Biomes: under water `Ocean`/`River`/`Lake`. Dry ground above the rock line is `Mountains`, and
   `SnowPeaks` above the snow line. The rock line is `ROCK_LINE_BASE` (96) moved by a noise
   (`ROCK_LINE_SPREAD` 24 wide, cells of 64) and lowered up to `ROCK_SLOPE_DROP` (14) by the
@@ -208,7 +208,7 @@ then Z, so exact corners are deterministic.
 - Flat block array with fixed strides; the mesher walks it directly, the mask is a stack array,
   output vectors keep capacity (`build_mesh_into`), so a worker stops allocating.
 - `solid_slices` pre-pass: an all-air chunk returns at once, empty slices are skipped.
-- Greedy merging cuts quads about 6x on terrain (the pinned test: `GREEDY_QUADS` 246 against
+- Greedy merging cuts quads about 12x on terrain (the pinned test: `GREEDY_QUADS` 246 against
   `NAIVE_QUADS` 2908 for `generate_terrain(1)`).
 - Generate less: noise-free shortcuts for air and stone chunks, one landscape per column of chunks
   (`generate_column`), climate fields only sampled on dry land, mountain and river fields only on land.

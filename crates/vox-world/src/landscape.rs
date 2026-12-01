@@ -94,6 +94,9 @@ impl ColumnInfo {
 
 // ---- Height: continents, hills, mountains, rivers ----
 
+/// Middle of the range (0 to 1) of every noise field: the value that means no shift.
+const NOISE_MIDDLE: f32 = 0.5;
+
 /// Stream numbers of the noise fields, so they are unrelated for one seed.
 const CONTINENT_STREAM: u32 = 1;
 const HILLS_STREAM: u32 = 2;
@@ -144,6 +147,7 @@ const INLAND_RANGE: f32 = 0.12;
 const LAND_HILL_AMPLITUDE: f32 = 12.0;
 /// Height range of the swells of the sea floor, in blocks.
 const OCEAN_HILL_AMPLITUDE: f32 = 6.0;
+// The deepest floor is flat: the hills cannot push it below `MIN_SURFACE`, which clamps it.
 /// Mountains start where [`MOUNTAIN_MASK`] passes this value and are full at [`MOUNTAIN_FULL`].
 const MOUNTAIN_START: f32 = 0.52;
 /// Value of [`MOUNTAIN_MASK`] from which a range has its full height.
@@ -171,13 +175,15 @@ const RIVER_DEPTH: i32 = 7;
 const ROCK_LINE_BASE: i32 = 96;
 /// Width of the band the rock line moves in with its noise, in blocks (peak to peak).
 const ROCK_LINE_SPREAD: i32 = 24;
+/// Half of [`ROCK_LINE_SPREAD`]: how far the noise moves the rock line either way.
+const ROCK_LINE_HALF_SPREAD: i32 = ROCK_LINE_SPREAD / 2;
 /// How much lower the rock line lies where the mountain field is at full strength (steep
 /// ground is bare sooner), in blocks.
 const ROCK_SLOPE_DROP: f32 = 14.0;
 /// Cell size of the rock line noise, in blocks.
 const ROCK_LINE_CELL: i32 = 64;
 /// Highest ground that can be grass: the rock line at its highest. Trees stand on grass only.
-pub(crate) const GRASS_MAX_GROUND: i32 = ROCK_LINE_BASE + ROCK_LINE_SPREAD / 2 - 1;
+pub(crate) const GRASS_MAX_GROUND: i32 = ROCK_LINE_BASE + ROCK_LINE_HALF_SPREAD - 1;
 /// Mean ground height from which rock is covered with snow, in blocks.
 const SNOW_LINE_BASE: i32 = 128;
 /// Width of the band the snow line moves in with its noise, in blocks (peak to peak).
@@ -236,7 +242,11 @@ const LAKE_DEPTH: f32 = 10.0;
 /// sea and rivers cannot drain it.
 const LAKE_MIN_GROUND_ABOVE_SEA: i32 = 4;
 /// A lake needs the ground around it below this height (no lakes in the mountains).
-const LAKE_MAX_GROUND: i32 = ROCK_LINE_BASE - 8;
+const LAKE_MAX_GROUND: i32 = ROCK_LINE_BASE - ROCK_LINE_HALF_SPREAD - LAKE_ROCK_MARGIN;
+/// Blocks a lake's level keeps below the lowest rock line of flat land, so the rim (one block
+/// above the level) is never bare rock. Rock starts lower only inside mountain ranges, where
+/// lakes are rare.
+const LAKE_ROCK_MARGIN: i32 = 2;
 /// Number of lake cells along one axis that a scanned area may touch. Areas are a chunk plus
 /// the tree margin (36 blocks) or a level-of-detail tile (up to 512 blocks, aligned to its own
 /// size), which touch two cells at most (checked in `lod.rs`, where the widest area is made).
@@ -382,7 +392,7 @@ impl Landscape {
             return (ground, None);
         }
         let shape = smooth_noise(self.seed ^ LAKE_STREAM, x, z, LAKE_SHAPE_CELL);
-        let radius = lake.radius as f32 * (1.0 + (shape - 0.5) * LAKE_WARP);
+        let radius = lake.radius as f32 * (1.0 + (shape - NOISE_MIDDLE) * LAKE_WARP);
         if distance_squared < radius * radius {
             // `u` is 0 in the middle and 1 on the shore: a parabolic bowl.
             let u_squared = distance_squared / (radius * radius);
@@ -458,7 +468,7 @@ fn natural(seed: u32, x: i32, z: i32) -> Natural {
         SEA_LEVEL as f32 - shelf * OCEAN_DEPTH
     };
     let amplitude = lerp(OCEAN_HILL_AMPLITUDE, LAND_HILL_AMPLITUDE, inland);
-    let hills = (HILLS.sample(seed, x, z) - 0.5) * amplitude;
+    let hills = (HILLS.sample(seed, x, z) - NOISE_MIDDLE) * amplitude;
     let mut height = base + hills;
 
     // The fields that only matter on land are sampled only there: the mountain mask needs
@@ -487,7 +497,8 @@ fn natural(seed: u32, x: i32, z: i32) -> Natural {
     // A river valley is the contour of the river field at its middle. It is cut into land
     // that is not mountain and never lifts the ground.
     let mut in_river = false;
-    if continent >= COAST {
+    // At full mountain strength the valley factor is exactly 0, so the field is skipped.
+    if continent >= COAST && mountain < 1.0 {
         let distance = (2.0 * RIVER.sample(seed, x, z) - 1.0).abs();
         let valley = smoothstep(1.0 - ramp(distance, 0.0, RIVER_WIDTH)) * (1.0 - mountain);
         in_river = valley > 0.0;
@@ -513,17 +524,17 @@ fn natural(seed: u32, x: i32, z: i32) -> Natural {
 /// sharp ridges, so the lines follow the slope and are not one height.
 fn rock_biome(seed: u32, x: i32, z: i32, ground: i32, natural: &Natural) -> Option<Biome> {
     let drop = ROCK_SLOPE_DROP * natural.mountain;
-    let lowest_line = (ROCK_LINE_BASE - ROCK_LINE_SPREAD / 2) as f32 - drop;
+    let lowest_line = (ROCK_LINE_BASE - ROCK_LINE_HALF_SPREAD) as f32 - drop;
     let height = ground as f32;
     // Most land is below every possible line and skips the noise.
     if height < lowest_line {
         return None;
     }
-    let shift = smooth_noise(seed ^ ROCK_LINE_STREAM, x, z, ROCK_LINE_CELL) - 0.5;
+    let shift = smooth_noise(seed ^ ROCK_LINE_STREAM, x, z, ROCK_LINE_CELL) - NOISE_MIDDLE;
     if height < ROCK_LINE_BASE as f32 + shift * ROCK_LINE_SPREAD as f32 - drop {
         return None;
     }
-    let shift = smooth_noise(seed ^ SNOW_LINE_STREAM, x, z, SNOW_LINE_CELL) - 0.5;
+    let shift = smooth_noise(seed ^ SNOW_LINE_STREAM, x, z, SNOW_LINE_CELL) - NOISE_MIDDLE;
     let snow_line =
         SNOW_LINE_BASE as f32 + shift * SNOW_LINE_SPREAD as f32 + natural.ridge * SNOW_RIDGE_RISE;
     Some(if height >= snow_line {
@@ -974,6 +985,32 @@ mod tests {
         assert!((20..=70).contains(&share(other)), "grass {}", share(other));
     }
 
+    /// Blocks by which the height ranges of two materials must overlap to prove the line moves.
+    const LINE_MARGIN: i32 = 4;
+
+    #[test]
+    fn streams_are_unique() {
+        let mut streams = [
+            CONTINENT_STREAM,
+            HILLS_STREAM,
+            MOUNTAIN_MASK_STREAM,
+            RIDGE_STREAM,
+            RIVER_STREAM,
+            TEMPERATURE_STREAM,
+            HUMIDITY_STREAM,
+            LAKE_STREAM,
+            LAKE_RADIUS_STREAM,
+            ROCK_LINE_STREAM,
+            SNOW_LINE_STREAM,
+            BANK_STREAM,
+        ];
+        streams.sort_unstable();
+        assert!(
+            streams.windows(2).all(|pair| pair[0] != pair[1]),
+            "{streams:?}"
+        );
+    }
+
     #[test]
     fn the_rock_and_snow_lines_are_not_one_height() {
         // With one fixed line every grass column would lie below every rock column and every
@@ -989,11 +1026,11 @@ mod tests {
             _ => {}
         });
         assert!(
-            grass_max > rock_min + 4,
+            grass_max > rock_min + LINE_MARGIN,
             "grass {grass_max}, rock from {rock_min}"
         );
         assert!(
-            rock_max > snow_min + 4,
+            rock_max > snow_min + LINE_MARGIN,
             "rock {rock_max}, snow from {snow_min}"
         );
         assert!(grass_max <= GRASS_MAX_GROUND);
