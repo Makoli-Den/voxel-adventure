@@ -183,18 +183,24 @@ a Back button:
 
 - The horizon slider's top is `effective_horizon(MAX_HORIZON_BLOCKS, radius, depth limit)`:
   4096 at most, lower at a large radius (mesh budget) and 1024 (`D24_MAX_HORIZON`) without a
-  32-bit float depth buffer. Raising the radius lowers the horizon to the new top.
+  32-bit float depth buffer. `Settings::horizon` is the horizon the player wants; the slider
+  shows and the game uses `Settings::shown_horizon` (the wanted one lowered to that top). A
+  larger radius lowers the shown horizon, a smaller one brings the wanted horizon back.
+  Moving the horizon slider starts from the shown value.
+- The lower bounds (`MIN_VIEW_RADIUS`, `MIN_HORIZON_BLOCKS`, both 0) live in `cli` and serve
+  the command line, the file and the sliders.
 - A change applies at once (`App::set_slider`): horizon, fog and far plane are recomputed and
   `ChunkStreamer::set_view` makes the next `update` select the tiles again. What is loaded
-  and still wanted stays; the rest leaves as in any plan change.
+  and still wanted stays; the rest leaves as in any plan change. Leaving the settings page or
+  losing the focus ends a drag.
 - The file `settings.txt` sits next to the executable: `view_radius=N` and `horizon=N`, one
   per line. A missing file, a missing key or a bad value gives the default (8 chunks, 2048
   blocks); numbers are limited to the ranges the command line accepts. `--view-radius` and
   `--horizon` win over the file for that run (`Options::view_radius_given`,
   `horizon_given`).
 - It is written when the settings page is left (Back, Esc) and at exit, only if a slider
-  moved; a write error is a warning. A value lowered at start is shown, and saved after a
-  change, as the lowered value.
+  moved; a write error is a warning. Only the slider that moved is changed in the file
+  (`App::stored`), so a value given on the command line is never saved.
 
 ### Streaming constants
 

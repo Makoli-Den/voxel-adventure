@@ -13,7 +13,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::cli::{DEFAULT_VIEW_RADIUS, MAX_VIEW_RADIUS, Options};
+use crate::cli::{
+    DEFAULT_VIEW_RADIUS, MAX_VIEW_RADIUS, MIN_HORIZON_BLOCKS, MIN_VIEW_RADIUS, Options,
+};
 use crate::streaming::lod::{DEFAULT_HORIZON_BLOCKS, HORIZON_STEP_BLOCKS, MAX_HORIZON_BLOCKS};
 use crate::view_distance;
 
@@ -25,10 +27,6 @@ const VIEW_RADIUS_KEY: &str = "view_radius";
 const HORIZON_KEY: &str = "horizon";
 /// Separates a key from its value in the file.
 const KEY_VALUE_SEPARATOR: char = '=';
-/// The smallest full-detail radius, in chunks (the same lower bound as `--view-radius`).
-const MIN_VIEW_RADIUS: i32 = 0;
-/// The smallest horizon, in blocks: 0 draws no tiles (the same as `--horizon 0`).
-const MIN_HORIZON: i32 = 0;
 /// A radius slider step, in chunks.
 const VIEW_RADIUS_STEP: i32 = 1;
 
@@ -122,34 +120,34 @@ impl Settings {
     pub fn horizon_slider(view_radius: i32, depth_limit: Option<u32>) -> Slider {
         let top = view_distance::effective_horizon(MAX_HORIZON_BLOCKS, view_radius, depth_limit);
         Slider {
-            min: MIN_HORIZON,
-            max: top.blocks.max(MIN_HORIZON),
+            min: MIN_HORIZON_BLOCKS,
+            max: top.blocks.max(MIN_HORIZON_BLOCKS),
             step: HORIZON_STEP_BLOCKS,
         }
     }
 
-    /// These settings with the radius set (kept in range) and the horizon lowered to what the
-    /// new radius allows.
-    pub fn with_radius(self, view_radius: i32, depth_limit: Option<u32>) -> Self {
+    /// These settings with the radius set, kept in range. The wanted horizon is kept as it is;
+    /// [`Self::shown_horizon`] is what the game uses at the new radius.
+    pub fn with_radius(self, view_radius: i32) -> Self {
         Self {
             view_radius: Self::radius_slider().clamp(view_radius),
-            horizon: self.horizon,
+            ..self
         }
-        .fitted(depth_limit)
     }
 
     /// These settings with the horizon set, kept in the range the radius allows.
     pub fn with_horizon(self, horizon: i32, depth_limit: Option<u32>) -> Self {
-        Self { horizon, ..self }.fitted(depth_limit)
-    }
-
-    /// The settings with the horizon within what the radius and the renderer allow.
-    fn fitted(self, depth_limit: Option<u32>) -> Self {
         let slider = Self::horizon_slider(self.view_radius, depth_limit);
         Self {
-            horizon: slider.clamp(self.horizon),
+            horizon: slider.clamp(horizon),
             ..self
         }
+    }
+
+    /// The horizon the game uses: the wanted one, lowered to what the radius and the renderer
+    /// allow. The wanted horizon stays in the settings, so a smaller radius brings it back.
+    pub fn shown_horizon(self, depth_limit: Option<u32>) -> i32 {
+        view_distance::effective_horizon(self.horizon, self.view_radius, depth_limit).blocks
     }
 
     /// These settings with every value the command line gave put over the file's: the command
@@ -182,7 +180,9 @@ impl Settings {
             };
             match key.trim() {
                 VIEW_RADIUS_KEY => settings.view_radius = Self::radius_slider().clamp(value),
-                HORIZON_KEY => settings.horizon = value.clamp(MIN_HORIZON, MAX_HORIZON_BLOCKS),
+                HORIZON_KEY => {
+                    settings.horizon = value.clamp(MIN_HORIZON_BLOCKS, MAX_HORIZON_BLOCKS)
+                }
                 _ => {}
             }
         }
@@ -278,23 +278,21 @@ mod tests {
     }
 
     #[test]
-    fn a_larger_radius_lowers_the_horizon_to_what_it_allows() {
+    fn a_larger_radius_lowers_the_shown_horizon_but_keeps_the_wanted_one() {
         let settings = Settings {
             view_radius: DEFAULT_VIEW_RADIUS,
             horizon: MAX_HORIZON_BLOCKS,
         };
-        let wide = settings.with_radius(MAX_VIEW_RADIUS, None);
+        let wide = settings.with_radius(MAX_VIEW_RADIUS);
         assert_eq!(wide.view_radius, MAX_VIEW_RADIUS);
-        assert_eq!(
-            wide.horizon,
-            Settings::horizon_slider(MAX_VIEW_RADIUS, None)
-                .max
-                .min(settings.horizon)
-        );
-        assert_eq!(
-            settings.with_radius(1000, None).view_radius,
-            MAX_VIEW_RADIUS
-        );
+        assert_eq!(wide.horizon, settings.horizon, "the wanted horizon is kept");
+        let shown = wide.shown_horizon(None);
+        assert_eq!(shown, Settings::horizon_slider(MAX_VIEW_RADIUS, None).max);
+        assert!(shown < settings.horizon);
+        // A smaller radius brings the wanted horizon back.
+        let back = wide.with_radius(DEFAULT_VIEW_RADIUS);
+        assert_eq!(back.shown_horizon(None), settings.shown_horizon(None));
+        assert_eq!(settings.with_radius(1000).view_radius, MAX_VIEW_RADIUS);
     }
 
     #[test]

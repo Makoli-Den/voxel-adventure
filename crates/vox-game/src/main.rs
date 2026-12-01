@@ -202,9 +202,12 @@ struct App {
     /// The view distances the player set (the file's, over which the command line won); the
     /// settings page moves them.
     settings: Settings,
-    /// Where `settings` is saved.
+    /// What the settings file holds: the file's values, with only the sliders the player moved
+    /// replaced, so a value given on the command line is never written to the file.
+    stored: Settings,
+    /// Where `stored` is written.
     settings_path: PathBuf,
-    /// Whether `settings` changed since it was last saved.
+    /// Whether `stored` changed since it was last written.
     settings_dirty: bool,
     /// The slider the left button holds while it is down on the settings page.
     dragging: Option<SettingsRow>,
@@ -299,10 +302,12 @@ impl App {
         let input_mode = InputMode::new(input_mode::starts_awaiting(&options));
         // Without tiles until `start` knows what the renderer's depth buffer allows.
         let settings_path = settings::file_path();
-        let settings = Settings::load(&settings_path).with_overrides(&options);
+        let stored = Settings::load(&settings_path);
+        let settings = stored.with_overrides(&options);
         let fog = view_distance::fog(settings.view_radius, 0);
         Self {
             settings,
+            stored,
             settings_path,
             settings_dirty: false,
             dragging: None,
@@ -391,8 +396,6 @@ impl App {
             eprintln!("{note}");
         }
         self.horizon = horizon.blocks;
-        // The slider shows what the game really uses.
-        self.settings.horizon = horizon.blocks;
         self.fog = view_distance::fog(self.settings.view_radius, self.horizon);
         self.far_plane = view_distance::far_plane(self.fog);
         renderer.set_fog(self.fog);
@@ -805,9 +808,10 @@ impl App {
         let depth = self.depth_mode.max_horizon();
         let settings = self.settings;
         let horizon = Settings::horizon_slider(settings.view_radius, depth);
+        let shown = settings.shown_horizon(depth);
         let radius = Settings::radius_slider();
         hud::SettingsView {
-            horizon: (settings.horizon, horizon.fraction(settings.horizon)),
+            horizon: (shown, horizon.fraction(shown)),
             view_radius: (settings.view_radius, radius.fraction(settings.view_radius)),
             selected: self.input_mode.row(),
         }
@@ -827,16 +831,22 @@ impl App {
         self.settings = match row {
             SettingsRow::DrawDistance => {
                 let slider = Settings::horizon_slider(settings.view_radius, depth);
-                settings.with_horizon(pick(slider, settings.horizon), depth)
+                // Moves from the horizon the game uses, which may be below the wanted one.
+                settings.with_horizon(pick(slider, settings.shown_horizon(depth)), depth)
             }
             SettingsRow::DetailDistance => {
                 let slider = Settings::radius_slider();
-                settings.with_radius(pick(slider, settings.view_radius), depth)
+                settings.with_radius(pick(slider, settings.view_radius))
             }
             SettingsRow::Back => return,
         };
         if self.settings == settings {
             return;
+        }
+        // Only the slider that moved goes to the file.
+        match row {
+            SettingsRow::DrawDistance => self.stored.horizon = self.settings.horizon,
+            _ => self.stored.view_radius = self.settings.view_radius,
         }
         self.settings_dirty = true;
         self.apply_view_settings();
@@ -845,6 +855,10 @@ impl App {
 
     /// Puts the slider of `row` where the cursor is in the window.
     fn drag_slider(&mut self, event_loop: &ActiveEventLoop, row: SettingsRow) {
+        if self.input_mode.page() != Page::Settings {
+            self.dragging = None;
+            return;
+        }
         let Some(size) = self.window.as_ref().map(|window| window.inner_size()) else {
             return;
         };
@@ -881,7 +895,7 @@ impl App {
             return;
         }
         self.settings_dirty = false;
-        if let Err(error) = self.settings.save(&self.settings_path) {
+        if let Err(error) = self.stored.save(&self.settings_path) {
             eprintln!(
                 "warning: cannot save the settings to {}: {error}",
                 self.settings_path.display()
@@ -931,6 +945,7 @@ impl App {
             return;
         }
         if before.page() == Page::Settings && self.input_mode.page() != Page::Settings {
+            self.dragging = None;
             self.save_settings();
         }
         let effects = input_mode::effects(before.mode(), self.input_mode.mode());
@@ -1170,6 +1185,7 @@ impl ApplicationHandler for App {
             // Held keys would stay "held" forever, because their release goes to another window.
             // The menu opens too, which frees the cursor.
             WindowEvent::Focused(false) => {
+                self.dragging = None;
                 self.controls.release_all();
                 self.change_input_mode(event_loop, InputMode::focus_lost);
             }
