@@ -42,7 +42,7 @@ Status: accepted, built (roadmap phase 3, steps 3b to 3e; measurements in `docs/
 - **No vertex inputs.** The chunk interface has no attributes and no vertex stride; the check must accept that.
 - **Set 0 gains two read-only storage buffers for the vertex stage:** binding 2 `readonly buffer Quads { uvec2 quads[]; }`, binding 3 `readonly buffer Draws { vec4 origin[]; }`. One descriptor set per frame slot (bindings 0 and 1, the textures, are the same in both). The check gets `ResourceKind::StorageBuffer` and rejects any write to it (vertex-stage stores need an optional feature).
 - **Push constants shrink to 96 bytes:** matrix 0..64, fog 64..80, fog colour 80..96. The per-mesh origin push goes away.
-- The placement rule stays: a vertex lies at `origin.xyz + corner * origin.w`, inside the tile box, faces not turned. Texture coordinates are unchanged.
+- The placement rule stays: a vertex lies at `origin.xyz + corner * origin.w`, inside the tile box, faces not turned. Texture coordinates are unchanged. *(Changed by 0019: the `Draws` entry is `struct Draw { vec4 origin; vec4 cell; }`, 32 bytes, and a vertex lies at `origin.xyz + corner * cell.xyz`.)*
 - A Rust reference unpack in `vox-render` (the same arithmetic as `chunk.vert`) is tested to give, for every quad of the test chunks, the four corners and winding the old mesher produced. Packs written for the 6-byte vertex stop loading with a `RenderError::Shader` that names the missing interface; no third-party pack exists yet.
 
 ## Steps (roadmap phase 3)

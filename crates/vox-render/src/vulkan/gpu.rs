@@ -13,7 +13,7 @@ const UNKNOWN_GPU_NAME: &str = "unknown GPU";
 
 /// The device extensions the renderer needs; a GPU without all of them is skipped.
 /// - The swapchain presents to the window.
-/// - naga writes storage buffers (the chunk shader's quads and origins) in the `StorageBuffer`
+/// - naga writes storage buffers (the chunk shader's quads and draw entries) in the `StorageBuffer`
 ///   storage class, which SPIR-V 1.0 and Vulkan 1.0 accept only with this extension (core in
 ///   Vulkan 1.1; the instance asks for 1.0, so it is enabled by name). Practically every Vulkan
 ///   driver offers it (decision 0018, "Risks").

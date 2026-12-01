@@ -1,16 +1,16 @@
 //! The box a tile mesh occupies, the one the frustum test and the per-direction culling use
 //! (decision 0015, (c)).
 //!
-//! A mesh of a tile of level `k` is made of cells of [`cell_size`]`(k)` blocks: its vertex
-//! positions count cells (`0..=32` per axis) and the vertex shader multiplies them by the cell
-//! size pushed in the origin's `w`. On X and Z the box is the whole tile, `32 * cell size`
-//! blocks ([`TilePos::extent`]). On Y it is the mesh's own height, taken once at upload from
+//! A mesh of a tile of level `k` is made of cells of [`cell_extent`]`(k)` blocks per axis: its
+//! vertex positions count cells (`0..=32` per axis) and the vertex shader multiplies them by the
+//! cell size of the draw entry, axis by axis. On X and Z the box is the whole tile, 32 cells
+//! ([`TilePos::extent`] blocks). On Y it is the mesh's own height, taken once at upload from
 //! its quads' corners ([`MeshHeight`]): terrain fills only a thin band of a 512-block tile, and a
 //! tile box that tall would pass the frustum test (and draw its tops from below) far more
 //! often than the terrain it holds. Level 0 (chunks) uses the same rule, so a chunk's box is
 //! as tall as its faces too. Pure math with no graphics API, so it is unit tested.
 
-use vox_world::{CHUNK_SIZE, ChunkQuad, TilePos, cell_size};
+use vox_world::{CHUNK_SIZE, ChunkQuad, TilePos, cell_extent};
 
 use crate::view::CameraView;
 
@@ -45,10 +45,10 @@ impl MeshHeight {
     }
 }
 
-/// The cell size of `tile` in blocks as the `f32` the vertex shader multiplies by. Exact:
-/// cell sizes are small powers of two.
-pub(crate) fn cell_size_f32(tile: TilePos) -> f32 {
-    cell_size(tile.level()) as f32
+/// The cell size of `tile` in blocks per axis `[x, y, z]`, as the `f32`s the vertex shader
+/// multiplies by. Exact: cell sizes are small powers of two.
+pub(crate) fn cell_extent_f32(tile: TilePos) -> [f32; 3] {
+    cell_extent(tile.level()).map(|blocks| blocks as f32)
 }
 
 /// The box of a mesh of `tile` with `height`, relative to the camera, as `(min, max)`:
@@ -62,26 +62,29 @@ pub(crate) fn tile_box(
     tile: TilePos,
     height: MeshHeight,
 ) -> ([f32; 3], [f32; 3]) {
-    let cell = cell_size_f32(tile);
-    let side = CHUNK_SIZE as f32 * cell;
+    let [cell_x, cell_y, cell_z] = cell_extent_f32(tile);
+    let cells = CHUNK_SIZE as f32;
     let [x, y, z] = relative_origin;
-    let low = f32::from(height.low) * cell;
-    let high = f32::from(height.high) * cell;
-    ([x, y + low, z], [x + side, y + high, z + side])
+    let low = f32::from(height.low) * cell_y;
+    let high = f32::from(height.high) * cell_y;
+    (
+        [x, y + low, z],
+        [x + cells * cell_x, y + high, z + cells * cell_z],
+    )
 }
 
 /// Where one mesh is drawn this frame, everything relative to the camera: what the renderer
-/// pushes (`origin`, `cell_size`) and the box it tests (`min`, `max`).
+/// writes into the draw entry (`origin`, `cell`) and the box it tests (`min`, `max`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placement {
     /// The lowest corner of the mesh's box.
     pub(crate) min: [f32; 3],
     /// The highest corner of the mesh's box.
     pub(crate) max: [f32; 3],
-    /// The tile's origin, rounded once to `f32`: the `xyz` of the origin push.
+    /// The tile's origin, rounded once to `f32`: the entry's `origin.xyz`.
     pub(crate) origin: [f32; 3],
-    /// The tile's cell size in blocks: the `w` of the origin push.
-    pub(crate) cell_size: f32,
+    /// The tile's cell size in blocks per axis: the entry's `cell.xyz`.
+    pub(crate) cell: [f32; 3],
 }
 
 /// The placement of the mesh of `tile` with `height` as seen from `camera`. The only place
@@ -94,7 +97,7 @@ pub(crate) fn placement(camera: &CameraView, tile: TilePos, height: MeshHeight) 
         min,
         max,
         origin,
-        cell_size: cell_size_f32(tile),
+        cell: cell_extent_f32(tile),
     }
 }
 
@@ -148,7 +151,7 @@ mod tests {
             let extent = tile.extent() as f32;
             assert_eq!(min, [0.0; 3], "level {level}");
             assert_eq!(max, [extent; 3], "level {level}");
-            assert_eq!(cell_size_f32(tile), (1 << level) as f32);
+            assert_eq!(cell_extent_f32(tile), [(1 << level) as f32; 3]);
         }
         // Hand-computed: level 4 is 32 cells of 16 blocks.
         let coarsest = TilePos::new(MAX_LOD_LEVEL, ChunkPos::ORIGIN);
@@ -172,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn a_level_2_placement_wires_origin_cell_size_height_and_box_together() {
+    fn a_level_2_placement_wires_origin_cell_height_and_box_together() {
         // Level 2: cells of 4 blocks, tiles of 128. Tile (-1, -1, -2) starts at block
         // (-128, -128, -256); the camera at (10.5, 20, -30) sees it at (-138.5, -148, -226).
         // Mesh rows 30 to 32 are blocks 120 to 128 up from the tile's origin.
@@ -188,7 +191,7 @@ mod tests {
                 min: [-138.5, -28.0, -226.0],
                 max: [-10.5, -20.0, -98.0],
                 origin: [-138.5, -148.0, -226.0],
-                cell_size: 4.0,
+                cell: [4.0; 3],
             }
         );
     }
@@ -200,10 +203,10 @@ mod tests {
         let origin = [-1234.567_f32, 89.123, 4567.891];
         for level in 0..=MAX_LOD_LEVEL {
             let tile = TilePos::new(level, ChunkPos::ORIGIN);
-            let cell = cell_size_f32(tile);
+            let cell = cell_extent_f32(tile);
             let height = MeshHeight { low: 3, high: 29 };
             let (min, max) = tile_box(origin, tile, height);
-            let place = |axis: usize, cells: u8| origin[axis] + f32::from(cells) * cell;
+            let place = |axis: usize, cells: u8| origin[axis] + f32::from(cells) * cell[axis];
             let side = CHUNK_SIZE as u8;
             assert_eq!([place(0, 0), place(1, 3), place(2, 0)], min);
             assert_eq!([place(0, side), place(1, 29), place(2, side)], max);

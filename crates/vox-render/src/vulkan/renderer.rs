@@ -14,7 +14,7 @@ use super::buffer::Buffer;
 use super::chunk_sets::{ChunkSets, SetBuffers};
 use super::context::{Context, Surface};
 use super::depth;
-use super::draws::{COMMANDS_OFFSET, DrawBuffers, ORIGINS_BYTES};
+use super::draws::{COMMANDS_OFFSET, DrawBuffers, ENTRIES_BYTES};
 use super::frames::{FRAMES_IN_FLIGHT, FrameSlot, Frames};
 use super::gpu::Gpu;
 use super::mesh::{GpuMesh, MeshPool};
@@ -81,7 +81,7 @@ pub struct VulkanRenderer {
     mesh_pool: MeshPool,
     /// The shared index buffer every chunk draw reads (`crate::draw_list`).
     quad_indices: Buffer,
-    /// Per frame slot: the frame's per-draw origins and indirect commands.
+    /// Per frame slot: the frame's per-draw entries and indirect commands.
     draw_buffers: DrawBuffers,
     /// The draws of the frame being recorded; kept to reuse its memory.
     draw_list: DrawList,
@@ -146,7 +146,7 @@ impl VulkanRenderer {
             pool: mesh_pool.handle(),
             draws: &draw_buffers.handles(),
             // Lossless: a constant under a megabyte.
-            origins_bytes: ORIGINS_BYTES as vk::DeviceSize,
+            entries_bytes: ENTRIES_BYTES as vk::DeviceSize,
         };
         let chunk_sets = ChunkSets::new(gpu.device(), &chunk::INTERFACE, &set_buffers)?;
         let chunk_pipeline = Pipeline::chunk(
@@ -264,7 +264,7 @@ impl VulkanRenderer {
             }
             drawn.count_mesh();
             for &range in ranges.as_slice() {
-                list.push(mesh.first_quad(), range, placed.origin, placed.cell_size);
+                list.push(mesh.first_quad(), range, placed.origin, placed.cell);
                 drawn.count_draw(tile.level(), range.count * INDICES_PER_QUAD as u32);
             }
         }
@@ -383,12 +383,12 @@ impl VulkanRenderer {
         // layout, the set and the buffers belong to this device. The set was allocated with
         // the set layout the chunk layout has at `RESOURCE_SET`, points at a live texture array
         // in the shader-read layout (updated only while the device is idle), the mesh pool and
-        // this slot's origins. The frame push (bytes 0..96, the stages of the range) is
+        // this slot's entries. The frame push (bytes 0..96, the stages of the range) is
         // exactly the layout's only range. The index buffer was created with INDEX usage and
         // holds `MAX_MESH_QUADS` quads of UINT32 indices; every command reads
         // `6 * count <= 6 * MAX_MESH_QUADS` indices from index 0 (upload refuses larger
         // meshes) and moves them by `vertexOffset` onto quads of one live mesh range, inside the
-        // pool; `firstInstance` numbers the draw, inside this slot's origins. Indirect path: the
+        // pool; `firstInstance` numbers the draw, inside this slot's entries. Indirect path: the
         // device enabled `multiDrawIndirect` and `drawIndirectFirstInstance`, the draw buffer has
         // INDIRECT usage, the offset is a multiple of 4, the stride is the command size (a
         // multiple of 4, at least 20) and `count` is at most `MAX_DRAWS`, below the 65,535

@@ -352,8 +352,9 @@ void main() { broken }
 
     /// The built-in `chunk.vert` unpacks, places and textures a vertex exactly as
     /// `interface/chunk.rs` documents and [`unpack`] below repeats: the quad and corner come
-    /// from the vertex index, the origin from the instance index, the position in cells times
-    /// the cell size gives blocks, the vertex lies at the origin plus that, and the texture
+    /// from the vertex index, the draw entry from the instance index, the position in cells
+    /// times the cell size per axis gives blocks, the vertex lies at the origin plus that, and
+    /// the texture
     /// coordinates come from the blocks. Compared with all whitespace removed, so formatting
     /// does not matter.
     #[test]
@@ -366,15 +367,15 @@ void main() { broken }
         for expression in [
             "uvec2quad=quads[uint(gl_VertexIndex)>>2];",
             "uintcorner=uint(gl_VertexIndex)&3u;",
-            "vec4origin=origins[gl_InstanceIndex];",
+            "Drawdraw=draws[gl_InstanceIndex];",
             "uvec3cell=uvec3(quad.x,quad.x>>5,quad.x>>10)&31u;",
             "uintface=min((quad.x>>25)&7u,5u);",
             "floatwidth=float((quad.x>>15)&31u);",
             "floatheight=float((quad.x>>20)&31u);",
             "vec3size=vec3(1.0)+width*abs(FACE_U[face])+height*abs(FACE_V[face]);",
             "vec3position=vec3(cell)+FACE_CORNERS[face*4u+corner]*size;",
-            "vec3local=position*origin.w;",
-            "vec3offset=local+origin.xyz;",
+            "vec3local=position*draw.cell.xyz;",
+            "vec3offset=local+draw.origin.xyz;",
             "v_uv=vec2(dot(local,FACE_U[face]),dot(local,FACE_V[face]));",
             "v_layer=quad.y&65535u;",
         ] {
@@ -382,21 +383,20 @@ void main() { broken }
         }
     }
 
-    /// The documented formula, with the built-in tables, repeats the texture once per block on
-    /// a level-2 tile: a greedy quad of 3 x 2 cells (12 x 8 blocks) spans 12 x 8 repeats, and
-    /// its corners land on whole numbers, as on a full-detail chunk.
+    /// The documented formula, with the built-in tables, repeats the texture once per block
+    /// with cells that differ per axis (decision 0019: 4 blocks wide, 2 tall): a greedy top of
+    /// 3 x 2 cells spans 12 x 8 repeats, a side of 3 x 2 cells 8 x 6, and the corners land on
+    /// whole numbers, as on a full-detail chunk.
     #[test]
-    fn a_level_2_quad_repeats_its_texture_once_per_block() {
-        use vox_world::{ChunkPos, Face, TilePos};
+    fn an_anisotropic_cell_repeats_the_texture_once_per_block() {
+        use vox_world::Face;
 
-        use crate::tile_box::cell_size_f32;
         let source = built_in("chunk.vert").text;
         let (u_axes, v_axes) = (vec3_table(&source, "FACE_U"), vec3_table(&source, "FACE_V"));
-        let cell = cell_size_f32(TilePos::new(2, ChunkPos::ORIGIN));
-        assert_eq!(cell, 4.0);
+        let cell = [4.0, 2.0, 4.0];
         // The Rust copy of the two lines pinned above.
         let uv = |cells: [u8; 3], face: Face| {
-            let local = cells.map(|c| f32::from(c) * cell);
+            let local: [f32; 3] = std::array::from_fn(|k| f32::from(cells[k]) * cell[k]);
             let i = usize::from(face.index());
             let dot = |axis: [f32; 3]| (0..3).map(|k| local[k] * axis[k]).sum::<f32>();
             [dot(u_axes[i]), dot(v_axes[i])]
@@ -405,12 +405,12 @@ void main() { broken }
         let low = uv([7, 5, 9], Face::PosY);
         let high = uv([10, 5, 11], Face::PosY);
         assert_eq!([high[0] - low[0], high[1] - low[1]], [12.0, 8.0]);
-        // A side face (+X) at cell column 4 from row 2 to 5, cells 1 to 3 along Z.
+        // A side face (+X) at cell column 4 from row 2 to 5 (6 blocks), cells 1 to 3 along Z.
         let low = uv([4, 2, 1], Face::PosX);
         let high = uv([4, 5, 3], Face::PosX);
         assert_eq!(
             [(high[0] - low[0]).abs(), (high[1] - low[1]).abs()],
-            [8.0, 12.0]
+            [8.0, 6.0]
         );
         for corner in [low, high, uv([31, 32, 0], Face::NegZ)] {
             assert!(
@@ -507,7 +507,7 @@ void main() { broken }
         let non_writable = words
             .windows(3)
             .filter(|w| w[0] == DECORATE_NON_WRITABLE[0] && w[2] == DECORATE_NON_WRITABLE[2]);
-        // Both buffers: the quads and the origins.
+        // Both buffers: the quads and the draw entries.
         assert!(non_writable.count() >= 2);
     }
 

@@ -1,5 +1,5 @@
 //! The per-frame draw buffers (decision 0018, point 3): for each frame slot, one mapped buffer
-//! holding the frame's per-draw origins (the vertex shader's `Draws` storage buffer) followed
+//! holding the frame's per-draw entries (the vertex shader's `Draws` storage buffer) followed
 //! by its indirect commands. The CPU rewrites a slot's buffer after waiting on the slot's
 //! fence, so the other slot's frame keeps reading its own.
 
@@ -9,16 +9,16 @@ use super::buffer::MappedBuffer;
 use super::frames::FRAMES_IN_FLIGHT;
 use super::gpu::Gpu;
 use crate::RenderError;
-use crate::draw_list::{DRAW_COMMAND_BYTES, DRAW_ORIGIN_BYTES, DrawList, MAX_DRAWS};
+use crate::draw_list::{DRAW_COMMAND_BYTES, DRAW_ENTRY_BYTES, DrawList, MAX_DRAWS};
 
-/// Bytes of the origins region at the start of a slot's buffer: room for every draw.
-pub const ORIGINS_BYTES: usize = MAX_DRAWS * DRAW_ORIGIN_BYTES;
+/// Bytes of the entries region at the start of a slot's buffer: room for every draw.
+pub const ENTRIES_BYTES: usize = MAX_DRAWS * DRAW_ENTRY_BYTES;
 
-/// Where the commands start in a slot's buffer, right after the origins; a multiple of 4 as
+/// Where the commands start in a slot's buffer, right after the entries; a multiple of 4 as
 /// indirect draws require.
-pub const COMMANDS_OFFSET: usize = ORIGINS_BYTES;
+pub const COMMANDS_OFFSET: usize = ENTRIES_BYTES;
 
-/// Bytes of a slot's buffer: the origins and the commands of every draw.
+/// Bytes of a slot's buffer: the entries and the commands of every draw.
 const SLOT_BYTES: usize = COMMANDS_OFFSET + MAX_DRAWS * DRAW_COMMAND_BYTES;
 
 const _: () = assert!(COMMANDS_OFFSET % size_of::<u32>() == 0);
@@ -49,7 +49,7 @@ impl DrawBuffers {
         self.buffers[slot].handle()
     }
 
-    /// Writes the origins and the commands of `list` into the buffer of slot `slot`.
+    /// Writes the entries and the commands of `list` into the buffer of slot `slot`.
     ///
     /// # Safety
     /// The last frame submitted in slot `slot` must have finished (its fence was waited on),
@@ -62,7 +62,7 @@ impl DrawBuffers {
         // SAFETY: forwarded from the caller: no GPU work reads the slot's buffer. The ranges
         // lie inside it because a list holds at most `MAX_DRAWS` draws.
         unsafe {
-            list.write_origins(buffer.bytes_mut(0, count * DRAW_ORIGIN_BYTES));
+            list.write_entries(buffer.bytes_mut(0, count * DRAW_ENTRY_BYTES));
             list.write_commands(buffer.bytes_mut(COMMANDS_OFFSET, count * DRAW_COMMAND_BYTES));
         }
     }
