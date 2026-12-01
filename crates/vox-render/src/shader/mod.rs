@@ -341,7 +341,7 @@ mod tests {
                 water.min_sine,
                 water.underside
             ),
-            (0.3, 4.0, 0.05, 0.5)
+            (0.45, 4.0, 0.05, 0.5)
         );
         let down = [0.0, -10.0, 0.0];
         // Straight down: the path is the depth; half hidden at the half path.

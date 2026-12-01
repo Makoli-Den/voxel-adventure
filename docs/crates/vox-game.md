@@ -187,8 +187,9 @@ keys (`Plan::branches`), so a stale tile of level 7 costs a few lookups, not one
      that position** (the present chunk wins). Those positions are returned as `kept`.
 4. Column meshes are uploaded except for `kept` positions; tile meshes are uploaded. Every
    upload (also a remesh after an edit) goes through `MeshUploader::upload`: the mesh is packed
-   into 8-byte quads (`ChunkMesh::pack_quads_into`, into a reused buffer) on the main thread and
-   handed over with its `face_quads` (`Renderer::set_tile_mesh`, decision 0018). A full mesh
+   into 8-byte quads (`ChunkMesh::pack_quads_into`, into a reused buffer, the `water` quads of the
+   mesh appended after them) on the main thread and handed over with its `face_quads` and the
+   number of water quads (`Renderer::set_tile_mesh`, decisions 0018 and 0020). A full mesh
    pool (`RenderError::OutOfMeshMemory`) does not end the game: the tile keeps its previous mesh
    (or stays without one) and the first such case prints a warning to stderr; any other upload
    error is fatal.
@@ -392,10 +393,10 @@ Console: with `--route`, one line per route second, all printed at exit before t
 (a write to a redirected standard output blocked a frame for 76-242 ms every few seconds, which
 the route measured as its own stalls): FPS, average frame interval and the
 second's worst one, average `work`, average renderer recording time
-(`RenderStats::cpu_record_time`), average GPU time with its chunk-pass and overlay parts (over
+(`RenderStats::cpu_record_time`), average GPU time with its chunk-pass, water-pass and overlay parts (over
 the frames that had one), and the meshes and triangles of the second's last frame. The first
 time nothing is queued, one line gives the fill time, mesh count and memory (the packed-quad
-payload, `job::mesh_bytes`: 8 bytes per quad),
+payload, `job::mesh_bytes`: 8 bytes per quad, water quads included),
 average job and upload times and the worker count. At exit the run summary adds triangles per
 tile level, the horizon, loaded counts, mesh memory and how often columns or tiles were waiting
 after the first fill.

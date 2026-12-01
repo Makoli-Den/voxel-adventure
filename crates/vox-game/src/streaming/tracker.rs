@@ -38,7 +38,7 @@ impl Uploads for BuiltColumn {
 
 impl Uploads for ChunkMesh {
     fn mesh_count(&self) -> usize {
-        usize::from(!self.indices.is_empty())
+        usize::from(!self.is_empty())
     }
 
     fn mesh_bytes(&self) -> usize {
@@ -307,6 +307,7 @@ mod tests {
                         indices: vec![0],
                         // Less than one quad of indices, so no quad in any direction.
                         face_quads: [0; vox_world::Face::COUNT],
+                        ..ChunkMesh::default()
                     }
                 } else {
                     ChunkMesh::default()
@@ -595,6 +596,7 @@ mod tests {
             vertices: Vec::new(),
             indices: vec![0],
             face_quads: [0; vox_world::Face::COUNT],
+            ..ChunkMesh::default()
         };
         tracker.finish(1, drawn());
         tracker.finish(2, drawn());
@@ -613,6 +615,7 @@ mod tests {
             vertices: Vec::new(),
             indices: vec![0; quads * vox_world::INDICES_PER_QUAD],
             face_quads: [0; vox_world::Face::COUNT],
+            ..ChunkMesh::default()
         };
         tracker.retarget(&[(0, 1), (1, 2)], |_| true);
         for key in [1, 2] {

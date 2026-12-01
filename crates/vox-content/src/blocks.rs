@@ -49,6 +49,9 @@ struct BlockDef {
     /// Local name; the registry name is `<namespace of the file>:<name>`.
     name: String,
     textures: TextureKeys,
+    /// Whether the block is seen through (water); false when the key is missing.
+    #[serde(default)]
+    translucent: bool,
 }
 
 /// The texture keys of a block, as written. `side`, `top` and `bottom` override `all`.
@@ -288,7 +291,7 @@ fn register_file(
                 .ok_or_else(|| ContentError::TooManyTextures { file: file.clone() })?;
         }
         registry
-            .register(&name, faces)
+            .register_with(&name, faces, block.translucent)
             .map_err(|source| ContentError::Register {
                 file: file.clone(),
                 block: block.name.clone(),
@@ -420,6 +423,31 @@ mod tests {
         }
         let expected_ids: Vec<ResourceId> = met.iter().map(|text| id(text)).collect();
         assert_eq!(textures[1..], expected_ids[..]);
+    }
+
+    #[test]
+    fn translucent_is_read_and_defaults_to_false() {
+        let json = file_of(&[
+            r#"{ "name": "glass", "translucent": true, "textures": { "all": "base:g.png" } }"#
+                .to_owned(),
+            r#"{ "name": "wall", "translucent": false, "textures": { "all": "base:w.png" } }"#
+                .to_owned(),
+            block("dirt", r#""all": "base:d.png""#),
+        ]);
+        let (registry, _) = load(&json).unwrap();
+        let table = registry.face_textures();
+        assert!(table.is_translucent(registry.id("base:glass").unwrap()));
+        assert!(!table.is_translucent(registry.id("base:wall").unwrap()));
+        assert!(!table.is_translucent(registry.id("base:dirt").unwrap()));
+    }
+
+    #[test]
+    fn a_translucent_that_is_not_a_bool_is_rejected() {
+        let json = file_of(&[
+            r#"{ "name": "a", "translucent": "yes", "textures": { "all": "base:x.png" } }"#
+                .to_owned(),
+        ]);
+        assert!(matches!(load(&json), Err(ContentError::Parse { .. })));
     }
 
     #[test]

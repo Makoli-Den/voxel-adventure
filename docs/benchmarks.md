@@ -1150,3 +1150,34 @@ into the water stream: with depth 63 the picture stayed pixel-identical (alpha 0
 depth 4 and 1 the water turned see-through by the expected alpha (0.6 and the 0.3 floor, read
 from the pixels against the sky, since the beds are not meshed before step 5b), and terrain in
 front still hid it.
+
+## Water quads and sea beds (2026-12-02, step 5b of decision 0020)
+
+The mesher writes water quads with their depth, the game uploads them, and a sea column's span
+reaches the layer under the surface so the beds are meshed. Release build, RTX 4070 SUPER,
+`vox-game --background --route --view-radius 8 --horizon H`, hidden console, no other build
+meanwhile, three rounds alternating `main` and this step. Chunk plus water pass, mean over
+flying route seconds 5 to 24:
+
+| Case | Build | Chunk + water pass | Worst flying frame |
+|---|---|---|---|
+| r8, 2048 | `main` | 0.073, 0.073, 0.074 ms | 2.9, 3.3, 3.0 ms |
+| r8, 2048 | 5b | 0.076, 0.077, 0.076 ms | 3.4, 4.0, 3.1 ms |
+| r8, 4096 | `main` | 0.098, 0.097, 0.098 ms | 3.1, 2.8, 3.1 ms |
+| r8, 4096 | 5b | 0.100, 0.100, 0.100 ms | 3.5, 3.4, 3.2 ms |
+
+About +3 percent; the route flies over land, so the water pass stays under 0.01 ms (the
+`--route` line now prints `water`). An earlier run before the span change saw one flying frame
+of 12.3 ms in a 5b round (the other seconds of that run: 3.0); `main` showed 14.5 ms once in the
+5c round, so it is the known stall, not a step cost. Mesher, `mesh` bench, release: terrain
+127 us on `main` and 127 us here (no water in the table); the synthetic all-stone chunk costs
++40 percent, the slab +25.
+
+Quiet window shots (the start-position hack was reverted afterwards): over the sea from 300
+blocks up the near water is the same deep blue as the far tile water, with the pale shallows
+and the grey gravel flats showing along the coast. From 40 blocks over a shallow bay the depth
+shows as steps from pale to deep blue, one step per water cell; rivers from 300 up are pale at
+the banks and darker in the middle. No z-fighting, no seams between chunks, no water through
+terrain. Known: a one-pixel dark line along the border of the full-detail disc, and a colour
+step where the blended near water meets the opaque tile water; both are for step 5d.
+`SURFACE_ALPHA` was raised from 0.3 to 0.45: at 0.3 the shallows read as dry gravel.

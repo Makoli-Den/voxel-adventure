@@ -15,7 +15,7 @@ use crate::block::BlockId;
 use crate::chunk::{
     AXIS_STRIDES, AXIS_X, AXIS_Y, AXIS_Z, CHUNK_SIZE, CHUNK_VOLUME, Chunk, LocalPos,
 };
-use crate::quad::ChunkQuad;
+use crate::quad::{ChunkQuad, MAX_WATER_DEPTH};
 use crate::registry::{FaceTextures, TextureLayer};
 use crate::world::Neighbours;
 use std::ops::Range;
@@ -148,12 +148,24 @@ pub struct ChunkMesh {
     /// [`ChunkMesh::quad_count`]. Filled by the mesher; a mesh built by hand must fill
     /// it consistently with `indices`, or [`ChunkMesh::face_index_range`] is wrong.
     pub face_quads: [u32; Face::COUNT],
+    /// The faces of translucent blocks (water), already packed, with their water depth (see
+    /// [`ChunkQuad::water_depth`]). Not part of `vertices`, `indices` or `face_quads`: the
+    /// renderer draws them after the opaque quads, in the same pool range (decision 0020).
+    /// Ordered by face like the opaque quads; empty when the table has no translucent block
+    /// or none is exposed to air.
+    pub water: Vec<ChunkQuad>,
 }
 
 impl ChunkMesh {
-    /// Number of quads (merged rectangles of visible faces) in the mesh.
+    /// Number of opaque quads (merged rectangles of visible faces) in the mesh, water not
+    /// included: see [`ChunkMesh::water`].
     pub fn quad_count(&self) -> usize {
         self.indices.len() / INDICES_PER_QUAD
+    }
+
+    /// Whether the mesh has nothing to draw: no opaque quad and no water quad.
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty() && self.water.is_empty()
     }
 
     /// The part of [`ChunkMesh::indices`] that holds the quads looking along `face`.
@@ -314,6 +326,55 @@ pub fn build_mesh_with_neighbours_into(
     textures: &FaceTextures,
     mesh: &mut ChunkMesh,
 ) {
+    let rules = Rules {
+        textures,
+        translucency: true,
+    };
+    build_mesh_with_rules_into(chunk, neighbours, &rules, mesh);
+}
+
+/// How the mesher sees blocks: which faces are shown depends on whether a block is
+/// translucent (decision 0020).
+#[derive(Clone, Copy)]
+pub(crate) struct Rules<'a> {
+    /// The layers of the faces and the translucent flags.
+    pub(crate) textures: &'a FaceTextures,
+    /// Whether the translucent flags count. Off for tiles, which keep water in the opaque
+    /// stream until their own water rules (step 5d).
+    pub(crate) translucency: bool,
+}
+
+impl Rules<'_> {
+    /// Whether `block` is meshed into the water stream.
+    #[inline(always)]
+    fn is_translucent(&self, block: BlockId) -> bool {
+        self.translucency && self.textures.is_translucent(block)
+    }
+
+    /// Whether a face of the non-air `block` is shown towards `other`, the block it looks at.
+    /// Air shows every face. An opaque face also shows towards a translucent block (the bed
+    /// under water); a translucent face shows only towards air.
+    #[inline(always)]
+    fn shows(&self, block: BlockId, other: BlockId) -> bool {
+        other.is_air()
+            || (other != block && !self.is_translucent(block) && self.is_translucent(other))
+    }
+
+    /// The same for a block that is not loaded. It counts as air for opaque faces and for
+    /// the water top, but hides translucent side and bottom faces, so the edge of the loaded
+    /// area draws no water wall.
+    fn shows_towards_missing(&self, block: BlockId, face: Face) -> bool {
+        face == Face::PosY || !self.is_translucent(block)
+    }
+}
+
+/// [`build_mesh_with_neighbours_into`] with the block rules given.
+pub(crate) fn build_mesh_with_rules_into(
+    chunk: &Chunk,
+    neighbours: &Neighbours<'_>,
+    rules: &Rules<'_>,
+    mesh: &mut ChunkMesh,
+) {
     // HOT PATH: runs for every chunk that is generated or edited. For each of the six
     // directions it sweeps the 32 slices across the chunk, and for each slice it first
     // writes the visible block ids into one flat 32x32 mask (a stack array reused for
@@ -329,11 +390,13 @@ pub fn build_mesh_with_neighbours_into(
     mesh.vertices.clear();
     mesh.indices.clear();
     mesh.face_quads = [0; Face::COUNT];
+    mesh.water.clear();
     let solid = solid_slices(chunk);
     if solid.iter().all(|&bits| bits == 0) {
         return;
     }
     let mut mask = [BlockId::AIR; MASK_CELLS];
+    let mut water_mask = [NO_WATER; MASK_CELLS];
     for face in Face::ALL {
         let indices_before = mesh.indices.len();
         let solid_along_normal = solid[face.axes()[0]];
@@ -341,8 +404,23 @@ pub fn build_mesh_with_neighbours_into(
             if solid_along_normal & (1 << slice) == 0 {
                 continue;
             }
-            if fill_mask(chunk, neighbours, face, slice, &mut mask) {
-                emit_rectangles(mesh, &mut mask, textures, face, slice);
+            let seen = fill_mask(chunk, neighbours, rules, face, slice, &mut mask);
+            if seen.water {
+                // The water cells leave the mask for their own, which also holds the depth, so
+                // only cells of the same depth merge.
+                split_water(
+                    chunk,
+                    neighbours,
+                    rules,
+                    face,
+                    slice,
+                    &mut mask,
+                    &mut water_mask,
+                );
+                emit_water(mesh, &mut water_mask, rules.textures, face, slice);
+            }
+            if seen.opaque {
+                emit_rectangles(mesh, &mut mask, rules.textures, face, slice);
             }
         }
         // The cast cannot truncate: a face has at most `CHUNK_VOLUME` quads.
@@ -395,10 +473,11 @@ fn solid_slices(chunk: &Chunk) -> [u32; 3] {
 fn fill_mask(
     chunk: &Chunk,
     neighbours: &Neighbours<'_>,
+    rules: &Rules<'_>,
     face: Face,
     slice: usize,
     mask: &mut [BlockId; MASK_CELLS],
-) -> bool {
+) -> Seen {
     let [normal, u_axis, v_axis] = face.axes();
     let [u_stride, v_stride, normal_stride] =
         [u_axis, v_axis, normal].map(|axis| AXIS_STRIDES[axis]);
@@ -412,7 +491,7 @@ fn fill_mask(
         step if step > 0 => slice == CHUNK_SIZE - 1,
         _ => slice == 0,
     };
-    let mut any = false;
+    let mut seen = Seen::default();
     for v in 0..CHUNK_SIZE {
         for u in 0..CHUNK_SIZE {
             let index = base + v * v_stride + u * u_stride;
@@ -420,21 +499,135 @@ fn fill_mask(
             let visible = if block.is_air() {
                 false
             } else if on_border {
-                let mut coords = [0; 3];
-                coords[normal] = slice;
-                coords[u_axis] = u;
-                coords[v_axis] = v;
-                LocalPos::new(coords[0], coords[1], coords[2])
-                    .is_some_and(|pos| is_face_visible(chunk, neighbours, pos, face))
+                let [x, y, z] = cell_coords(face, slice, u, v);
+                LocalPos::new(x, y, z)
+                    .is_some_and(|pos| is_face_visible(chunk, neighbours, rules, pos, face))
             } else {
-                blocks[index.wrapping_add_signed(towards)].is_air()
+                rules.shows(block, blocks[index.wrapping_add_signed(towards)])
             };
-            let shown = if visible { block } else { BlockId::AIR };
-            any |= visible;
-            mask[mask_index(u, v)] = shown;
+            if visible {
+                // Only visible faces ask, so the flag lookup is off the common path.
+                if rules.is_translucent(block) {
+                    seen.water = true;
+                } else {
+                    seen.opaque = true;
+                }
+            }
+            mask[mask_index(u, v)] = if visible { block } else { BlockId::AIR };
         }
     }
-    any
+    seen
+}
+
+/// What [`fill_mask`] found in a slice.
+#[derive(Default)]
+struct Seen {
+    /// At least one visible face of an opaque block.
+    opaque: bool,
+    /// At least one visible face of a translucent block.
+    water: bool,
+}
+
+/// Block coordinates `[x, y, z]` of the cell at `u` and `v` in `slice` of `face`.
+fn cell_coords(face: Face, slice: usize, u: usize, v: usize) -> [usize; 3] {
+    let [normal, u_axis, v_axis] = face.axes();
+    let mut coords = [0; 3];
+    coords[normal] = slice;
+    coords[u_axis] = u;
+    coords[v_axis] = v;
+    coords
+}
+
+/// A water mask cell without a face. Air has id 0, so a cell with a face is never 0.
+const NO_WATER: u32 = 0;
+/// A water mask cell holds the block id in its low bits and the water depth above them, so two
+/// cells are equal only when block and depth are.
+const WATER_KEY_DEPTH_SHIFT: u32 = u16::BITS;
+
+/// Moves the water faces of `mask` into `water_mask`, each tagged with its depth.
+fn split_water(
+    chunk: &Chunk,
+    neighbours: &Neighbours<'_>,
+    rules: &Rules<'_>,
+    face: Face,
+    slice: usize,
+    mask: &mut [BlockId; MASK_CELLS],
+    water_mask: &mut [u32; MASK_CELLS],
+) {
+    for v in 0..CHUNK_SIZE {
+        for u in 0..CHUNK_SIZE {
+            let block = mask[mask_index(u, v)];
+            if block.is_air() || !rules.is_translucent(block) {
+                continue;
+            }
+            let depth = water_depth(chunk, neighbours, rules, cell_coords(face, slice, u, v));
+            water_mask[mask_index(u, v)] =
+                u32::from(block.0) | u32::from(depth) << WATER_KEY_DEPTH_SHIFT;
+            mask[mask_index(u, v)] = BlockId::AIR;
+        }
+    }
+}
+
+/// Water cells under the cell at `coords`, itself included, counted down through the chunk and
+/// the chunk below, at most [`MAX_WATER_DEPTH`]. A column that is still water at the lowest
+/// loaded block (no chunk below) is "deep", [`MAX_WATER_DEPTH`].
+fn water_depth(
+    chunk: &Chunk,
+    neighbours: &Neighbours<'_>,
+    rules: &Rules<'_>,
+    coords: [usize; 3],
+) -> u8 {
+    let [x, y, z] = coords;
+    let column_start = x * AXIS_STRIDES[AXIS_X] + z * AXIS_STRIDES[AXIS_Z];
+    // Counts the water cells from height `top` downwards; true when the run reaches height 0.
+    let run_down = |blocks: &[BlockId], top: usize| {
+        let mut count = 0;
+        for height in (0..=top).rev() {
+            if !rules.is_translucent(blocks[column_start + height * AXIS_STRIDES[AXIS_Y]]) {
+                return (count, false);
+            }
+            count += 1;
+        }
+        (count, true)
+    };
+    let (mut depth, reaches_bottom) = run_down(chunk.blocks(), y);
+    if reaches_bottom {
+        match neighbours.get(Face::NegY) {
+            Some(below) => depth += run_down(below.blocks(), CHUNK_SIZE - 1).0,
+            None => return MAX_WATER_DEPTH,
+        }
+    }
+    // Fits u8: clamped to `MAX_WATER_DEPTH`, which is below 256.
+    depth.min(usize::from(MAX_WATER_DEPTH)) as u8
+}
+
+/// Cuts the water faces left in `water_mask` into rectangles of equal block and depth and
+/// appends one packed quad each. The mask is empty afterwards.
+fn emit_water(
+    mesh: &mut ChunkMesh,
+    water_mask: &mut [u32; MASK_CELLS],
+    textures: &FaceTextures,
+    face: Face,
+    slice: usize,
+) {
+    cut_rectangles(water_mask, NO_WATER, |u, v, width, height, key| {
+        let block = BlockId((key & u32::from(u16::MAX)) as u16);
+        // Fits u8: the depth was clamped to `MAX_WATER_DEPTH` when the key was made.
+        let depth = (key >> WATER_KEY_DEPTH_SHIFT) as u8;
+        let (origin, _) = rectangle(face, slice, u, v, width, height);
+        // Every coordinate is below `CHUNK_SIZE` (32), so it fits a `u8`.
+        let cell = origin.map(|coord| coord as u8);
+        mesh.water.push(
+            ChunkQuad::new(
+                cell,
+                width as u8,
+                height as u8,
+                face,
+                textures.get(block, face),
+            )
+            .with_water_depth(depth),
+        );
+    });
 }
 
 /// Cuts the faces left in `mask` into rectangles and appends one quad per rectangle, with
@@ -449,60 +642,83 @@ fn emit_rectangles(
     face: Face,
     slice: usize,
 ) {
-    let [normal, u_axis, v_axis] = face.axes();
+    cut_rectangles(mask, BlockId::AIR, |u, v, width, height, block| {
+        let (origin, extent) = rectangle(face, slice, u, v, width, height);
+        // Merging is by block id; the layer is a function of block and face, so one lookup
+        // per quad is enough and every cell of the rectangle has the same layer.
+        push_quad(mesh, origin, extent, face, textures.get(block, face));
+    });
+}
+
+/// Calls `emit(u, v, width, height, cell)` for each rectangle of equal cells in `mask`, and
+/// sets the cells it covers to `empty`. A cell equal to `empty` is skipped.
+fn cut_rectangles<T: Copy + PartialEq>(
+    mask: &mut [T; MASK_CELLS],
+    empty: T,
+    mut emit: impl FnMut(usize, usize, usize, usize, T),
+) {
     for v in 0..CHUNK_SIZE {
         let mut u = 0;
         while u < CHUNK_SIZE {
-            let block = mask[mask_index(u, v)];
-            if block.is_air() {
+            let cell = mask[mask_index(u, v)];
+            if cell == empty {
                 u += 1;
                 continue;
             }
             let mut width = 1;
-            while u + width < CHUNK_SIZE && mask[mask_index(u + width, v)] == block {
+            while u + width < CHUNK_SIZE && mask[mask_index(u + width, v)] == cell {
                 width += 1;
             }
             let mut height = 1;
             while v + height < CHUNK_SIZE
                 && mask[mask_index(u, v + height)..][..width]
                     .iter()
-                    .all(|&cell| cell == block)
+                    .all(|&other| other == cell)
             {
                 height += 1;
             }
             for row in v..v + height {
-                mask[mask_index(u, row)..][..width].fill(BlockId::AIR);
+                mask[mask_index(u, row)..][..width].fill(empty);
             }
-            let mut origin = [0; 3];
-            origin[normal] = slice;
-            origin[u_axis] = u;
-            origin[v_axis] = v;
-            let mut extent = [1; 3];
-            extent[u_axis] = width;
-            extent[v_axis] = height;
-            // Merging is by block id; the layer is a function of block and face, so one lookup
-            // per quad is enough and every cell of the rectangle has the same layer.
-            push_quad(mesh, origin, extent, face, textures.get(block, face));
+            emit(u, v, width, height, cell);
             u += width;
         }
     }
 }
 
-/// A face is visible when the block it looks at is air. Inside the chunk that block is
-/// read directly; across the border it is read from the neighbouring chunk, and a missing
-/// chunk counts as air.
-fn is_face_visible(chunk: &Chunk, neighbours: &Neighbours<'_>, pos: LocalPos, face: Face) -> bool {
-    match pos.offset(face.offset()) {
-        Some(neighbour) => chunk.get(neighbour).is_air(),
-        None => is_border_face_visible(neighbours, pos, face),
-    }
+/// Lowest block and size in blocks along each axis of the rectangle at `u`, `v` of `slice`.
+fn rectangle(
+    face: Face,
+    slice: usize,
+    u: usize,
+    v: usize,
+    width: usize,
+    height: usize,
+) -> ([usize; 3], [usize; 3]) {
+    let [_, u_axis, v_axis] = face.axes();
+    let mut extent = [1; 3];
+    extent[u_axis] = width;
+    extent[v_axis] = height;
+    (cell_coords(face, slice, u, v), extent)
 }
 
-/// The slower path of [`is_face_visible`]: the block touching `pos` lies in the next chunk.
-fn is_border_face_visible(neighbours: &Neighbours<'_>, pos: LocalPos, face: Face) -> bool {
-    match neighbours.get(face) {
-        Some(other) => other.get(pos.wrapped(face.offset())).is_air(),
-        None => true,
+/// Whether the face of the block at `pos` is shown, see [`Rules::shows`]. Inside the chunk the
+/// block it looks at is read directly; across the border it is read from the neighbouring
+/// chunk, and a missing chunk counts as air (see [`Rules::shows_towards_missing`]).
+fn is_face_visible(
+    chunk: &Chunk,
+    neighbours: &Neighbours<'_>,
+    rules: &Rules<'_>,
+    pos: LocalPos,
+    face: Face,
+) -> bool {
+    let block = chunk.get(pos);
+    match pos.offset(face.offset()) {
+        Some(neighbour) => rules.shows(block, chunk.get(neighbour)),
+        None => match neighbours.get(face) {
+            Some(other) => rules.shows(block, other.get(pos.wrapped(face.offset()))),
+            None => rules.shows_towards_missing(block, face),
+        },
     }
 }
 
@@ -575,13 +791,18 @@ pub(crate) fn naive_mesh(
     textures: &FaceTextures,
 ) -> ChunkMesh {
     let mut mesh = ChunkMesh::default();
+    let rules = Rules {
+        textures,
+        translucency: true,
+    };
     for pos in LocalPos::all() {
         let block = chunk.get(pos);
-        if block.is_air() {
+        // Water has its own stream; this reference covers the opaque one.
+        if block.is_air() || rules.is_translucent(block) {
             continue;
         }
         for face in Face::ALL {
-            if is_face_visible(chunk, neighbours, pos, face) {
+            if is_face_visible(chunk, neighbours, &rules, pos, face) {
                 let origin = [pos.x(), pos.y(), pos.z()].map(usize::from);
                 push_quad(&mut mesh, origin, [1; 3], face, textures.get(block, face));
             }
@@ -1571,5 +1792,337 @@ mod tests {
     #[test]
     fn vertex_size_is_pinned() {
         assert_eq!(std::mem::size_of::<ChunkVertex>(), 6);
+    }
+
+    // Translucent blocks (decision 0020).
+
+    const WATER: BlockId = TEST_BLOCKS.water;
+
+    /// The identity table with water marked translucent.
+    fn water_textures() -> FaceTextures {
+        identity_textures().with_translucent(&[WATER])
+    }
+
+    /// Meshes with the water table.
+    fn water_mesh(chunk: &Chunk, neighbours: &Neighbours<'_>) -> ChunkMesh {
+        let mut mesh = ChunkMesh::default();
+        super::build_mesh_with_neighbours_into(chunk, neighbours, &water_textures(), &mut mesh);
+        mesh
+    }
+
+    fn filled(block: BlockId) -> Chunk {
+        let mut chunk = Chunk::new();
+        for p in LocalPos::all() {
+            chunk.set(p, block);
+        }
+        chunk
+    }
+
+    /// Sets every block of the box `x`, `y`, `z` (ranges) to `block`.
+    fn fill_box(
+        chunk: &mut Chunk,
+        x: std::ops::Range<usize>,
+        y: std::ops::Range<usize>,
+        z: std::ops::Range<usize>,
+        block: BlockId,
+    ) {
+        for (x, y, z) in x
+            .flat_map(|x| y.clone().map(move |y| (x, y)))
+            .flat_map(|(x, y)| z.clone().map(move |z| (x, y, z)))
+        {
+            chunk.set(pos(x, y, z), block);
+        }
+    }
+
+    /// Neighbours with `other` on the side of `face` only.
+    fn next_to(face: Face, other: &Chunk) -> Neighbours<'_> {
+        Neighbours::new(Face::ALL.map(|f| (f == face).then_some(other)))
+    }
+
+    /// The water quads looking along `face`.
+    fn water_quads(mesh: &ChunkMesh, face: Face) -> Vec<ChunkQuad> {
+        mesh.water
+            .iter()
+            .copied()
+            .filter(|quad| quad.face() == face)
+            .collect()
+    }
+
+    /// A pool: stone up to y = 7 everywhere, water in x and z 8..16 from y = 4 to 7.
+    fn pool() -> Chunk {
+        let mut chunk = Chunk::new();
+        fill_box(&mut chunk, 0..32, 0..8, 0..32, STONE);
+        fill_box(&mut chunk, 8..16, 4..8, 8..16, WATER);
+        chunk
+    }
+
+    #[test]
+    fn the_bed_and_walls_under_a_pool_are_meshed_and_no_water_face_is_hidden_wrongly() {
+        let chunk = pool();
+        let mesh = water_mesh(&chunk, &Neighbours::none());
+        // One water quad: the top. Its sides and bottom touch stone, so they are hidden.
+        assert_eq!(mesh.water.len(), 1);
+        let top = mesh.water[0];
+        assert_eq!(top.face(), Face::PosY);
+        assert_eq!(top.cell(), [8, 7, 8]);
+        assert_eq!((top.width(), top.height()), (8, 8));
+        assert_eq!(top.water_depth(), 4);
+        assert_eq!(top.texture(), TextureLayer(WATER.0));
+        // The sea bed (the stone top at y = 3 under the water) is meshed, and so are the walls.
+        let faces = unit_faces(&mesh);
+        let stone = STONE.0;
+        let bed_face = Face::PosY.index();
+        for x in 8..16 {
+            for z in 8..16 {
+                assert!(faces.contains(&(bed_face, stone, [x, 3, z])), "bed {x} {z}");
+            }
+        }
+        let wall = |face: Face, block: [i32; 3]| faces.contains(&(face.index(), stone, block));
+        assert!(wall(Face::PosX, [7, 5, 10]) && wall(Face::NegX, [16, 5, 10]));
+        assert!(wall(Face::PosZ, [10, 5, 7]) && wall(Face::NegZ, [10, 5, 16]));
+        // Without the flag water is an opaque block: no bed, no walls, the lid in the opaque stream.
+        let opaque = mesh_with(&chunk, &Neighbours::none());
+        assert!(opaque.water.is_empty());
+        assert!(!unit_faces(&opaque).contains(&(bed_face, stone, [10, 3, 10])));
+        assert!(opaque.quad_count() < mesh.quad_count());
+    }
+
+    #[test]
+    fn a_pool_mesh_has_pinned_quad_counts() {
+        let mesh = water_mesh(&pool(), &Neighbours::none());
+        // Opaque: the stone lid minus the hole is 4 rectangles around it, plus the bed (1),
+        // the four walls (4), the four chunk sides (4), the chunk bottom (1).
+        let faces = mesh.face_quads;
+        assert_eq!(faces[usize::from(Face::PosY.index())], 4 + 1);
+        assert_eq!(faces[usize::from(Face::PosX.index())], 1 + 1);
+        assert_eq!(faces[usize::from(Face::NegX.index())], 1 + 1);
+        assert_eq!(faces[usize::from(Face::PosZ.index())], 1 + 1);
+        assert_eq!(faces[usize::from(Face::NegZ.index())], 1 + 1);
+        assert_eq!(faces[usize::from(Face::NegY.index())], 1);
+        assert_eq!(mesh.quad_count(), 14);
+        assert_eq!(mesh.water.len(), 1);
+    }
+
+    #[test]
+    fn water_next_to_water_or_rock_has_no_faces() {
+        // A chunk of water under open sky: only the top, whatever the neighbours are.
+        let sea = filled(WATER);
+        let rock = filled(STONE);
+        for neighbours in [
+            Neighbours::none(),
+            next_to(Face::PosX, &sea),
+            next_to(Face::NegX, &rock),
+            next_to(Face::NegZ, &sea),
+            next_to(Face::NegY, &rock),
+        ] {
+            let mesh = water_mesh(&sea, &neighbours);
+            assert_eq!(mesh.quad_count(), 0);
+            assert_eq!(mesh.water.len(), 1);
+            let top = mesh.water[0];
+            assert_eq!((top.face(), top.cell()), (Face::PosY, [0, 31, 0]));
+            assert_eq!((top.width(), top.height()), (32, 32));
+        }
+        // Rock beside water shows its wall, also when the other chunk is missing.
+        let beside_water = water_mesh(&rock, &next_to(Face::PosX, &sea));
+        assert_eq!(beside_water.face_quads[usize::from(Face::PosX.index())], 1);
+        assert!(beside_water.water.is_empty());
+        // A water top is hidden under water above.
+        let covered = water_mesh(&sea, &next_to(Face::PosY, &sea));
+        assert!(covered.water.is_empty());
+    }
+
+    #[test]
+    fn a_missing_neighbour_hides_water_sides_and_bottom_but_not_the_top() {
+        let lone = |x, y, z| {
+            let mut chunk = Chunk::new();
+            chunk.set(pos(x, y, z), WATER);
+            water_mesh(&chunk, &Neighbours::none())
+        };
+        // In the middle all six faces look at air.
+        assert_eq!(lone(10, 10, 10).water.len(), Face::COUNT);
+        // On a border the missing chunk hides the side and the bottom, not the top.
+        let last = CHUNK_SIZE - 1;
+        assert_eq!(lone(0, 10, 10).water.len(), 5);
+        assert_eq!(lone(last, 10, 10).water.len(), 5);
+        assert_eq!(lone(10, 10, 0).water.len(), 5);
+        assert_eq!(lone(10, 0, 10).water.len(), 5);
+        assert_eq!(lone(10, last, 10).water.len(), 6);
+        // An opaque block keeps all its faces there.
+        assert_eq!(build_mesh(&single_block_chunk(0, 0, 0)).quad_count(), 6);
+        // A present neighbour of air shows the water side.
+        let air = Chunk::new();
+        let mut chunk = Chunk::new();
+        chunk.set(pos(0, 10, 10), WATER);
+        let mesh = water_mesh(&chunk, &next_to(Face::NegX, &air));
+        assert_eq!(mesh.water.len(), 6);
+    }
+
+    #[test]
+    fn water_depth_counts_cells_and_splits_the_top_by_depth() {
+        // Stone floor at y <= 6 for x < 16 and y <= 3 for x >= 16, water up to y = 7.
+        let mut chunk = Chunk::new();
+        fill_box(&mut chunk, 0..16, 0..7, 0..32, STONE);
+        fill_box(&mut chunk, 16..32, 0..4, 0..32, STONE);
+        fill_box(&mut chunk, 0..16, 7..8, 0..32, WATER);
+        fill_box(&mut chunk, 16..32, 4..8, 0..32, WATER);
+        let mesh = water_mesh(&chunk, &Neighbours::none());
+        let tops = water_quads(&mesh, Face::PosY);
+        let mut found: Vec<(u8, u8, u8)> = tops
+            .iter()
+            .map(|q| (q.cell()[0], q.width(), q.water_depth()))
+            .collect();
+        found.sort_unstable();
+        // Two quads, not one: equal depth is needed to merge. U is x for a top face.
+        assert_eq!(found, [(0, 16, 1), (16, 16, 4)]);
+        assert!(tops.iter().all(|q| q.height() == 32));
+    }
+
+    #[test]
+    fn deep_means_water_to_the_bottom_of_what_is_known() {
+        let mut column = Chunk::new();
+        fill_box(&mut column, 5..6, 0..10, 5..6, WATER);
+        let top_depth = |mesh: &ChunkMesh| water_quads(mesh, Face::PosY)[0].water_depth();
+        // No chunk below: still water at the bottom, so deep.
+        assert_eq!(
+            top_depth(&water_mesh(&column, &Neighbours::none())),
+            MAX_WATER_DEPTH
+        );
+        // Rock below: the real depth, ten cells.
+        let rock = filled(STONE);
+        assert_eq!(
+            top_depth(&water_mesh(&column, &next_to(Face::NegY, &rock))),
+            10
+        );
+        // Water below continues the count: 10 + 32.
+        let sea = filled(WATER);
+        assert_eq!(
+            top_depth(&water_mesh(&column, &next_to(Face::NegY, &sea))),
+            42
+        );
+        // A full column over a full chunk of water is 64 cells, capped at the maximum.
+        let mut full = Chunk::new();
+        fill_box(&mut full, 5..6, 0..32, 5..6, WATER);
+        assert_eq!(
+            top_depth(&water_mesh(&full, &next_to(Face::NegY, &sea))),
+            MAX_WATER_DEPTH
+        );
+        // A column of 5 over 4 cells of water at the top of the chunk below counts both.
+        let mut below = filled(STONE);
+        fill_box(&mut below, 5..6, 28..32, 5..6, WATER);
+        assert_eq!(
+            top_depth(&water_mesh(&column, &next_to(Face::NegY, &below))),
+            14
+        );
+    }
+
+    #[test]
+    fn water_quads_pack_in_face_order_and_the_opaque_quads_have_no_depth() {
+        let mesh = water_mesh(&pool(), &Neighbours::none());
+        assert!(mesh.pack_quads().iter().all(|quad| quad.water_depth() == 0));
+        let mut lone = Chunk::new();
+        lone.set(pos(10, 10, 10), WATER);
+        let mesh = water_mesh(&lone, &Neighbours::none());
+        let faces: Vec<u8> = mesh.water.iter().map(|q| q.face_index()).collect();
+        assert!(faces.is_sorted());
+        assert_eq!(faces, [0, 1, 2, 3, 4, 5]);
+        // One water cell in air: depth 1 on every face.
+        assert!(mesh.water.iter().all(|q| q.water_depth() == 1));
+    }
+
+    #[test]
+    fn a_reused_mesh_loses_its_water() {
+        let mut mesh = water_mesh(&pool(), &Neighbours::none());
+        assert!(!mesh.water.is_empty());
+        super::build_mesh_with_neighbours_into(
+            &single_block_chunk(3, 3, 3),
+            &Neighbours::none(),
+            &water_textures(),
+            &mut mesh,
+        );
+        assert!(mesh.water.is_empty());
+        let mut sea = filled(WATER);
+        sea.set(pos(0, 0, 0), WATER);
+        super::build_mesh_with_neighbours_into(
+            &sea,
+            &Neighbours::none(),
+            &water_textures(),
+            &mut mesh,
+        );
+        assert_eq!(mesh.water.len(), 1);
+        super::build_mesh_with_neighbours_into(
+            &Chunk::new(),
+            &Neighbours::none(),
+            &water_textures(),
+            &mut mesh,
+        );
+        assert!(mesh.is_empty());
+    }
+
+    /// Every unit water face of the mesh as `(face index, block cell)`, sorted.
+    fn water_unit_faces(mesh: &ChunkMesh) -> Vec<(u8, [i32; 3])> {
+        let mut faces = Vec::new();
+        for quad in &mesh.water {
+            let face = quad.face();
+            let [normal, u, v] = face.axes();
+            let cell = quad.cell().map(i32::from);
+            for a in 0..i32::from(quad.width()) {
+                for b in 0..i32::from(quad.height()) {
+                    let mut block = cell;
+                    block[u] += a;
+                    block[v] += b;
+                    debug_assert_eq!(block[normal], cell[normal]);
+                    faces.push((face.index(), block));
+                }
+            }
+        }
+        faces.sort_unstable();
+        faces
+    }
+
+    #[test]
+    fn water_faces_of_terrain_match_the_rule_and_the_quad_counts_are_printed() {
+        let textures = water_textures();
+        let mut total_opaque_delta = 0;
+        let mut checked = 0;
+        for y in 0..4 {
+            for seed in 1..4 {
+                let chunk = generate_chunk(seed, ChunkPos { x: 0, y, z: 0 }, &TEST_BLOCKS);
+                let mesh = water_mesh(&chunk, &Neighbours::none());
+                // The rule by hand: a water cell shows a face towards air inside the chunk, and
+                // its top where the chunk ends.
+                let mut expected = Vec::new();
+                for p in LocalPos::all() {
+                    if !textures.is_translucent(chunk.get(p)) {
+                        continue;
+                    }
+                    for face in Face::ALL {
+                        let shown = match p.offset(face.offset()) {
+                            Some(next) => chunk.get(next).is_air(),
+                            None => face == Face::PosY,
+                        };
+                        if shown {
+                            let block = [p.x(), p.y(), p.z()].map(i32::from);
+                            expected.push((face.index(), block));
+                        }
+                    }
+                }
+                expected.sort_unstable();
+                assert_eq!(water_unit_faces(&mesh), expected, "seed {seed} layer {y}");
+                assert!(mesh.water.len() <= expected.len());
+                let plain = mesh_with(&chunk, &Neighbours::none());
+                if !mesh.water.is_empty() {
+                    checked += 1;
+                    total_opaque_delta += mesh.quad_count() as i64 - plain.quad_count() as i64;
+                    eprintln!(
+                        "seed {seed} layer {y}: opaque {} (water as block {}), water {}",
+                        mesh.quad_count(),
+                        plain.quad_count(),
+                        mesh.water.len()
+                    );
+                }
+            }
+        }
+        assert!(checked > 0, "no sampled chunk holds water");
+        eprintln!("opaque quad delta over {checked} chunks with water: {total_opaque_delta}");
     }
 }

@@ -14,8 +14,9 @@ parsers and files because this crate exists. It depends on `vox-resources`, `vox
 
 | Item | What it is | Invariants |
 |---|---|---|
-| Blocks file | JSON: `{ "format": 1, "blocks": [ { "name", "textures" } ] }`. | Unknown keys at any level are rejected. `format` must equal `BLOCKS_FORMAT` (1). |
+| Blocks file | JSON: `{ "format": 1, "blocks": [ { "name", "textures", "translucent" } ] }`. | Unknown keys at any level are rejected. `format` must equal `BLOCKS_FORMAT` (1). |
 | Block name | Local in the file; the registry name is `<namespace of the file>:<name>`. | `<ns>:<name>` must be a valid `ResourceId`, and the name has no `/`. |
+| `translucent` | Optional bool, default `false`. `base:water` sets it. | Stored in the registry (`FaceTextures::is_translucent`). The mesher shows the faces of other blocks next to a translucent block, hides faces between it and other blocks, and puts its own faces into `ChunkMesh::water` (decision 0020). A value that is not a bool is a `Parse` error. |
 | Texture keys | `all`, `side`, `top`, `bottom`, each a resource id. | `top` -> `PosY`, `bottom` -> `NegY`, `side` -> the four horizontal faces; each falls back to `all`. Every face must end with a texture. |
 | Texture list | `Vec<ResourceId>`, index = `TextureLayer`. | Entry 0 is `MISSING_TEXTURE` (`core:textures/missing.png`, never read). Then one entry per distinct id, in order of first use. At most `MAX_LAYERS` (256). |
 | `BlockTextures` | `size`, `layer_count`, `pixels: Vec<u8>`. | RGBA8, rows top to bottom, layer after layer: `layer_count * size * size * 4` bytes. `size` is a power of two, at most `MAX_TILE_SIZE`. Layer 0 is the missing picture. |

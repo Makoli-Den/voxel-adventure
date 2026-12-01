@@ -89,7 +89,7 @@ impl BuiltColumn {
     pub fn mesh_count(&self) -> usize {
         self.layers
             .iter()
-            .filter(|(_, built)| !built.mesh.indices.is_empty())
+            .filter(|(_, built)| !built.mesh.is_empty())
             .count()
     }
 }
@@ -97,12 +97,12 @@ impl BuiltColumn {
 /// Bytes of a mesh's packed quads: what the renderer's mesh pool holds of it, short of the
 /// rounding of its pool block (decision 0018). The estimate of GPU mesh memory adds these up.
 pub fn mesh_bytes(mesh: &ChunkMesh) -> usize {
-    mesh.quad_count() * ChunkQuad::BYTES
+    (mesh.quad_count() + mesh.water.len()) * ChunkQuad::BYTES
 }
 
 /// An exact-size copy of `scratch`, or an empty mesh when nothing is visible.
 fn finished(scratch: &ChunkMesh) -> ChunkMesh {
-    if scratch.indices.is_empty() {
+    if scratch.is_empty() {
         ChunkMesh::default()
     } else {
         scratch.clone()
@@ -395,10 +395,7 @@ mod tests {
         let bottom = Face::NegY.index();
         for column in area_3x3() {
             let (pos, built) = only_layer(column);
-            assert!(
-                !built.mesh.indices.is_empty(),
-                "terrain chunk {pos:?} has faces"
-            );
+            assert!(!built.mesh.is_empty(), "terrain chunk {pos:?} has faces");
             assert!(
                 // Leaves hang over air, so a face may look down inside the chunk; none lies on
                 // the chunk's floor plane, where the stand-in (or the chunk below) hides it.
@@ -441,8 +438,8 @@ mod tests {
             layers,
             [TERRAIN_LAYER - 1, TERRAIN_LAYER, TERRAIN_LAYER + 1]
         );
-        assert!(built.layers[0].1.mesh.indices.is_empty());
-        assert!(built.layers[2].1.mesh.indices.is_empty());
+        assert!(built.layers[0].1.mesh.is_empty());
+        assert!(built.layers[2].1.mesh.is_empty());
         assert_eq!(built.mesh_count(), 1);
         // The terrain layer looks the same as in a one-layer job: the chunks above and below
         // hide exactly what the air and the stand-in did.
@@ -504,7 +501,7 @@ mod tests {
             pos,
             &mut generated
         ));
-        assert!(!with_spans.indices.is_empty());
+        assert!(!with_spans.is_empty());
         assert_eq!(with_spans, generated);
     }
 
@@ -545,7 +542,7 @@ mod tests {
         world.insert(below, generate_chunk(below));
         assert!(remesh(&terrain, &world, &spans, below, &mut scratch));
         assert_eq!(quads_on_plane(&scratch, Face::NegY, 0), 0);
-        assert!(scratch.indices.is_empty());
+        assert!(scratch.is_empty());
     }
 
     #[test]
@@ -686,7 +683,7 @@ mod tests {
             pos,
             &mut scratch
         ));
-        assert!(scratch.indices.is_empty());
+        assert!(scratch.is_empty());
         // One block dug out in the middle shows the six walls around it.
         world.set_block([5, -10, 5], BlockId::AIR);
         assert!(remesh(

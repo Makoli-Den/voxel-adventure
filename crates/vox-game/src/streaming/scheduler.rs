@@ -319,6 +319,7 @@ mod tests {
             vertices: Vec::new(),
             indices: vec![0],
             face_quads: [0; Face::COUNT],
+            ..ChunkMesh::default()
         }
     }
 

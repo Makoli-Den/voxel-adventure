@@ -23,13 +23,13 @@ from the caller (`TerrainBlocks`). Other crates depend on it, never the other wa
 | `ChangedChunks` | Up to `MAX_CHANGED_CHUNKS` (4) chunk positions, no allocation. | The block's own chunk first, then neighbours in `Face::ALL` order. |
 | `Face` | One of six directions. | `Face::ALL` = `[PosX, NegX, PosY, NegY, PosZ, NegZ]`, `index()` 0..=5 in that order. Opposite faces are neighbours. |
 | `ChunkVertex` | `position: [u8; 3]`, `face: u8`, `texture: TextureLayer`. | `#[repr(C)]`, 6 bytes. Positions are 0..=32 (blocks, or cells for a tile). |
-| `ChunkMesh` | `vertices`, `indices: Vec<u32>`, `face_quads: [u32; 6]`. | Quads are grouped by direction in `Face::ALL` order; `face_quads` sums to `quad_count()`. |
-| `ChunkQuad(pub [u32; 2])` | One merged quad in 8 bytes: cell x, y, z (5 bits each), width - 1 and height - 1 (5 bits each), face (3 bits), texture layer (16 bits). | Layout of decision 0018: word 0 bits 0..15 cell, 15..20 width - 1, 20..25 height - 1, 25..28 face; word 1 bits 0..16 layer; the rest zero. Width and height run along the face's U and V axes: +-X use (Z, Y), +-Y use (X, Z), +-Z use (X, Y). A positive face lies on the upper side of its cell. |
+| `ChunkMesh` | `vertices`, `indices: Vec<u32>`, `face_quads: [u32; 6]`, `water: Vec<ChunkQuad>`. | Opaque quads are grouped by direction in `Face::ALL` order; `face_quads` sums to `quad_count()`. `water` holds the faces of translucent blocks, already packed, also in `Face::ALL` order, and is not counted by `quad_count()`. `is_empty()` is true when both streams are empty. |
+| `ChunkQuad(pub [u32; 2])` | One merged quad in 8 bytes: cell x, y, z (5 bits each), width - 1 and height - 1 (5 bits each), face (3 bits), texture layer (16 bits). | Layout of decision 0018: word 0 bits 0..15 cell, 15..20 width - 1, 20..25 height - 1, 25..28 face; word 1 bits 0..16 layer, 16..22 water depth (`WATER_DEPTH_BITS` = 6, `MAX_WATER_DEPTH` = 63; zero on opaque quads); the rest zero. Width and height run along the face's U and V axes: +-X use (Z, Y), +-Y use (X, Z), +-Z use (X, Y). A positive face lies on the upper side of its cell. |
 | `TerrainBlocks` | The ten ids the generator writes: grass, dirt, stone, sand, gravel, snow, water, log, leaves, bedrock. | Resolved by name by the caller. |
 | `Biome` | `Ocean`, `River`, `Lake`, `Beach`, `Shingle`, `Plains`, `Forest`, `Desert`, `Mountains`, `SnowPeaks`. | `has_trees()` only for `Plains` and `Forest`. |
 | `TilePos` | A level (0..=`MAX_LOD_LEVEL`) and a `ChunkPos` in that level's grid. | Private fields; `new` clamps the level, so equal tiles are equal map keys. |
 | `BlockRegistry` | Names, ids and face textures of all blocks. | Always holds `core:air` (`AIR_NAME`) at id 0; ids follow registration order. |
-| `FaceTextures` | `[TextureLayer; 6]` per block id, in `Face::ALL` order. | Unknown id reads as `TextureLayer::MISSING` (0). |
+| `FaceTextures` | `[TextureLayer; 6]` per block id, in `Face::ALL` order, and a translucent flag per block id. | Unknown id reads as `TextureLayer::MISSING` (0) and is not translucent. |
 | `RayHit` | `block`, `id`, `face`, `distance`. | `id` is never air. |
 
 Units: world positions are `[i32; 3]` in blocks; `ChunkPos` is in chunks; `LocalPos` is 0..32
@@ -81,7 +81,9 @@ pub fn biome_at(seed: u32, x: i32, z: i32) -> Biome;
 - `generate_column`: the same chunks as `generate_chunk` per layer, lowest first, but the
   landscape and trees are computed once for the whole column.
 - `column_span`: chunk layers of the column that can hold a visible face. Below it everything is
-  non-air, above it air. Valid only while terrain is a heightmap (no caves).
+  non-air, above it air. Under water the span reaches the bed, but at most one chunk
+  (`WATER_SPAN_DEPTH`, 32 blocks) under the surface, since deeper beds are hidden by the water
+  (decision 0020); so a sea column has the layer under the surface. Valid only while terrain is a heightmap (no caves).
 - `generate_terrain`: the chunk that holds `spawn_point(seed)`; for tests, examples and benchmarks.
 - `spawn_point`: the block just above the nearest grassy column (no trunk), at least
   `SPAWN_MIN_ABOVE_SEA` (6) over the sea, searched on square rings; falls back to the origin column.
@@ -102,9 +104,10 @@ impl TilePos { pub const fn new(level: u8, pos: ChunkPos) -> TilePos; pub const 
 pub fn build_mesh(chunk: &Chunk, textures: &FaceTextures) -> ChunkMesh;
 pub fn build_mesh_into(chunk: &Chunk, textures: &FaceTextures, mesh: &mut ChunkMesh);
 pub fn build_mesh_with_neighbours_into(chunk: &Chunk, neighbours: &Neighbours<'_>, textures: &FaceTextures, mesh: &mut ChunkMesh);
-impl ChunkMesh { pub fn quad_count(&self) -> usize; pub fn face_index_range(&self, face: Face) -> Range<u32>;
+impl ChunkMesh { pub fn quad_count(&self) -> usize; pub fn is_empty(&self) -> bool; pub fn face_index_range(&self, face: Face) -> Range<u32>;
                  pub fn pack_quads(&self) -> Vec<ChunkQuad>; pub fn pack_quads_into(&self, out: &mut Vec<ChunkQuad>); }
 impl ChunkQuad { pub const fn new(cell: [u8; 3], width: u8, height: u8, face: Face, texture: TextureLayer) -> ChunkQuad;
+                 pub const fn with_water_depth(self, depth: u8) -> ChunkQuad; pub const fn water_depth(self) -> u8;
                  pub const fn cell/width/height/face_index/texture(self); pub fn face(self) -> Face;
                  pub fn corners(self) -> [[u8; 3]; 4]; } // corners: reference unpack, the old vertex positions
 pub fn raycast(world: &World, origin: [f32; 3], direction: [f32; 3], max_distance: f32) -> Option<RayHit>;
@@ -112,11 +115,13 @@ pub fn raycast_with(block_at: impl Fn([i32; 3]) -> Option<BlockId>, origin: [f32
 impl RayHit { pub fn adjacent(&self) -> [i32; 3]; } // the cell where a placed block goes
 impl BlockRegistry {
     pub fn register(&mut self, name: &str, textures: [TextureLayer; Face::COUNT]) -> Result<BlockId, RegistryError>;
+    pub fn register_with(&mut self, name: &str, textures: [TextureLayer; Face::COUNT], translucent: bool) -> Result<BlockId, RegistryError>;
     pub fn id(&self, name: &str) -> Option<BlockId>;
     pub fn name(&self, id: BlockId) -> Option<&str>;
     pub fn face_textures(&self) -> &FaceTextures;
 }
-impl FaceTextures { pub fn from_layers(layers: Vec<[TextureLayer; Face::COUNT]>) -> Self; pub fn get(&self, block: BlockId, face: Face) -> TextureLayer; }
+impl FaceTextures { pub fn from_layers(layers: Vec<[TextureLayer; Face::COUNT]>) -> Self; pub fn get(&self, block: BlockId, face: Face) -> TextureLayer;
+                    pub fn with_translucent(self, blocks: &[BlockId]) -> Self; pub fn is_translucent(&self, block: BlockId) -> bool; }
 ```
 - Tiles: a tile chunk holds **cells**, not blocks; the renderer scales its mesh by `cell_extent`.
   Tiles have no trees at any level.
@@ -125,6 +130,12 @@ impl FaceTextures { pub fn from_layers(layers: Vec<[TextureLayer; Face::COUNT]>)
   meshes at every level, that `corners()` equals the four vertices and that face and layer match.
   The mesher still writes vertices and indices; the game packs them at upload
   (`pack_quads_into`) and the renderer takes only the packed form (decision 0018).
+- Water stream: `water` is written directly as packed quads. Each carries the water depth under
+  its top: the water cells counted down through the chunk and the chunk below, at most 63; a
+  column still water where nothing is known below (no chunk below) gets 63, "deep". Greedy
+  merging joins only quads with the same block and depth. `build_tile_mesh_into` ignores the
+  translucent flags: in a tile water stays an opaque block and `water` stays empty (until the
+  tile water rules of decision 0020, step 5d).
 - Mesher: the `_into` forms clear and refill `mesh`, keeping its capacity. A missing neighbour
   counts as air, so a chunk meshed before its neighbour arrives must be meshed again.
   `face_index_range` is valid only for meshes of this mesher (or hand-built ones with consistent
@@ -215,7 +226,11 @@ that close cracks between levels.
 **Mesher** (`mesh.rs`). For each face in `Face::ALL` order, for each of 32 slices, the visible
 block ids go into a stack 32 x 32 mask, which is cut greedily into rectangles of the same block.
 A face is visible when its block is not air and the block it looks at is air (a missing neighbour
-counts as air). One texture lookup per quad. UVs are not stored; corners are integers.
+counts as air). With translucent blocks (decision 0020): an opaque face is also visible towards
+a translucent block, so the sea bed and the walls under water are meshed; a translucent face is
+visible only towards air, so water-water and water-rock faces are hidden; a missing neighbour
+hides translucent side and bottom faces but not the water top. Visible translucent faces are
+cut into the `water` stream, with the depth in the mask cell, instead of the opaque stream. One texture lookup per quad. UVs are not stored; corners are integers.
 
 **Registry** (`registry.rs`). `names: Vec<String>` plus a `HashMap` back, and the face-texture
 table. Ids are handed out in order, so the same block list always gives the same ids.

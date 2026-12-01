@@ -29,7 +29,7 @@ layout(location = 4) flat in float v_water_depth;
 layout(location = 0) out vec4 out_color;
 
 // The least alpha of a surface seen from above, so even the shallowest water shows.
-const float SURFACE_ALPHA = 0.3;
+const float SURFACE_ALPHA = 0.45;
 // The light path through water, in blocks, that hides half of what lies behind it.
 const float WATER_HALF_PATH = 4.0;
 // The least sine of the view angle to the surface, so a grazing view gives a long but finite

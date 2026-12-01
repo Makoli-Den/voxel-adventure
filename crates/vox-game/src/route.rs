@@ -55,8 +55,8 @@ struct Tally {
     record: f64,
     /// Frames that had GPU times.
     gpu_frames: u32,
-    /// Sums of the whole-frame, chunk-pass and overlay GPU times, in milliseconds.
-    gpu: [f64; 3],
+    /// Sums of the whole-frame, chunk-pass, water-pass and overlay GPU times, in milliseconds.
+    gpu: [f64; 4],
     /// The draw counts of the second's last frame.
     meshes: usize,
     triangles: u64,
@@ -69,11 +69,14 @@ impl Tally {
         self.worst = self.worst.max(interval);
         self.work += work.as_secs_f64();
         self.record += stats.cpu_record_time.as_secs_f64();
-        if let (Some(total), Some(chunks), Some(overlay)) =
-            (stats.gpu_time, stats.gpu_chunk_time, stats.gpu_overlay_time)
-        {
+        if let (Some(total), Some(chunks), Some(water), Some(overlay)) = (
+            stats.gpu_time,
+            stats.gpu_chunk_time,
+            stats.gpu_water_time,
+            stats.gpu_overlay_time,
+        ) {
             self.gpu_frames += 1;
-            for (sum, time) in self.gpu.iter_mut().zip([total, chunks, overlay]) {
+            for (sum, time) in self.gpu.iter_mut().zip([total, chunks, water, overlay]) {
                 *sum += millis(time);
             }
         }
@@ -90,8 +93,11 @@ impl Tally {
         let gpu = if self.gpu_frames == 0 {
             "gpu n/a".to_owned()
         } else {
-            let [total, chunks, overlay] = self.gpu.map(|sum| sum / f64::from(self.gpu_frames));
-            format!("gpu {total:.2} ms (chunks {chunks:.2}, overlay {overlay:.2})")
+            let [total, chunks, water, overlay] =
+                self.gpu.map(|sum| sum / f64::from(self.gpu_frames));
+            format!(
+                "gpu {total:.2} ms (chunks {chunks:.2}, water {water:.2}, overlay {overlay:.2})"
+            )
         };
         Some(format!(
             "Route {second:>2} s: {:.0} fps | frame {:.2} ms (worst {:.2}) | work {:.2} ms | record {:.3} ms | {gpu} | {} meshes, {} triangles",
@@ -203,7 +209,8 @@ mod tests {
             meshes_drawn: 7,
             triangles: 900,
             gpu_time: Some(Duration::from_millis(3)),
-            gpu_chunk_time: Some(Duration::from_millis(2)),
+            gpu_chunk_time: Some(Duration::from_micros(1_500)),
+            gpu_water_time: Some(Duration::from_micros(500)),
             gpu_overlay_time: Some(Duration::from_millis(1)),
             cpu_record_time: Duration::from_micros(250),
             ..RenderStats::default()
@@ -217,7 +224,7 @@ mod tests {
         let line = route.record(frame, frame / 2, &stats).unwrap();
         assert_eq!(
             line,
-            "Route  0 s: 100 fps | frame 10.00 ms (worst 10.00) | work 5.00 ms | record 0.250 ms | gpu 3.00 ms (chunks 2.00, overlay 1.00) | 7 meshes, 900 triangles"
+            "Route  0 s: 100 fps | frame 10.00 ms (worst 10.00) | work 5.00 ms | record 0.250 ms | gpu 3.00 ms (chunks 1.50, water 0.50, overlay 1.00) | 7 meshes, 900 triangles"
         );
         assert!(line.is_ascii());
     }
