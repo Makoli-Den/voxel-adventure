@@ -328,7 +328,7 @@ pub fn build_mesh_with_neighbours_into(
 ) {
     let rules = Rules {
         textures,
-        translucency: true,
+        tile: false,
     };
     build_mesh_with_rules_into(chunk, neighbours, &rules, mesh);
 }
@@ -339,16 +339,17 @@ pub fn build_mesh_with_neighbours_into(
 pub(crate) struct Rules<'a> {
     /// The layers of the faces and the translucent flags.
     pub(crate) textures: &'a FaceTextures,
-    /// Whether the translucent flags count. Off for tiles, which keep water in the opaque
-    /// stream until their own water rules (step 5d).
-    pub(crate) translucency: bool,
+    /// Meshing a far tile alone: only the water top is kept (two tiles would both draw the
+    /// side faces at their shared edge) and a column that reaches the bottom of the tile is
+    /// "deep", because the layer under it is a solid stand-in, not the real sea bed.
+    pub(crate) tile: bool,
 }
 
 impl Rules<'_> {
     /// Whether `block` is meshed into the water stream.
     #[inline(always)]
     fn is_translucent(&self, block: BlockId) -> bool {
-        self.translucency && self.textures.is_translucent(block)
+        self.textures.is_translucent(block)
     }
 
     /// Whether a face of the non-air `block` is shown towards `other`, the block it looks at.
@@ -560,6 +561,10 @@ fn split_water(
             if block.is_air() || !rules.is_translucent(block) {
                 continue;
             }
+            if rules.tile && face != Face::PosY {
+                mask[mask_index(u, v)] = BlockId::AIR;
+                continue;
+            }
             let depth = water_depth(chunk, neighbours, rules, cell_coords(face, slice, u, v));
             water_mask[mask_index(u, v)] =
                 u32::from(block.0) | u32::from(depth) << WATER_KEY_DEPTH_SHIFT;
@@ -592,6 +597,9 @@ fn water_depth(
     };
     let (mut depth, reaches_bottom) = run_down(chunk.blocks(), y);
     if reaches_bottom {
+        if rules.tile {
+            return MAX_WATER_DEPTH;
+        }
         match neighbours.get(Face::NegY) {
             Some(below) => depth += run_down(below.blocks(), CHUNK_SIZE - 1).0,
             None => return MAX_WATER_DEPTH,
@@ -793,7 +801,7 @@ pub(crate) fn naive_mesh(
     let mut mesh = ChunkMesh::default();
     let rules = Rules {
         textures,
-        translucency: true,
+        tile: false,
     };
     for pos in LocalPos::all() {
         let block = chunk.get(pos);

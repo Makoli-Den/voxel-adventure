@@ -133,9 +133,10 @@ impl FaceTextures { pub fn from_layers(layers: Vec<[TextureLayer; Face::COUNT]>)
 - Water stream: `water` is written directly as packed quads. Each carries the water depth under
   its top: the water cells counted down through the chunk and the chunk below, at most 63; a
   column still water where nothing is known below (no chunk below) gets 63, "deep". Greedy
-  merging joins only quads with the same block and depth. `build_tile_mesh_into` ignores the
-  translucent flags: in a tile water stays an opaque block and `water` stays empty (until the
-  tile water rules of decision 0020, step 5d).
+  merging joins only quads with the same block and depth. `build_tile_mesh_into` keeps the
+  water top (+Y) only, because tiles are meshed alone and two tiles would both draw the side
+  faces at their shared edge; a column that is water down to the tile's lowest row sits on the
+  solid stand-in and gets 63, "deep". Lake beds inside the tile keep their counted depth.
 - Mesher: the `_into` forms clear and refill `mesh`, keeping its capacity. A missing neighbour
   counts as air, so a chunk meshed before its neighbour arrives must be meshed again.
   `face_index_range` is valid only for meshes of this mesher (or hand-built ones with consistent

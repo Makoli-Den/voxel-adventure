@@ -501,8 +501,8 @@ pub fn solid_chunk(block: BlockId) -> Chunk {
 /// the layer under it (see [`solid_chunk`]). A tile mesh therefore depends only on the tile,
 /// never on the tiles beside it or their levels. Replaces the contents of `mesh`.
 ///
-/// Translucent flags are ignored: water is an opaque block in a tile and its `water` stream
-/// stays empty, until the tile water rules of decision 0020 (step 5d).
+/// Water goes to the `water` stream as its top only, "deep" where the column reaches the
+/// stand-in (decision 0020, step 5d).
 pub fn build_tile_mesh_into(
     tile: &Chunk,
     below: &Chunk,
@@ -513,7 +513,7 @@ pub fn build_tile_mesh_into(
     around[usize::from(Face::NegY.index())] = Some(below);
     let rules = Rules {
         textures,
-        translucency: false,
+        tile: true,
     };
     build_mesh_with_rules_into(tile, &Neighbours::new(around), &rules, mesh);
 }
@@ -1041,16 +1041,32 @@ mod tests {
     }
 
     #[test]
-    fn tiles_keep_translucent_blocks_in_the_opaque_stream() {
-        let water = BlockId(7);
+    fn tile_water_is_the_top_only_and_deep_at_the_stand_in() {
         let mut tile = Chunk::new();
-        let pos = LocalPos::new(10, 10, 10).expect("inside the chunk");
-        tile.set(pos, water);
-        let textures = identity_textures().with_translucent(&[water]);
+        let textures = identity_textures().with_translucent(&[WATER]);
+        // A block of water in the middle: only its top, in the water stream.
+        tile.set(LocalPos::new(10, 10, 10).expect("inside the chunk"), WATER);
         let mut mesh = ChunkMesh::default();
         build_tile_mesh_into(&tile, &solid_chunk(BEDROCK), &textures, &mut mesh);
-        assert!(mesh.water.is_empty());
-        assert_eq!(mesh.quad_count(), Face::COUNT);
+        assert_eq!(mesh.quad_count(), 0);
+        assert_eq!(mesh.water.len(), 1);
+        assert_eq!(mesh.water[0].face_index(), Face::PosY.index());
+        assert_eq!(mesh.water[0].water_depth(), 1);
+        // A column of water down to row 0 sits on the stand-in: deep.
+        for y in 0..CHUNK_SIZE / 2 {
+            tile.set(LocalPos::new(3, y, 3).expect("inside"), WATER);
+        }
+        build_tile_mesh_into(&tile, &solid_chunk(BEDROCK), &textures, &mut mesh);
+        assert!(
+            mesh.water
+                .iter()
+                .all(|q| q.face_index() == Face::PosY.index())
+        );
+        assert!(
+            mesh.water
+                .iter()
+                .any(|q| q.water_depth() == crate::quad::MAX_WATER_DEPTH)
+        );
     }
 
     fn mesh_tile(level: u8) -> ChunkMesh {
