@@ -56,7 +56,7 @@ Status: proposed (roadmap phase 4, steps 4c to 4f). Builds on decisions 0015 (LO
    - If 4c3 measures more than 1,200 quads per far tile, the cap becomes 4 (decided by the numbers, recorded in the step).
 3. **Skirts stay as they are.** A tile is meshed alone with walls down to its layer bottom; they close every crack at any level difference.
 4. **The ring widths stay at the measured screen error.** A cell is about 4 px at 720p at the start of every ring. A larger `LOD_SPLIT_TILES` is a later, measured option (1.9 times the tiles for 3 px).
-5. **Contract change:** the per-draw entry in `Draws` becomes two `vec4`s, `origin` (xyz, w 0) and `cell` (xyz the cell size per axis in blocks, w 0). That is 32 bytes per draw, 786 KB per frame slot at `MAX_DRAWS`. The shader computes `local = position * cell.xyz`, so a texture still repeats once per block. A per-axis scale cannot fit in `origin.w`, and deriving the vertical size in the shader would put a world rule into every shader pack.
+5. **Contract change:** the per-draw entry in `Draws` becomes two `vec4`s, `origin` (xyz, w 0) and `cell` (xyz the cell size per axis in blocks, w 0). That is 32 bytes per draw, 786 KB per frame slot at `MAX_DRAWS`. *(Changed by 0020: 1 MiB, `MAX_DRAWS` = 32,768.)* The shader computes `local = position * cell.xyz`, so a texture still repeats once per block. A per-axis scale cannot fit in `origin.w`, and deriving the vertical size in the shader would put a world rule into every shader pack.
 6. **Geomorphing: rejected.**
    - A greedy quad spans many cells, so its corners have no single parent height.
    - Word 1 has 16 free bits: 4 bits per corner could move only the corners. The inside of a merged top would tilt, and the walls between tops would tear at T-junctions.

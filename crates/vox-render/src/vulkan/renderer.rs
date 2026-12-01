@@ -27,8 +27,8 @@ use super::texture::TextureArray;
 use super::timestamps::{self, FrameTimes};
 use crate::chunk_push::frame_bytes;
 use crate::draw_list::{
-    DRAW_COMMAND_BYTES, DrawList, DrawPath, FIRST_INDEX, INSTANCE_COUNT, MAX_MESH_QUADS,
-    MAX_MESHES, quad_index_bytes,
+    DRAW_COMMAND_BYTES, DrawCommand, DrawList, DrawPath, FIRST_INDEX, INSTANCE_COUNT,
+    MAX_MESH_QUADS, MAX_MESHES, quad_index_bytes,
 };
 use crate::face_culling::visible_ranges;
 use crate::frustum::Frustum;
@@ -52,7 +52,8 @@ const MAX_DEPTH: f32 = 1.0;
 
 /// Draws into a window with Vulkan.
 ///
-/// A frame is the chunk meshes in front of a plain sky color, then the overlay on top.
+/// A frame is the chunk meshes in front of a plain sky color, then their water blended over
+/// them, then the overlay on top.
 pub struct VulkanRenderer {
     // Rust drops fields in declaration order, so each object comes before the
     // ones it depends on: buffers, framebuffers (in the swapchain) and the pipelines
@@ -71,6 +72,8 @@ pub struct VulkanRenderer {
     /// `None` while the window has no area to draw into (minimized).
     swapchain: Option<Swapchain>,
     chunk_pipeline: Pipeline,
+    /// Draws the water quads after the opaque ones (decision 0020).
+    water_pipeline: Pipeline,
     overlay_pipeline: Pipeline,
     /// The descriptor sets of chunk draws, one per frame slot; they always point at
     /// `block_textures`, `mesh_pool` and the slot's part of `draw_buffers`.
@@ -157,6 +160,14 @@ impl VulkanRenderer {
             depth_mode,
         )?;
         let blending_supported = pipeline::supports_blending(&context, &gpu, format.format);
+        let water_pipeline = Pipeline::water(
+            gpu.device(),
+            &render_pass,
+            shaders,
+            chunk_sets.layout(),
+            depth_mode,
+            blending_supported,
+        )?;
         let overlay_pipeline =
             Pipeline::overlay(gpu.device(), &render_pass, shaders, blending_supported)?;
         let swapchain = Swapchain::new(
@@ -188,6 +199,7 @@ impl VulkanRenderer {
             depth_mode,
             swapchain,
             chunk_pipeline,
+            water_pipeline,
             overlay_pipeline,
             chunk_sets,
             block_textures,
@@ -238,12 +250,14 @@ impl VulkanRenderer {
     }
 
     /// Lists the draws of the frame in `list`: of every mesh whose box the camera may see, the
-    /// ranges of the face directions that can face it. Returns the frame's counts, without the
-    /// draw calls, which depend on the submission path.
+    /// ranges of the face directions that can face it, then the water of those meshes far to
+    /// near. Returns the frame's counts, without the draw calls, which depend on the
+    /// submission path.
     // HOT PATH: runs every frame. Per mesh only its box relative to the camera is computed
     // (three subtractions in f64, a few multiplications and additions), tested against the
-    // frustum and against the six face directions (per-direction culling), and at most three
-    // draws are pushed into reserved space; nothing is allocated.
+    // frustum and against the six face directions (per-direction culling), and at most four
+    // draws are pushed into reserved space; then the water draws are sorted in place. Nothing
+    // is allocated.
     fn build_draws(
         list: &mut DrawList,
         meshes: &HashMap<TilePos, GpuMesh>,
@@ -259,7 +273,8 @@ impl VulkanRenderer {
                 continue;
             }
             let ranges = visible_ranges(placed.min, placed.max, mesh.face_groups());
-            if ranges.as_slice().is_empty() {
+            let water = mesh.water();
+            if ranges.as_slice().is_empty() && water.count == 0 {
                 continue;
             }
             drawn.count_mesh();
@@ -267,24 +282,38 @@ impl VulkanRenderer {
                 list.push(mesh.first_quad(), range, placed.origin, placed.cell);
                 drawn.count_draw(tile.level(), range.count * INDICES_PER_QUAD as u32);
             }
+            // Water is drawn without per-direction culling: it is nearly all tops, and the
+            // pipeline shows both sides.
+            if water.count > 0 {
+                let distance_squared = placed.distance_squared();
+                list.push_water(
+                    mesh.first_quad(),
+                    water,
+                    placed.origin,
+                    placed.cell,
+                    distance_squared,
+                );
+                drawn.count_draw(tile.level(), water.count * INDICES_PER_QUAD as u32);
+            }
         }
+        list.append_water();
         drawn
     }
 
     /// Records one frame into the command buffer of `slot` (slot number `slot_index`): the
     /// render pass clears the swapchain image `image_index` to the sky color and the depth
     /// buffer to the far plane of the depth mode, then the chunk and tile meshes are drawn
-    /// from `self.draw_list`, then the overlay over them. The render pass also moves the image
-    /// to the present layout, so no barriers are needed. If the slot has a query pool, a
-    /// timestamp is written before the first command, after the last mesh draw and after the
-    /// last command.
+    /// from `self.draw_list`, opaque first and water after, then the overlay over them. The
+    /// render pass also moves the image to the present layout, so no barriers are needed. If
+    /// the slot has a query pool, a timestamp is written before the first command, after the
+    /// last opaque draw, after the last water draw and after the last command.
     ///
     /// The draw list must already be written into the slot's draw buffer. Returns the number of
     /// mesh draw calls recorded.
     // HOT PATH: runs every frame. Everything lives on the stack, nothing is allocated; the
-    // descriptor set, the index buffer and the push constants are bound once per frame, then
-    // one indirect call draws every mesh (or, without multi-draw indirect, one direct call per
-    // command).
+    // descriptor set, the index buffer and the push constants are bound once per mesh pass
+    // (opaque, water), then one indirect call per pass draws its meshes (or, without
+    // multi-draw indirect, one direct call per command).
     fn record_frame(
         &self,
         slot: FrameSlot,
@@ -322,14 +351,15 @@ impl VulkanRenderer {
         // SAFETY: the command buffer belongs to this device and is not in use (the frame's
         // fence was waited on; beginning implicitly resets it because the pool allows resets).
         // The framebuffer belongs to the acquired image and was built for this render pass,
-        // which both pipelines were built for too. Viewport and scissor are set before the
-        // draws; both pipelines declare them dynamic, so binding the second keeps them. The
-        // mesh draws are recorded by `record_meshes`, whose contract this upholds; the overlay
-        // draw follows all mesh draws, see `record_overlay`. The query pool is a timestamp pool
+        // which every pipeline was built for too. Viewport and scissor are set before the
+        // draws; every pipeline declares them dynamic, so binding the next keeps them. The
+        // mesh draws are recorded by `record_meshes`, whose contract this upholds (the lists
+        // are non-empty parts of the draw list, with their index in it); the overlay draw
+        // follows all mesh draws, see `record_overlay`. The query pool is a timestamp pool
         // with the frame's queries; it exists only if the queue writes timestamps, and the
         // fence wait proved the previous frame in this slot, its last user, finished. Its reset
-        // and the start and end writes lie outside the render pass; the chunk-pass end write
-        // lies inside it, which `vkCmdWriteTimestamp` allows.
+        // and the start and end writes lie outside the render pass; the chunk-pass and
+        // water-pass end writes lie inside it, which `vkCmdWriteTimestamp` allows.
         unsafe {
             device.begin_command_buffer(command_buffer, &begin_info)?;
             if let Some(pool) = slot.timestamps {
@@ -338,11 +368,22 @@ impl VulkanRenderer {
             device.cmd_begin_render_pass(command_buffer, &pass_info, vk::SubpassContents::INLINE);
             device.cmd_set_viewport(command_buffer, 0, &[full_viewport(extent)]);
             device.cmd_set_scissor(command_buffer, 0, &[area]);
-            if !self.draw_list.commands().is_empty() {
-                draw_calls = self.record_meshes(command_buffer, slot_index);
+            let opaque = self.draw_list.opaque_commands();
+            if !opaque.is_empty() {
+                let pipeline = &self.chunk_pipeline;
+                draw_calls += self.record_meshes(command_buffer, slot_index, pipeline, 0, opaque);
             }
             if let Some(pool) = slot.timestamps {
                 timestamps::record_chunks_end(device, command_buffer, pool);
+            }
+            let (water_start, water) = self.draw_list.water_commands();
+            if !water.is_empty() {
+                let pipeline = &self.water_pipeline;
+                draw_calls +=
+                    self.record_meshes(command_buffer, slot_index, pipeline, water_start, water);
+            }
+            if let Some(pool) = slot.timestamps {
+                timestamps::record_water_end(device, command_buffer, pool);
             }
             if let Some(overlay) = &self.overlay {
                 self.record_overlay(command_buffer, overlay, extent);
@@ -356,32 +397,41 @@ impl VulkanRenderer {
         Ok(draw_calls)
     }
 
-    /// Records the draws of `self.draw_list`: binds the chunk pipeline, the descriptor set of
-    /// slot `slot_index` and the shared index buffer, pushes the frame's constants, then draws
-    /// by the device's path. Returns the number of draw calls.
+    /// Records `commands`, the part of `self.draw_list` from command `first` on: binds
+    /// `pipeline` (the chunk or the water pipeline, both built from `chunk::INTERFACE`), the
+    /// descriptor set of slot `slot_index` and the shared index buffer, pushes the frame's
+    /// constants, then draws by the device's path. Returns the number of draw calls.
     ///
     /// # Safety
     /// `command_buffer` must be recording inside the render pass the pipeline was built for,
-    /// with viewport and scissor set. The draw list must not be empty and must already be
+    /// with viewport and scissor set. `commands` must not be empty and must be
+    /// `self.draw_list.commands()[first..first + commands.len()]`; the draw list must already be
     /// written into the draw buffer of slot `slot_index`, the slot this command buffer belongs
     /// to, and the meshes it was built from must still be in `self.meshes` (their pool ranges
     /// stay allocated until the frames that may read them have finished).
-    // HOT PATH: runs every frame; one bind of each kind, one 96-byte push, then one call per
-    // frame (multi-draw indirect) or per command (direct loop).
-    unsafe fn record_meshes(&self, command_buffer: vk::CommandBuffer, slot_index: usize) -> usize {
+    // HOT PATH: runs twice per frame (opaque, water); one bind of each kind, one 96-byte push,
+    // then one call (multi-draw indirect) or one per command (direct loop).
+    unsafe fn record_meshes(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        slot_index: usize,
+        pipeline: &Pipeline,
+        first: usize,
+        commands: &[DrawCommand],
+    ) -> usize {
         let device = self.gpu.device();
-        let layout = self.chunk_pipeline.layout();
+        let layout = pipeline.layout();
         let frame_push = frame_bytes(
             &self.camera.view_projection,
             self.fog.push_values(),
             SKY_COLOR,
         );
-        let commands = self.draw_list.commands();
         // Lossless: a list holds at most `MAX_DRAWS` commands, far below `u32::MAX`.
         let count = commands.len() as u32;
+        let offset = COMMANDS_OFFSET + first * DRAW_COMMAND_BYTES;
         // SAFETY: the caller guarantees the recording state and the list. The pipeline, its
         // layout, the set and the buffers belong to this device. The set was allocated with
-        // the set layout the chunk layout has at `RESOURCE_SET`, points at a live texture array
+        // the set layout both mesh layouts have at `RESOURCE_SET`, points at a live texture array
         // in the shader-read layout (updated only while the device is idle), the mesh pool and
         // this slot's entries. The frame push (bytes 0..96, the stages of the range) is
         // exactly the layout's only range. The index buffer was created with INDEX usage and
@@ -390,14 +440,15 @@ impl VulkanRenderer {
         // meshes) and moves them by `vertexOffset` onto quads of one live mesh range, inside the
         // pool; `firstInstance` numbers the draw, inside this slot's entries. Indirect path: the
         // device enabled `multiDrawIndirect` and `drawIndirectFirstInstance`, the draw buffer has
-        // INDIRECT usage, the offset is a multiple of 4, the stride is the command size (a
-        // multiple of 4, at least 20) and `count` is at most `MAX_DRAWS`, below the 65,535
-        // draws every device with the feature takes; the commands lie inside the buffer.
+        // INDIRECT usage, the offset is a multiple of 4 (the commands region starts at one and
+        // the command size is one), the stride is the command size (a multiple of 4, at least
+        // 20) and `count` is at most `MAX_DRAWS`, below the 65,535 draws every device with the
+        // feature takes; commands `first..first + count` lie inside the buffer.
         unsafe {
             device.cmd_bind_pipeline(
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.chunk_pipeline.handle(),
+                pipeline.handle(),
             );
             device.cmd_bind_descriptor_sets(
                 command_buffer,
@@ -416,7 +467,7 @@ impl VulkanRenderer {
             device.cmd_push_constants(
                 command_buffer,
                 layout,
-                self.chunk_pipeline.push_constant_stages(),
+                pipeline.push_constant_stages(),
                 0,
                 &frame_push,
             );
@@ -425,8 +476,8 @@ impl VulkanRenderer {
                     device.cmd_draw_indexed_indirect(
                         command_buffer,
                         self.draw_buffers.handle(slot_index),
-                        // Lossless: a constant under a megabyte.
-                        COMMANDS_OFFSET as vk::DeviceSize,
+                        // Lossless: under the slot's size of a few megabytes.
+                        offset as vk::DeviceSize,
                         count,
                         DRAW_COMMAND_BYTES as u32,
                     );
@@ -453,7 +504,7 @@ impl VulkanRenderer {
     /// rectangle in one call. Not counted in the frame's [`RenderStats`].
     ///
     /// # Safety
-    /// `command_buffer` must be recording inside the render pass both pipelines were
+    /// `command_buffer` must be recording inside the render pass every pipeline was
     /// built for, after every mesh draw, with viewport and scissor set. `extent` must be
     /// the size of the framebuffer being drawn. `overlay` must stay alive until the GPU
     /// has finished the command buffer.
@@ -470,7 +521,7 @@ impl VulkanRenderer {
         // SAFETY: the caller guarantees the recording state, the extent and the overlay
         // lifetime. The pipeline, its layout and the buffer belong to this device. The
         // push (bytes 0..8, the stages of the layout's only range) is made after binding
-        // this pipeline, so it does not depend on what the chunk layout left behind. The
+        // this pipeline, so it does not depend on what the mesh layouts left behind. The
         // buffer was created with VERTEX usage and holds exactly `vertex_count` vertices
         // of the stride the pipeline's binding declares, so the draw reads only inside it.
         unsafe {
@@ -532,14 +583,15 @@ impl VulkanRenderer {
         &mut self,
         quads: &[ChunkQuad],
         face_quads: [u32; Face::COUNT],
+        water_quads: u32,
     ) -> Result<Option<GpuMesh>, RenderError> {
-        match GpuMesh::new(&mut self.mesh_pool, quads, face_quads) {
+        match GpuMesh::new(&mut self.mesh_pool, quads, face_quads, water_quads) {
             Err(RenderError::OutOfMeshMemory) => {
                 // SAFETY: the device is alive; waiting has no other precondition.
                 unsafe { self.gpu.device().device_wait_idle()? };
                 // Idle means every submitted frame finished, so nothing retired is in use.
                 self.release_all_retired();
-                GpuMesh::new(&mut self.mesh_pool, quads, face_quads)
+                GpuMesh::new(&mut self.mesh_pool, quads, face_quads, water_quads)
             }
             result => result,
         }
@@ -668,13 +720,14 @@ impl Renderer for VulkanRenderer {
         tile: TilePos,
         quads: &[ChunkQuad],
         face_quads: [u32; Face::COUNT],
+        water_quads: u32,
     ) -> Result<(), RenderError> {
         let is_new = !quads.is_empty() && !self.meshes.contains_key(&tile);
         if is_new && self.meshes.len() >= MAX_MESHES {
             return Err(RenderError::OutOfMeshMemory);
         }
         // Upload first: if it fails, the old mesh stays and keeps being drawn.
-        let old = match self.upload_mesh(quads, face_quads)? {
+        let old = match self.upload_mesh(quads, face_quads, water_quads)? {
             Some(new) => self.meshes.insert(tile, new),
             None => self.meshes.remove(&tile),
         };
@@ -739,6 +792,7 @@ impl Renderer for VulkanRenderer {
         RenderStats {
             gpu_time: self.last_gpu_times.map(|times| times.total),
             gpu_chunk_time: self.last_gpu_times.map(|times| times.chunks),
+            gpu_water_time: self.last_gpu_times.map(|times| times.water),
             gpu_overlay_time: self.last_gpu_times.map(|times| times.overlay),
             ..self.drawn
         }

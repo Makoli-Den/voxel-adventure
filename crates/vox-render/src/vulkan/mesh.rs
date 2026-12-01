@@ -15,7 +15,7 @@ use super::gpu::Gpu;
 use super::retired::Retired;
 use crate::RenderError;
 use crate::draw_list::MAX_MESH_QUADS;
-use crate::face_culling::FaceGroups;
+use crate::face_culling::{FaceGroups, QuadRange};
 use crate::pool_allocator::{MESH_POOL_BYTES, MESH_POOL_QUADS, PoolAllocator, PoolRange};
 use crate::tile_box::MeshHeight;
 
@@ -87,40 +87,69 @@ fn write_quads(out: &mut [u8], quads: &[ChunkQuad]) {
     }
 }
 
+/// Where the parts of a mesh of `quad_count` quads lie: the face groups `face_quads` counts,
+/// then `water_quads` water quads.
+///
+/// # Errors
+/// [`RenderError::InvalidMesh`] if the counts do not add up to `quad_count` or it is above
+/// [`MAX_MESH_QUADS`]. Every frame draws ranges of these parts, so counts that disagree with
+/// the quads would draw past them. Refused rather than drawn whole: the counts are part of
+/// the mesh's contract, and a silent fallback would hide a broken mesher.
+fn mesh_layout(
+    quad_count: usize,
+    face_quads: [u32; Face::COUNT],
+    water_quads: u32,
+) -> Result<(FaceGroups, QuadRange), RenderError> {
+    let miscounted = || {
+        RenderError::InvalidMesh(
+            "the quads per face direction and the water quads do not add up to the quads",
+        )
+    };
+    // Lossless: `usize` is at least 32 bits on every supported target.
+    let opaque_count = quad_count
+        .checked_sub(water_quads as usize)
+        .ok_or_else(miscounted)?;
+    let face_groups = FaceGroups::new(face_quads, opaque_count).ok_or_else(miscounted)?;
+    // The shared index buffer covers this many quads per draw.
+    if quad_count > MAX_MESH_QUADS as usize {
+        return Err(RenderError::InvalidMesh(
+            "more quads than a chunk mesh can have",
+        ));
+    }
+    let water = QuadRange {
+        // Lossless: below `MAX_MESH_QUADS`, checked above.
+        first: opaque_count as u32,
+        count: water_quads,
+    };
+    Ok((face_groups, water))
+}
+
 /// One chunk or tile mesh, ready to draw: its range of the pool and what culling needs.
 pub struct GpuMesh {
     range: PoolRange,
-    /// Copied at upload; the draws of a frame are ranges of these groups.
+    /// Copied at upload; the opaque draws of a frame are ranges of these groups.
     face_groups: FaceGroups,
-    /// The corners' lowest and highest `y`, taken at upload for the mesh's box.
+    /// The water quads, after the groups; empty for a mesh without water.
+    water: QuadRange,
+    /// The corners' lowest and highest `y` (water included), taken at upload for the mesh's box.
     height: MeshHeight,
 }
 
 impl GpuMesh {
-    /// Uploads `quads`, grouped by direction as `face_quads` counts them. Returns `None`
-    /// without quads (nothing to draw).
+    /// Uploads `quads`: the opaque ones grouped by direction as `face_quads` counts them, then
+    /// `water_quads` water quads. Returns `None` without quads (nothing to draw).
     ///
     /// # Errors
-    /// [`RenderError::InvalidMesh`] if `face_quads` does not add up to the quads or there are
-    /// more than [`MAX_MESH_QUADS`]; [`RenderError::OutOfMeshMemory`] if the pool has no free
-    /// range large enough. Nothing is written then.
+    /// [`RenderError::InvalidMesh`] if `face_quads` and `water_quads` do not add up to the quads
+    /// or there are more than [`MAX_MESH_QUADS`]; [`RenderError::OutOfMeshMemory`] if the pool
+    /// has no free range large enough. Nothing is written then.
     pub fn new(
         pool: &mut MeshPool,
         quads: &[ChunkQuad],
         face_quads: [u32; Face::COUNT],
+        water_quads: u32,
     ) -> Result<Option<Self>, RenderError> {
-        // Every frame draws ranges of these groups, so counts that disagree with the quads
-        // would draw past them. Refused rather than drawn whole: the counts are part of the
-        // mesh's contract, and a silent fallback would hide a broken mesher.
-        let face_groups = FaceGroups::new(face_quads, quads.len()).ok_or(
-            RenderError::InvalidMesh("the quads per face direction do not add up to the quads"),
-        )?;
-        // The shared index buffer covers this many quads per draw.
-        if quads.len() > MAX_MESH_QUADS as usize {
-            return Err(RenderError::InvalidMesh(
-                "more quads than a chunk mesh can have",
-            ));
-        }
+        let (face_groups, water) = mesh_layout(quads.len(), face_quads, water_quads)?;
         let Some(height) = MeshHeight::of(quads) else {
             return Ok(None);
         };
@@ -128,8 +157,14 @@ impl GpuMesh {
         Ok(Some(Self {
             range,
             face_groups,
+            water,
             height,
         }))
+    }
+
+    /// The water quads among the mesh's quads, after every face group; `count` 0 without water.
+    pub fn water(&self) -> QuadRange {
+        self.water
     }
 
     /// The mesh's first quad in the pool.
@@ -167,6 +202,33 @@ mod tests {
         write_quads(&mut bytes, &quads);
         assert_eq!(bytes[..8], [1, 2, 3, 4, 5, 6, 0, 0]);
         assert_eq!(bytes[8..], [7, 0, 0, 0, 8, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_water_quads_follow_the_face_groups() {
+        let (_, water) = mesh_layout(10, [1, 0, 4, 0, 2, 0], 3).unwrap();
+        assert_eq!(water, QuadRange { first: 7, count: 3 });
+        let (_, none) = mesh_layout(7, [1, 0, 4, 0, 2, 0], 0).unwrap();
+        assert_eq!(none.count, 0);
+        let (_, only_water) = mesh_layout(5, [0; Face::COUNT], 5).unwrap();
+        assert_eq!(only_water, QuadRange { first: 0, count: 5 });
+    }
+
+    #[test]
+    fn counts_that_do_not_add_up_are_refused() {
+        let invalid =
+            |result: Result<_, RenderError>| matches!(result, Err(RenderError::InvalidMesh(_)));
+        // Too few, too many, and more water quads than quads.
+        assert!(invalid(mesh_layout(10, [1, 0, 4, 0, 2, 0], 2)));
+        assert!(invalid(mesh_layout(10, [1, 0, 4, 0, 2, 0], 4)));
+        assert!(invalid(mesh_layout(2, [0; Face::COUNT], 3)));
+        assert!(invalid(mesh_layout(2, [0; Face::COUNT], u32::MAX)));
+        let too_many = MAX_MESH_QUADS as usize + 1;
+        assert!(invalid(mesh_layout(
+            too_many,
+            [0; Face::COUNT],
+            too_many as u32
+        )));
     }
 
     #[test]

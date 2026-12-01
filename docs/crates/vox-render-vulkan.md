@@ -28,12 +28,12 @@ is for someone changing the backend.
 | `swapchain.rs` | `Swapchain`: images, views, one shared `DepthImage`, framebuffers. Format, present mode, extent, image count choice. |
 | `depth.rs` | `depth_setup` (format and `DepthMode`), `DepthImage`. |
 | `render_pass.rs` | `RenderPass`: one subpass, colour + depth, the frame-start dependency. |
-| `pipeline.rs` | `Pipeline::chunk`, `Pipeline::overlay`, fixed-function state, `supports_blending`. |
+| `pipeline.rs` | `Pipeline::chunk`, `Pipeline::water`, `Pipeline::overlay`, fixed-function state, `supports_blending`. |
 | `interface.rs` | Vulkan vertex input, push range and descriptor bindings derived from `crate::interface`. |
 | `frames.rs` | `Frames`, `FrameSlot`, `FRAMES_IN_FLIGHT`, `slot_index`, GPU time reading. |
 | `retired.rs` | `Retired<T>` and the pure freeing policy. |
 | `buffer.rs`, `memory.rs` | `Buffer::with_data`, `MappedBuffer` (mapped for life, `bytes_mut`), `memory::allocate`, `find_memory_type`. |
-| `mesh.rs` | `MeshPool` (the pool buffer, the buddy allocator, retired ranges) and `GpuMesh` (a pool range, face groups, height). |
+| `mesh.rs` | `MeshPool` (the pool buffer, the buddy allocator, retired ranges) and `GpuMesh` (a pool range, face groups, the water range after them, height). |
 | `draws.rs` | `DrawBuffers`: per frame slot the draw entries and indirect commands of the frame. |
 | `chunk_sets.rs` | `ChunkSets`: the chunk descriptor set layout, one set per frame slot, the sampler. |
 | `overlay.rs` | `GpuOverlay`: one vertex buffer per overlay batch. |
@@ -46,7 +46,7 @@ is for someone changing the backend.
 `VulkanRenderer::new`: `Context` -> `Surface` -> `Gpu` -> surface format -> depth format
 and `DepthMode` -> `RenderPass` -> `MeshPool` -> shared index buffer -> `DrawBuffers` ->
 `ChunkSets` (from `chunk::INTERFACE`; sampler and buffers written here) -> chunk `Pipeline`
-(shaders compiled and checked here) -> overlay `Pipeline` -> `Swapchain` (may be `None` if the
+(shaders compiled and checked here) -> water `Pipeline` -> overlay `Pipeline` -> `Swapchain` (may be `None` if the
 window has no area) -> missing texture uploaded and bound -> `Frames` -> per-image semaphores.
 
 **Field order is drop order.** `VulkanRenderer` declares its fields so that each object is
@@ -68,7 +68,7 @@ VulkanRenderer` waits for device idle first.
 | Extent | the surface's `current_extent`, or the window size clamped when the surface reports `EXTENT_CHOSEN_BY_SWAPCHAIN` | `swapchain.rs` |
 | Composite alpha | `OPAQUE` (required) | `swapchain.rs` |
 | Depth format | first of `DEPTH_CANDIDATES` with optimal-tiling depth attachment support | `depth.rs` |
-| Overlay blending | only if the swapchain format has `COLOR_ATTACHMENT_BLEND` with optimal tiling; else the overlay is opaque | `pipeline.rs` |
+| Overlay and water blending | only if the swapchain format has `COLOR_ATTACHMENT_BLEND` with optimal tiling; else both are opaque | `pipeline.rs` |
 
 The swapchain format is chosen once. `Swapchain::new` re-checks it on every rebuild and fails
 with `RenderError::Unsupported` if the surface no longer lists it.
@@ -80,17 +80,20 @@ with `RenderError::Unsupported` if the surface no longer lists it.
   dependency (`frame_start_dependency`) orders the start of the pass after the colour
   output wait and after the previous frame's depth tests, because **one depth image is shared
   by all frames in flight**. No explicit image barriers in the frame.
-- **Both pipelines:** triangle list, dynamic viewport and scissor (a resize does not rebuild
+- **All pipelines:** triangle list, dynamic viewport and scissor (a resize does not rebuild
   them), one sample, entry point `main`, one push range at offset 0, no pipeline cache. The
-  chunk pipeline has no vertex input bindings (`vertex_bindings` is empty without attributes).
+  chunk and water pipelines have no vertex input bindings (`vertex_bindings` is empty without
+  attributes). The water pipeline has its own layout, built from the same set layout and push
+  range; `record_meshes` binds the set and pushes again after binding it.
 
-| State | Chunk | Overlay |
-|---|---|---|
-| Cull mode | `BACK`, front face `COUNTER_CLOCKWISE` | `NONE` |
-| Depth | test and write, `LESS` (standard) or `GREATER` (reversed) | off |
-| Blend | opaque | non-premultiplied "over"; alpha `ONE, ONE_MINUS_SRC_ALPHA` keeps the image alpha 1 |
-| Descriptor set | `ChunkSets::layout()` at set 0, the set of the frame's slot | none |
-| Push range | 96 bytes, vertex + fragment | 8 bytes, vertex |
+| State | Chunk | Water | Overlay |
+|---|---|---|---|
+| Shaders | `chunk.vert`, `chunk.frag` | `chunk.vert`, `water.frag` | `overlay.vert`, `overlay.frag` |
+| Cull mode | `BACK`, front face `COUNTER_CLOCKWISE` | `NONE` (front face `COUNTER_CLOCKWISE` for `gl_FrontFacing`) | `NONE` |
+| Depth | test and write, `LESS` (standard) or `GREATER` (reversed) | test as chunk, no write | off |
+| Blend | opaque | as overlay | non-premultiplied "over"; alpha `ONE, ONE_MINUS_SRC_ALPHA` keeps the image alpha 1 |
+| Descriptor set | `ChunkSets::layout()` at set 0, the set of the frame's slot | same | none |
+| Push range | 96 bytes, vertex + fragment | same | 8 bytes, vertex |
 
 ## Frames in flight and synchronisation
 
@@ -147,9 +150,11 @@ visible by the next submit).
 
 - Draw buffer layout: `ENTRIES_BYTES` (`MAX_DRAWS` x 32) of draw entries from offset 0, bound as the
   shader's `Draws` buffer with that range, then the commands from `COMMANDS_OFFSET`, 20 bytes
-  each. Zero-byte buffers are refused (`RenderError::Unsupported`).
-- Upload checks, because the device has no `robustBufferAccess`: `FaceGroups::new` sums match
-  the quads (so every draw range lies inside the mesh) and at most `MAX_MESH_QUADS` quads (so
+  each: the opaque ones, then the water ones, whose indirect call starts at
+  `COMMANDS_OFFSET + water_start * 20`. Zero-byte buffers are refused (`RenderError::Unsupported`).
+- Upload checks, because the device has no `robustBufferAccess`: `mesh_layout` checks that
+  the face groups plus the water quads match the quads (so every draw range lies inside the
+  mesh) and at most `MAX_MESH_QUADS` quads (so
   every draw stays inside the shared index buffer). Quad contents need no check: the shader's
   array indices are clamped (`BoundsCheckPolicy::Restrict`), so a bad face or layer cannot read
   out of range.
@@ -176,13 +181,15 @@ are written into the sets once at creation and never change. The descriptor pool
 
 - Enabled only if the queue family's `timestampValidBits` is non-zero and
   `timestampPeriod` is positive and finite (`TimestampClock::new`).
-- Per frame: reset the `TIMESTAMPS_PER_FRAME` (3) queries, write `FRAME_START_QUERY` at
+- Per frame: reset the `TIMESTAMPS_PER_FRAME` (4) queries, write `FRAME_START_QUERY` at
   `TOP_OF_PIPE` before the render pass, `CHUNKS_END_QUERY` at `BOTTOM_OF_PIPE` inside it after
-  the last mesh draw (before the overlay), and `FRAME_END_QUERY` at `BOTTOM_OF_PIPE` after it.
+  the last opaque draw, `WATER_END_QUERY` the same way after the last water draw (before the
+  overlay), and `FRAME_END_QUERY` at `BOTTOM_OF_PIPE` after it.
 - `Frames::advance` flags the slot as measured after a successful submit.
-  `Frames::take_gpu_time`, called right after that slot's fence wait, reads the three results as
+  `Frames::take_gpu_time`, called right after that slot's fence wait, reads the four results as
   `TYPE_64` without the wait flag; `NOT_READY` yields `None`. `FrameTimes::read` turns them into
-  the whole frame, the chunk pass (start to chunk end) and the overlay (chunk end to end);
+  the whole frame, the chunk pass (start to chunk end), the water pass (chunk end to water
+  end) and the overlay (water end to end);
   one span that does not fit a `Duration` drops the whole measurement.
 - `TimestampClock::elapsed` masks the difference to the valid bits (wrap-safe) and multiplies
   by the period.

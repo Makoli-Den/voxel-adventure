@@ -57,8 +57,13 @@ pub trait Renderer {
     /// Adds or replaces the mesh of the tile `tile`: a chunk (`TilePos::chunk(pos)`, level 0)
     /// or a level-of-detail tile, given as its packed quads ([`vox_world::ChunkQuad`], 8 bytes
     /// each, as `vox_world::ChunkMesh::pack_quads` makes them) grouped by face direction in
-    /// [`vox_world::Face::ALL`] order, `face_quads[i]` quads of each. No quads removes the
-    /// entry.
+    /// [`vox_world::Face::ALL`] order, `face_quads[i]` quads of each, then `water_quads`
+    /// translucent water quads (decision 0020). No quads removes the entry.
+    ///
+    /// The water quads are drawn after every opaque quad of the frame, blended over them with
+    /// the depth test on but no depth write and no face culling, one draw per mesh, the meshes
+    /// sorted far to near by the centre of their box. Their alpha comes from the water depth
+    /// in cells the quad carries in word 1, bits 16..22 (opaque quads keep them zero).
     ///
     /// Quad cells count **cells** of the tile, `0..=32` per axis at the corners, each cell
     /// [`vox_world::cell_extent`]`(tile.level())` blocks per axis (one block for a chunk): the
@@ -78,8 +83,8 @@ pub trait Renderer {
     /// so this does not wait for the GPU unless the pool is full.
     ///
     /// # Errors
-    /// Returns [`RenderError::InvalidMesh`] if `face_quads` does not add up to the quads or
-    /// there are more quads than a chunk can have (98,304, a checkerboard), and
+    /// Returns [`RenderError::InvalidMesh`] if `face_quads` and `water_quads` do not add up to
+    /// the quads or there are more quads than a chunk can have (98,304, a checkerboard), and
     /// [`RenderError::OutOfMeshMemory`] if the pool has no room left even after waiting for
     /// the GPU, or if the tile is new and the renderer already holds 8,192 meshes. Another
     /// error if waiting for the GPU fails. The tile's previous mesh is kept in every case.
@@ -88,6 +93,7 @@ pub trait Renderer {
         tile: vox_world::TilePos,
         quads: &[vox_world::ChunkQuad],
         face_quads: [u32; vox_world::Face::COUNT],
+        water_quads: u32,
     ) -> Result<(), RenderError>;
 
     /// Removes the mesh of the tile `tile`, if there is one. Does nothing otherwise. Cheap:

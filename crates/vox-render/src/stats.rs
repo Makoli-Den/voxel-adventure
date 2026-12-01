@@ -19,7 +19,8 @@ pub(crate) const INDICES_PER_TRIANGLE: u32 = 3;
 ///
 /// Returned by [`crate::Renderer::stats`]. The counts cover the meshes (chunk or tile) only: the
 /// overlay ([`crate::Renderer::set_overlay`]) adds no meshes, draw calls or triangles,
-/// though its GPU work is inside `gpu_time` (and split out as `gpu_overlay_time`).
+/// though its GPU work is inside `gpu_time` (and split out as `gpu_overlay_time`). Water
+/// draws count like opaque ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderStats {
     /// Meshes (each the mesh of a chunk or of a level-of-detail tile) drawn in the most recently
@@ -31,13 +32,14 @@ pub struct RenderStats {
     /// first frame and for a frame without any mesh.
     ///
     /// A mesh (chunk or tile) in view whose faces all look away from the camera
-    /// (per-direction culling) gets no draw and is not counted.
+    /// (per-direction culling) and that has no water gets no draw and is not counted.
     pub meshes_drawn: usize,
-    /// Draw calls of meshes (chunk or tile) in that frame, as the GPU API sees them: one
-    /// indirect call for the whole frame on a device with multi-draw indirect, otherwise one
-    /// direct call per draw command (one to three per mesh, one for each contiguous run of the
-    /// face directions that can face the camera; per-direction culling). The overlay's draw is
-    /// not counted.
+    /// Draw calls of meshes (chunk or tile) in that frame, as the GPU API sees them: on a
+    /// device with multi-draw indirect one indirect call for the opaque draws and one for the
+    /// water draws (each only if it has any), otherwise one direct call per draw command (one
+    /// to three opaque ones per mesh, one for each contiguous run of the face directions that
+    /// can face the camera, per-direction culling; plus one for its water). The overlay's draw
+    /// is not counted.
     pub draw_calls: usize,
     /// Triangles in that frame: the sum over its draws of the index count divided by
     /// three (the meshes are triangle lists), saturating at `u64::MAX`. Only the face
@@ -62,12 +64,15 @@ pub struct RenderStats {
     /// couple of frames behind the counts above. A measurement that cannot be read keeps the
     /// previous value, so the value repeats instead of vanishing.
     pub gpu_time: Option<Duration>,
-    /// The part of [`Self::gpu_time`] up to the end of the last mesh draw: the chunk pass,
-    /// with the clear and the wait for the swapchain image (so it is an upper bound the same
-    /// way). Measured in the same frame as `gpu_time` and `None` exactly when it is.
+    /// The part of [`Self::gpu_time`] up to the end of the last opaque mesh draw: the chunk
+    /// pass, with the clear and the wait for the swapchain image (so it is an upper bound the
+    /// same way). Measured in the same frame as `gpu_time` and `None` exactly when it is.
     pub gpu_chunk_time: Option<Duration>,
-    /// The rest of [`Self::gpu_time`] after the last mesh draw: the overlay and the end of the
-    /// render pass. `gpu_chunk_time + gpu_overlay_time == gpu_time`.
+    /// The part of [`Self::gpu_time`] from the end of the last opaque mesh draw to the end of
+    /// the last water draw: the water pass (decision 0020). Near zero in a frame without water.
+    pub gpu_water_time: Option<Duration>,
+    /// The rest of [`Self::gpu_time`] after the last water draw: the overlay and the end of the
+    /// render pass. `gpu_chunk_time + gpu_water_time + gpu_overlay_time == gpu_time`.
     pub gpu_overlay_time: Option<Duration>,
     /// CPU time the renderer spent on the most recently recorded frame from culling to the end
     /// of its command buffer: the frustum and per-direction tests, the draw list, writing it

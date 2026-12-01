@@ -18,7 +18,8 @@ layout(push_constant) uniform Frame {
 } frame;
 
 // Every packed quad of every mesh (decision 0018). Word 0: cell x, y, z (5 bits each), width - 1
-// (5 bits), height - 1 (5 bits), face index (3 bits); word 1: texture layer (16 bits).
+// (5 bits), height - 1 (5 bits), face index (3 bits); word 1: texture layer (16 bits), water
+// depth in cells (6 bits, decision 0020).
 layout(set = 0, binding = 2) readonly buffer Quads {
     uvec2 quads[];
 };
@@ -40,6 +41,10 @@ layout(location = 1) flat out uint v_layer;
 layout(location = 2) out float v_shade;
 // The corner relative to the camera in blocks; its length is the distance the fog fades by.
 layout(location = 3) out vec3 v_offset;
+// Water quads only (decision 0020): the water below the quad's top in blocks, the depth cells of
+// word 1 bits 16..22 times the cell height; 63 cells means "deep". 0 for opaque quads. Read by
+// water.frag, so a pack's chunk.vert must write it too.
+layout(location = 4) flat out float v_water_depth;
 
 // Per face (+X, -X, +Y, -Y, +Z, -Z): brightness, then the two tangent axes the position in
 // blocks (from the mesh's corner) is projected on to get u and v.
@@ -112,4 +117,5 @@ void main() {
     v_uv = vec2(dot(local, FACE_U[face]), dot(local, FACE_V[face]));
     v_layer = quad.y & 65535u;
     v_shade = FACE_SHADE[face];
+    v_water_depth = float((quad.y >> 16) & 63u) * draw.cell.y;
 }

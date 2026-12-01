@@ -20,6 +20,7 @@
 //! | 0    | 20..25 | height - 1, along the face's V axis |
 //! | 0    | 25..28 | face index, `vox_world::Face::ALL` order |
 //! | 1    | 0..16  | texture layer of the block texture array |
+//! | 1    | 16..22 | water quads: the water cells below the quad's top, 63 = deep; 0 otherwise |
 //!
 //! The corner `c` of a quad lies at `cell + FACE_CORNERS[face][c] * size` cells, with `size` 1
 //! along the normal, the width along U and the height along V. The four corners of a face are
@@ -58,9 +59,27 @@
 //! tilt faces (no rotation, no per-vertex displacement that changes a face's orientation), or
 //! faces that should show from the camera's side are not drawn.
 //!
+//! # Water (decision 0020)
+//! The water pipeline uses this same interface: `chunk.vert` with `water.frag` instead of
+//! `chunk.frag`, the same descriptor set and push block. It draws each mesh's water quads (the
+//! last part of its range) after every opaque quad of the frame, depth tested without depth
+//! write, without face culling, blended "over" by the fragment alpha (opaque where the window's
+//! format cannot blend). The vertex shader writes the water depth for it:
+//!
+//! ```glsl
+//! layout(location = 4) flat out float v_water_depth;
+//! v_water_depth = float((quad.y >> 16) & 63u) * draw.cell.y;   // cells to blocks
+//! ```
+//!
+//! A `chunk.vert` from a pack must write it too, otherwise the water pipeline fails the link
+//! check at startup. The built-in `water.frag` turns the depth into alpha: the light path
+//! `depth / max(|v_offset.y| / length(v_offset), MIN_SINE)` hides
+//! `max(SURFACE_ALPHA, 1 - exp2(-path / WATER_HALF_PATH))`, the underside
+//! (`!gl_FrontFacing`) has `UNDERSIDE_ALPHA`, and the colour is fogged like `chunk.frag`.
+//!
 //! # Push constants
-//! One range for the vertex and the fragment stage, 96 bytes at offset 0, pushed once per
-//! frame. Floats are little-endian `f32`. Every push names both stages, so either shader may
+//! One range for the vertex and the fragment stage, 96 bytes at offset 0, the same values for
+//! every draw of a frame (pushed after binding the chunk and the water pipeline). Floats are little-endian `f32`. Every push names both stages, so either shader may
 //! declare the whole block (or a prefix of it):
 //!
 //! | byte   | content                                                         | GLSL   |

@@ -1,4 +1,4 @@
-//! The graphics pipelines (chunk meshes and the overlay), and the shader modules they
+//! The graphics pipelines (chunk meshes, water and the overlay), and the shader modules they
 //! are built from.
 
 use ash::vk;
@@ -66,6 +66,32 @@ impl Pipeline {
         Self::new(device, render_pass, &spec)
     }
 
+    /// Compiles `chunk.vert` with the water fragment shader of `shaders` and builds the water
+    /// pipeline (decision 0020, point 6): depth tested the way `depth_mode` maps it but not
+    /// written, no culling (the surface is seen from below too), and alpha blending if
+    /// `blending_supported` (see [`supports_blending`]); otherwise opaque. It shares the chunk
+    /// pipeline's interface, so `set_layout` is the same set layout and its layout is
+    /// compatible with the chunk layout for set 0 and the push constants.
+    pub fn water(
+        device: &ash::Device,
+        render_pass: &RenderPass,
+        shaders: &ShaderSources,
+        set_layout: vk::DescriptorSetLayout,
+        depth_mode: DepthMode,
+        blending_supported: bool,
+    ) -> Result<Self, RenderError> {
+        let spec = Spec {
+            vertex: &shaders.chunk_vertex,
+            fragment: &shaders.water_fragment,
+            interface: &chunk::INTERFACE,
+            set_layouts: &[set_layout],
+            cull_mode: vk::CullModeFlags::NONE,
+            depth: depth_tested_read_only(depth_mode),
+            blend: blend_if(blending_supported),
+        };
+        Self::new(device, render_pass, &spec)
+    }
+
     /// Compiles the overlay shaders of `shaders` and builds the overlay pipeline for
     /// `render_pass`: no depth test or write, no culling, and alpha blending if
     /// `blending_supported` (see [`supports_blending`]); otherwise opaque.
@@ -82,11 +108,7 @@ impl Pipeline {
             set_layouts: &[],
             cull_mode: vk::CullModeFlags::NONE,
             depth: depth_ignored(),
-            blend: if blending_supported {
-                alpha_blended()
-            } else {
-                opaque()
-            },
+            blend: blend_if(blending_supported),
         };
         Self::new(device, render_pass, &spec)
     }
@@ -267,6 +289,12 @@ fn depth_tested(mode: DepthMode) -> vk::PipelineDepthStencilStateCreateInfo<'sta
         .depth_compare_op(nearer(mode))
 }
 
+/// Nearer fragments pass as in [`depth_tested`], but leave the depth buffer alone: water behind
+/// terrain is hidden, and the water surfaces blended over each other do not hide one another.
+fn depth_tested_read_only(mode: DepthMode) -> vk::PipelineDepthStencilStateCreateInfo<'static> {
+    depth_tested(mode).depth_write_enable(false)
+}
+
 /// The compare op that passes a fragment nearer than the stored depth under `mode`.
 fn nearer(mode: DepthMode) -> vk::CompareOp {
     match mode {
@@ -286,6 +314,15 @@ fn depth_ignored() -> vk::PipelineDepthStencilStateCreateInfo<'static> {
 /// The fragment color replaces the image color.
 fn opaque() -> vk::PipelineColorBlendAttachmentState {
     vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)
+}
+
+/// [`alpha_blended`] if the swapchain format can blend, else [`opaque`] (alpha is then ignored).
+fn blend_if(blending_supported: bool) -> vk::PipelineColorBlendAttachmentState {
+    if blending_supported {
+        alpha_blended()
+    } else {
+        opaque()
+    }
 }
 
 /// Non-premultiplied "over": `color = src * src_alpha + dst * (1 - src_alpha)` and
@@ -444,6 +481,12 @@ mod tests {
         let reversed = depth_tested(DepthMode::Reversed);
         assert_eq!(reversed.depth_compare_op, vk::CompareOp::GREATER);
         assert_eq!(reversed.depth_write_enable, vk::TRUE);
+        for mode in [DepthMode::Standard, DepthMode::Reversed] {
+            let water = depth_tested_read_only(mode);
+            assert_eq!(water.depth_test_enable, vk::TRUE);
+            assert_eq!(water.depth_write_enable, vk::FALSE);
+            assert_eq!(water.depth_compare_op, nearer(mode));
+        }
         // The clear value is the far plane, which every nearer fragment passes against.
         assert!(0.5 < DepthMode::Standard.far_depth());
         assert!(0.5 > DepthMode::Reversed.far_depth());

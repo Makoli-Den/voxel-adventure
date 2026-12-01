@@ -50,7 +50,7 @@ window, the renderer and the threads.
    - Any error stops the game with every problem of the failing stage listed.
 3. **Log line** `Mods: base, ...`.
 4. **Shaders.** `packs::load_shaders` reads `core:shaders/chunk.vert`, `chunk.frag`,
-   `overlay.vert`, `overlay.frag` through the stack.
+   `water.frag`, `overlay.vert`, `overlay.frag` through the stack.
 5. **Content.** `Content::new` loads every blocks file in load order (block ids follow that
    order), builds the texture array, and resolves the blocks the game needs by name
    (`base:grass`, `dirt`, `stone`, `sand`, `gravel`, `snow`, `water`, `log`, `leaves`,
@@ -380,7 +380,7 @@ The panel (top left, F3 hides it) is refreshed every 500 ms over the last 10 s o
 | `Frame` | average and worst interval between frames |
 | `Work` | average and worst time spent producing a frame, GPU wait included |
 | `GPU` | average GPU time, an upper bound (`<=`), or `n/a` |
-| `Passes` | GPU time of the chunk pass and of the overlay in the latest measured frame (not averaged), or `n/a` |
+| `Passes` | GPU time of the chunk pass, the water pass and the overlay in the latest measured frame (not averaged), or `n/a` |
 | `Drawn` | meshes drawn and triangles in the last frame |
 | `Columns` | columns loaded and still queued |
 | `Tiles` | tiles loaded and still queued |

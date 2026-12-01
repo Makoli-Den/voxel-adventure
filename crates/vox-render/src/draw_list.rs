@@ -1,6 +1,7 @@
 //! The chunk draws of one frame (decision 0018, point 3): one command and one entry (origin and
-//! cell size) per visible quad range, the shared index buffer the commands index, and the choice between one
-//! multi-draw indirect call and a loop of direct draws.
+//! cell size) per visible quad range, the shared index buffer the commands index, and the choice
+//! between one multi-draw indirect call and a loop of direct draws. The water draws follow the
+//! opaque ones in the same list, sorted far to near (decision 0020, point 5).
 //!
 //! Every draw reads the same pattern of indices, `4q + {0, 1, 2, 0, 2, 3}` from index 0, and
 //! moves it onto its quads with `vertexOffset` = 4 x its first quad in the mesh pool, so
@@ -21,8 +22,11 @@ use crate::pool_allocator::MESH_POOL_QUADS;
 /// maximum settings hold about 2,800 (`docs/benchmarks.md`, LOD streaming).
 pub(crate) const MAX_MESHES: usize = 8_192;
 
-/// Most draws of one frame: every mesh with its most draws.
-pub(crate) const MAX_DRAWS: usize = MAX_MESHES * MAX_DRAWS_PER_MESH;
+/// Water draws of one mesh: its water quads in one range, drawn whole (decision 0020, point 5).
+pub(crate) const WATER_DRAWS_PER_MESH: usize = 1;
+
+/// Most draws of one frame: every mesh with its most opaque draws and its water draw.
+pub(crate) const MAX_DRAWS: usize = MAX_MESHES * (MAX_DRAWS_PER_MESH + WATER_DRAWS_PER_MESH);
 
 /// Most quads one mesh may have: a checkerboard chunk, half its blocks solid, each showing all
 /// six faces. The shared index buffer covers this many quads.
@@ -103,14 +107,31 @@ impl DrawCommand {
     }
 }
 
-/// The draws of one frame, in drawing order. Its vectors are reserved for [`MAX_DRAWS`] once,
-/// so building a frame never allocates.
+/// A water draw waiting for [`DrawList::append_water`]: the arguments of [`DrawList::push`]
+/// and the key it is sorted by.
+#[derive(Clone, Copy, Debug)]
+struct WaterDraw {
+    /// The squared distance from the camera to the centre of the mesh's box.
+    distance_squared: f32,
+    first_quad: u32,
+    range: QuadRange,
+    origin: [f32; 3],
+    cell: [f32; 3],
+}
+
+/// The draws of one frame, in drawing order: the opaque draws, then the water draws far to
+/// near (decision 0020, point 5). Its vectors are reserved for [`MAX_DRAWS`] once, so building
+/// a frame never allocates.
 #[derive(Debug)]
 pub(crate) struct DrawList {
     commands: Vec<DrawCommand>,
     /// Per draw: the tile's origin relative to the camera (`w` 0), then its cell size per axis
     /// in blocks (`w` 0), the layout of [`DRAW_ENTRY_BYTES`].
     entries: Vec<[f32; DRAW_ENTRY_FLOATS]>,
+    /// Water draws collected while the opaque ones are listed, appended sorted at the end.
+    water: Vec<WaterDraw>,
+    /// Where the water commands start in `commands`; set by [`Self::append_water`].
+    water_start: usize,
 }
 
 impl DrawList {
@@ -119,6 +140,8 @@ impl DrawList {
         Self {
             commands: Vec::with_capacity(MAX_DRAWS),
             entries: Vec::with_capacity(MAX_DRAWS),
+            water: Vec::with_capacity(MAX_MESHES * WATER_DRAWS_PER_MESH),
+            water_start: 0,
         }
     }
 
@@ -126,6 +149,57 @@ impl DrawList {
     pub(crate) fn clear(&mut self) {
         self.commands.clear();
         self.entries.clear();
+        self.water.clear();
+        self.water_start = 0;
+    }
+
+    /// Collects the water draw of `range` of a mesh, the arguments as for [`Self::push`], whose
+    /// box centre lies `distance_squared` (squared blocks) from the camera. Listed by
+    /// [`Self::append_water`] after every opaque draw.
+    // HOT PATH: runs for every mesh with water in view every frame; one push into reserved
+    // space.
+    pub(crate) fn push_water(
+        &mut self,
+        first_quad: u32,
+        range: QuadRange,
+        origin: [f32; 3],
+        cell: [f32; 3],
+        distance_squared: f32,
+    ) {
+        if self.water.len() < self.water.capacity() {
+            self.water.push(WaterDraw {
+                distance_squared,
+                first_quad,
+                range,
+                origin,
+                cell,
+            });
+        }
+    }
+
+    /// Lists the collected water draws after the opaque ones, far to near, so each blends over
+    /// the water behind it. Call once per frame, after the last [`Self::push`].
+    // HOT PATH: once per frame; an in-place sort of at most `MAX_MESHES` small structs (no
+    // allocation, unlike the stable sort) and the pushes.
+    pub(crate) fn append_water(&mut self) {
+        self.water_start = self.commands.len();
+        // `total_cmp` orders NaN (a broken camera) too, so the sort never panics.
+        self.water
+            .sort_unstable_by(|a, b| b.distance_squared.total_cmp(&a.distance_squared));
+        for index in 0..self.water.len() {
+            let draw = self.water[index];
+            self.push(draw.first_quad, draw.range, draw.origin, draw.cell);
+        }
+    }
+
+    /// The opaque commands: those before the water ones.
+    pub(crate) fn opaque_commands(&self) -> &[DrawCommand] {
+        &self.commands[..self.water_start]
+    }
+
+    /// The water commands, far to near, and the index of the first one in [`Self::commands`].
+    pub(crate) fn water_commands(&self) -> (usize, &[DrawCommand]) {
+        (self.water_start, &self.commands[self.water_start..])
     }
 
     /// Adds the draw of `range` of a mesh whose quads start at `first_quad` in the pool,
@@ -221,15 +295,73 @@ mod tests {
 
     #[test]
     fn caps_follow_the_decision() {
-        assert_eq!(MAX_DRAWS, 24_576);
+        // Three opaque draws and one water draw per mesh (decision 0020).
+        assert_eq!(MAX_DRAWS, 32_768);
         assert_eq!(MAX_MESH_QUADS, 98_304);
         // 52 bytes per draw, 32 of them the entry (decision 0019, (b) 5).
         assert_eq!(DRAW_ENTRY_BYTES, 32);
-        assert_eq!(MAX_DRAWS * DRAW_ENTRY_BYTES, 786_432);
+        assert_eq!(MAX_DRAWS * DRAW_ENTRY_BYTES, 1_048_576);
         assert_eq!(
             MAX_DRAWS * (DRAW_COMMAND_BYTES + DRAW_ENTRY_BYTES),
-            1_277_952
+            1_703_936
         );
+    }
+
+    /// One water quad of a mesh whose quads start at `first_quad`, at `distance_squared`.
+    fn push_water(list: &mut DrawList, first_quad: u32, distance_squared: f32) {
+        let range = QuadRange { first: 2, count: 1 };
+        list.push_water(first_quad, range, [0.0; 3], [1.0; 3], distance_squared);
+    }
+
+    #[test]
+    fn water_draws_follow_the_opaque_ones_far_to_near() {
+        let mut list = DrawList::new();
+        let opaque = QuadRange { first: 0, count: 2 };
+        list.push(0, opaque, [0.0; 3], [1.0; 3]);
+        push_water(&mut list, 100, 4.0);
+        list.push(100, opaque, [0.0; 3], [1.0; 3]);
+        push_water(&mut list, 200, 900.0);
+        push_water(&mut list, 300, f32::NAN);
+        push_water(&mut list, 400, 25.0);
+        list.append_water();
+        assert_eq!(list.opaque_commands().len(), 2);
+        let (start, water) = list.water_commands();
+        assert_eq!(start, 2);
+        let pool_quads: Vec<i32> = water.iter().map(|c| c.vertex_offset / 4 - 2).collect();
+        // A NaN distance (a broken camera) sorts first instead of panicking.
+        assert_eq!(pool_quads, [300, 200, 400, 100]);
+        // Every draw still finds its own entry.
+        let instances: Vec<u32> = list.commands().iter().map(|c| c.first_instance).collect();
+        assert_eq!(instances, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_frame_without_water_has_no_water_commands() {
+        let mut list = DrawList::new();
+        list.push(0, QuadRange { first: 0, count: 1 }, [0.0; 3], [1.0; 3]);
+        list.append_water();
+        assert_eq!(list.opaque_commands().len(), 1);
+        assert_eq!(list.water_commands(), (1, &[][..]));
+        list.clear();
+        push_water(&mut list, 0, 1.0);
+        list.append_water();
+        assert!(list.opaque_commands().is_empty());
+        assert_eq!(list.water_commands().1.len(), 1);
+    }
+
+    #[test]
+    fn every_mesh_fits_with_its_opaque_and_water_draws() {
+        let mut list = DrawList::new();
+        let range = QuadRange { first: 0, count: 1 };
+        for _ in 0..MAX_MESHES {
+            for _ in 0..MAX_DRAWS_PER_MESH {
+                list.push(0, range, [0.0; 3], [1.0; 3]);
+            }
+            push_water(&mut list, 0, 1.0);
+        }
+        list.append_water();
+        assert_eq!(list.commands().len(), MAX_DRAWS);
+        assert_eq!(list.water_commands().1.len(), MAX_MESHES);
     }
 
     #[test]
