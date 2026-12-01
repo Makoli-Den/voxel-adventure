@@ -108,8 +108,8 @@ the water draws are sorted):
   every opaque draw. Within a mesh there is no sorting.
 - **Shadow draws** (only while a pack's shadow stage runs, decision 0021, point 6): after the
   water, one draw of all opaque quads of every chunk (level 0; tiles cast no shadows) whose box
-  the sun's frustum may see (`Frustum::may_see_box` with the sun's matrix). They share
-  `MAX_DRAWS`; once the list is full further draws are dropped.
+  the sun's frustum may see (`Frustum::may_see_box` with the sun's matrix). `MAX_DRAWS`
+  counts one per mesh (`SHADOW_DRAWS_PER_MESH`), so the list never fills.
 - Each range becomes one `DrawCommand` (`indexCount` = 6 per quad, `firstIndex` 0,
   `vertexOffset` = 4 x the range's first quad in the pool, `instanceCount` 1, `firstInstance` =
   the draw's number) and one 32-byte entry: an `origin` `vec4` (relative to the camera, `w` 0)
@@ -230,10 +230,10 @@ the face groups, so the meshes at the maximum
 settings (radius 16, horizon 32,768) take 31 to 33 MiB (measured). The vertex shader has no vertex inputs: it reads the quad with
 `gl_VertexIndex >> 2` and the corner with `& 3`. Next to the pool: one **shared index buffer**
 of `4q + {0, 1, 2, 0, 2, 3}` for `MAX_MESH_QUADS` = 98,304 quads (2.25 MiB, built once), and
-per frame slot one **draw buffer** (`DrawBuffers`) holding `MAX_DRAWS` = 32,768 entries (32
+per frame slot one **draw buffer** (`DrawBuffers`) holding `MAX_DRAWS` = 40,960 entries (32
 bytes each, the shader's `Draws` buffer) and then as many indirect commands (20 bytes each),
-about 1.6 MiB. `MAX_DRAWS` is `MAX_MESHES` times four: three opaque draws and one water draw
-per mesh, so the list never fills. Mesh memory is 4 allocations however many meshes exist (pool, index buffer, two
+about 2.0 MiB. `MAX_DRAWS` is `MAX_MESHES` times five: three opaque draws, one water draw and
+one shadow draw per mesh, so the list never fills. Mesh memory is 4 allocations however many meshes exist (pool, index buffer, two
 draw buffers), against about 3,080 with a buffer per mesh. The overlay is still one buffer per
 batch. The depth image and the texture array have their own device-local allocations.
 
@@ -445,7 +445,9 @@ maps camera-relative positions, like the camera's matrix.
 **Check extensions** (decision 0021, point 4, `shader/check.rs` and `shader/mod.rs`): only
 listed bindings; `Frame` no larger than the engine's and a prefix of it; fragment outputs only
 colour location 0 and `gl_FragDepth` (no storage images can pass, since no interface lists
-one); storage buffers read-only as before; a line starting with `#extension` is refused with its
+one); storage buffers read-only as before; a depth image (`shadow_map`, `scene_depth`) sampled through
+`linear_clamp` is refused (best effort: image and sampler named directly, as naga's GLSL front
+end writes them); a line starting with `#extension` after comments are blanked is refused with its
 number. Loop bounds are not checked.
 
 **Targets.** All shared by both frames in flight (decision 0021, *decided in 6b*): the depth
@@ -494,8 +496,10 @@ glows on a world grid), `grayscale.frag` (post) and `depth_tint.frag` (post with
   commands are built on the CPU every frame.
 - Built-in shaders compile only in `create_renderer`; a shader pack compiles in
   `set_shader_pack` (device idle).
-- Shadow draws share `MAX_DRAWS` with the camera's; a full list drops them silently. Far tiles
-  cast no shadows; casters more than `shadow_distance` blocks towards the sun are clipped.
+- Far tiles cast no shadows; casters more than `shadow_distance` blocks towards the sun are
+  clipped.
+- The main pass's end dependency (and the fragment-shader stage in its start dependency) is
+  recorded with or without a pack; its cost was measured on the development GPU only.
 - A window resize with an active pack rebuilds its targets; this path has no automated or
   window test yet.
 - The surface format is chosen once; if the surface stops offering it, the rebuild fails

@@ -20,12 +20,15 @@
 
 use naga::proc::Layouter;
 use naga::{
-    AddressSpace, ArraySize, Binding, BuiltIn, EntryPoint, GlobalVariable, Handle, ImageClass,
-    ImageDimension, Module, Scalar, ScalarKind, ShaderStage, StorageAccess, Type, TypeInner,
-    VectorSize,
+    AddressSpace, ArraySize, Binding, BuiltIn, EntryPoint, Expression, Function, GlobalVariable,
+    Handle, ImageClass, ImageDimension, Module, Scalar, ScalarKind, ShaderStage, StorageAccess,
+    Type, TypeInner, VectorSize,
 };
 
-use crate::interface::pack::{FRAME_MEMBERS, FRAME_SIZE, FrameMember, frame_member_offsets};
+use crate::interface::pack::{
+    FRAME_MEMBERS, FRAME_SET, FRAME_SIZE, FrameMember, LINEAR_CLAMP_BINDING, SCENE_DEPTH_BINDING,
+    SHADOW_MAP_BINDING, frame_member_offsets,
+};
 use crate::interface::{PipelineInterface, ResourceKind, Stage, stage_names};
 
 /// A scalar or vector type: the only types the checks compare.
@@ -45,6 +48,7 @@ pub(super) fn check_stage(
     interface: &PipelineInterface,
 ) -> Result<(), String> {
     check_resources(module, stage, interface)?;
+    check_depth_sampling(module)?;
     check_push_constants(module, stage, interface)?;
     match stage {
         ShaderStage::Vertex => check_vertex_inputs(module, interface)?,
@@ -123,6 +127,50 @@ fn check_resources(
         }
     }
     Ok(())
+}
+
+/// The depth images of set 1 must not be sampled through `linear_clamp`: linear filtering of
+/// depth formats is not guaranteed, and sampling a format without it is invalid. They are read
+/// with `texelFetch` (no sampler) or through `shadow_compare`. Best effort: a sample is seen
+/// when image and sampler are the globals themselves, the only form naga's GLSL front end
+/// produces for `texture(sampler2D(image, sampler), ...)`.
+fn check_depth_sampling(module: &Module) -> Result<(), String> {
+    let functions = module
+        .functions
+        .iter()
+        .map(|(_, function)| function)
+        .chain(module.entry_points.iter().map(|entry| &entry.function));
+    for function in functions {
+        for (_, expression) in function.expressions.iter() {
+            let Expression::ImageSample { image, sampler, .. } = *expression else {
+                continue;
+            };
+            let binding_of = |handle| global_binding(module, function, handle);
+            let depth_image = matches!(
+                binding_of(image),
+                Some((FRAME_SET, SHADOW_MAP_BINDING | SCENE_DEPTH_BINDING))
+            );
+            if depth_image && binding_of(sampler) == Some((FRAME_SET, LINEAR_CLAMP_BINDING)) {
+                return Err(String::from(
+                    "a depth image (set 1, binding 3 or 4) is sampled through linear_clamp; read it with texelFetch or through shadow_compare",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The set and binding of the global `handle` names in `function`, if it names one.
+fn global_binding(
+    module: &Module,
+    function: &Function,
+    handle: Handle<Expression>,
+) -> Option<(u32, u32)> {
+    let Expression::GlobalVariable(global) = function.expressions[handle] else {
+        return None;
+    };
+    let binding = module.global_variables[global].binding.as_ref()?;
+    Some((binding.group, binding.binding))
 }
 
 /// Whether a global in `space` is a descriptor resource: a buffer, an image or a sampler.

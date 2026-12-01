@@ -1198,7 +1198,10 @@ alternating `main` and this step. Mean over flying route seconds 5 to 24:
 | r8, 4096 | 6b | 0.101, 0.100, 0.100 ms | 0.106, 0.104, 0.105 ms | 3.0, 11.2, 3.6 ms | 4335-4348 |
 
 The chunk pass is unchanged; the whole GPU frame is within 0.003 ms (the extra timestamps are
-the likely part; not isolated). The 11.2 ms frame is a single stall of the kind `main` showed
+the likely part; not isolated). Measured on the development GPU only: the cost of the new end
+dependency on other drivers, tilers in particular, is unknown. The runs predate the growth of
+`MAX_DRAWS` to 40,960 (shadow draws counted); without a pack the extra 0.4 MiB per slot is never
+written. The 11.2 ms frame is a single stall of the kind `main` showed
 before (14.5 ms in the 5c rounds). Quiet shots without the HUD: the start view is
 pixel-identical to `main`; from 300 blocks up 25 to 42 pixels differ, less than two runs of
 `main` differ from each other (50), so streaming order, not the frame. With the test pack

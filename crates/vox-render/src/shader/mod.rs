@@ -144,8 +144,11 @@ fn compile_with_defines(
 /// Refuses a line starting with `#extension` (spaces after the `#` allowed), naming its line
 /// number: extensions would need device features the renderer does not enable, and naga's own
 /// errors about them are hard to read.
+///
+/// Comments are blanked first (`without_comments`), so `/* x */ #extension` is caught and a
+/// commented-out directive is not. Best effort: backslash line continuations are not joined.
 fn refuse_extensions(source: &str) -> Result<(), String> {
-    for (index, line) in source.lines().enumerate() {
+    for (index, line) in without_comments(source).lines().enumerate() {
         let directive = line.trim_start().strip_prefix('#').map(str::trim_start);
         if directive.is_some_and(|directive| directive.starts_with("extension")) {
             return Err(format!(
@@ -155,6 +158,39 @@ fn refuse_extensions(source: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `source` with every `//` and `/* */` comment replaced by spaces, newlines kept, so line
+/// numbers stay the same.
+fn without_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('/', Some('/')) => {
+                while chars.peek().is_some_and(|&next| next != '\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut previous = ' ';
+                for inner in chars.by_ref() {
+                    if inner == '\n' {
+                        out.push('\n');
+                    }
+                    if previous == '*' && inner == '/' {
+                        break;
+                    }
+                    previous = inner;
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Checks that the fragment stage only reads what the vertex stage writes.
@@ -1296,6 +1332,49 @@ void main() { broken }
             text.contains("line 3: `#extension` is not allowed"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn an_extension_behind_a_comment_is_refused_and_a_commented_one_is_not() {
+        let hidden = "#version 450\n/* a\n b */ #extension GL_EXT_foo : require\nvoid main() {}";
+        let text = compile_error(hidden, ShaderStage::Fragment);
+        assert!(text.contains("line 3: `#extension`"), "{text}");
+        let commented = "#version 450\n// #extension GL_EXT_foo : require\n/* #extension x */\n\
+                         layout(location = 0) out vec4 out_color;\n\
+                         void main() { out_color = vec4(1.0); }";
+        assert!(compiles_for(commented, ShaderStage::Fragment, &pack::POST));
+    }
+
+    /// A post shader reading `image` at set 1 `binding` with `read`.
+    fn post_reading_depth(binding: u32, read: &str) -> String {
+        format!(
+            "#version 450
+            layout(set = 1, binding = {binding}) uniform texture2D depth_image;
+            layout(set = 1, binding = 5) uniform sampler linear_clamp;
+            layout(location = 0) in vec2 v_uv;
+            layout(location = 0) out vec4 out_color;
+            void main() {{ out_color = vec4({read}); }}"
+        )
+    }
+
+    #[test]
+    fn depth_images_sampled_through_linear_clamp_are_rejected() {
+        let filtered = "texture(sampler2D(depth_image, linear_clamp), v_uv).r";
+        let fetched = "texelFetch(sampler2D(depth_image, linear_clamp), ivec2(0, 0), 0).r";
+        for binding in [3, 4] {
+            let source = post_reading_depth(binding, filtered);
+            let text = compile_error_for(&source, ShaderStage::Fragment, &pack::POST_WITH_DEPTH);
+            assert!(text.contains("sampled through linear_clamp"), "{text}");
+            let source = post_reading_depth(binding, fetched);
+            assert!(compiles_for(
+                &source,
+                ShaderStage::Fragment,
+                &pack::POST_WITH_DEPTH
+            ));
+        }
+        // The scene colour is not a depth image.
+        let colour = post_reading_depth(1, filtered);
+        assert!(compiles_for(&colour, ShaderStage::Fragment, &pack::POST));
     }
 
     #[test]

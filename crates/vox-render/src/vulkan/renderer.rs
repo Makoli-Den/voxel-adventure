@@ -301,6 +301,26 @@ impl VulkanRenderer {
         Ok(())
     }
 
+    /// After a pack change (GPU idle): rebuilds the swapchain if the depth image must start or
+    /// stop being sampleable, else only the pack's targets; either way the pack's sets are
+    /// pointed at its images. On error the caller drops the pack.
+    fn fit_swapchain_to_pack(&mut self) -> Result<(), RenderError> {
+        let depth_sampled = self.pack.as_ref().is_some_and(PackState::reads_depth);
+        let swapchain_depth_sampled = self
+            .swapchain
+            .as_ref()
+            .is_some_and(|swapchain| swapchain.depth().sample_view().is_some());
+        if self.swapchain.is_some() && swapchain_depth_sampled != depth_sampled {
+            // The depth image must be made again with or without sampling.
+            if !self.recreate_swapchain()? {
+                self.needs_recreate = true;
+            }
+        } else {
+            self.rebuild_pack_targets()?;
+        }
+        Ok(())
+    }
+
     /// Points the pack's sets at its current images and at `block_textures`. Call only while
     /// the GPU is idle (after `vkDeviceWaitIdle`).
     fn point_pack_sets(&self, block_textures: vk::ImageView) {
@@ -1143,18 +1163,12 @@ impl Renderer for VulkanRenderer {
             };
             self.pack = Some(PackState::new(&context, &plan)?);
         }
-        let depth_sampled = self.pack.as_ref().is_some_and(PackState::reads_depth);
-        let swapchain_depth_sampled = self
-            .swapchain
-            .as_ref()
-            .is_some_and(|swapchain| swapchain.depth().sample_view().is_some());
-        if self.swapchain.is_some() && swapchain_depth_sampled != depth_sampled {
-            // The depth image must be made again with or without sampling.
-            if !self.recreate_swapchain()? {
-                self.needs_recreate = true;
-            }
-        } else {
-            self.rebuild_pack_targets()?;
+        // A new pack's `Frame::time.y` starts from its own first frame.
+        self.last_frame = None;
+        if let Err(error) = self.fit_swapchain_to_pack() {
+            // Its sets may not point at images yet; a pack with unwritten sets is never bound.
+            self.pack = None;
+            return Err(error);
         }
         Ok(skipped)
     }

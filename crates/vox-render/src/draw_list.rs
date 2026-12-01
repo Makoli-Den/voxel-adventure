@@ -3,7 +3,7 @@
 //! between one multi-draw indirect call and a loop of direct draws. The water draws follow the
 //! opaque ones in the same list, sorted far to near (decision 0020, point 5), and the shadow
 //! pass's draws follow the water ones when a shader pack has a shadow stage (decision 0021,
-//! point 6), sharing [`MAX_DRAWS`].
+//! point 6), counted in [`MAX_DRAWS`] too.
 //!
 //! Every draw reads the same pattern of indices, `4q + {0, 1, 2, 0, 2, 3}` from index 0, and
 //! moves it onto its quads with `vertexOffset` = 4 x its first quad in the mesh pool, so
@@ -27,8 +27,14 @@ pub(crate) const MAX_MESHES: usize = 8_192;
 /// Water draws of one mesh: its water quads in one range, drawn whole (decision 0020, point 5).
 pub(crate) const WATER_DRAWS_PER_MESH: usize = 1;
 
-/// Most draws of one frame: every mesh with its most opaque draws and its water draw.
-pub(crate) const MAX_DRAWS: usize = MAX_MESHES * (MAX_DRAWS_PER_MESH + WATER_DRAWS_PER_MESH);
+/// Shadow draws of one mesh: all its opaque quads in one range, while a shader pack's shadow
+/// stage runs (decision 0021, point 6).
+pub(crate) const SHADOW_DRAWS_PER_MESH: usize = 1;
+
+/// Most draws of one frame: every mesh with its most opaque draws, its water draw and its
+/// shadow draw, so the list never fills.
+pub(crate) const MAX_DRAWS: usize =
+    MAX_MESHES * (MAX_DRAWS_PER_MESH + WATER_DRAWS_PER_MESH + SHADOW_DRAWS_PER_MESH);
 
 /// Most quads one mesh may have: a checkerboard chunk, half its blocks solid, each showing all
 /// six faces. The shared index buffer covers this many quads.
@@ -220,7 +226,8 @@ impl DrawList {
 
     /// Adds the draw of `range` of a mesh whose quads start at `first_quad` in the pool,
     /// placed at `origin` (relative to the camera) with cells of `cell` blocks per axis. Ignored
-    /// once [`MAX_DRAWS`] draws are listed, which the mesh cap rules out.
+    /// once [`MAX_DRAWS`] draws are listed, which the mesh cap rules out: every mesh fits with
+    /// its opaque, water and shadow draws.
     // HOT PATH: runs for every draw every frame; two pushes into reserved space.
     pub(crate) fn push(
         &mut self,
@@ -311,15 +318,16 @@ mod tests {
 
     #[test]
     fn caps_follow_the_decision() {
-        // Three opaque draws and one water draw per mesh (decision 0020).
-        assert_eq!(MAX_DRAWS, 32_768);
+        // Three opaque draws, one water draw (decision 0020) and one shadow draw (decision
+        // 0021) per mesh.
+        assert_eq!(MAX_DRAWS, 40_960);
         assert_eq!(MAX_MESH_QUADS, 98_304);
         // 52 bytes per draw, 32 of them the entry (decision 0019, (b) 5).
         assert_eq!(DRAW_ENTRY_BYTES, 32);
-        assert_eq!(MAX_DRAWS * DRAW_ENTRY_BYTES, 1_048_576);
+        assert_eq!(MAX_DRAWS * DRAW_ENTRY_BYTES, 1_310_720);
         assert_eq!(
             MAX_DRAWS * (DRAW_COMMAND_BYTES + DRAW_ENTRY_BYTES),
-            1_703_936
+            2_129_920
         );
     }
 
@@ -383,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn every_mesh_fits_with_its_opaque_and_water_draws() {
+    fn every_mesh_fits_with_its_opaque_water_and_shadow_draws() {
         let mut list = DrawList::new();
         let range = QuadRange { first: 0, count: 1 };
         for _ in 0..MAX_MESHES {
@@ -393,8 +401,12 @@ mod tests {
             push_water(&mut list, 0, 1.0);
         }
         list.append_water();
+        for _ in 0..MAX_MESHES * SHADOW_DRAWS_PER_MESH {
+            list.push(0, range, [0.0; 3], [1.0; 3]);
+        }
         assert_eq!(list.commands().len(), MAX_DRAWS);
         assert_eq!(list.water_commands().1.len(), MAX_MESHES);
+        assert_eq!(list.shadow_commands().1.len(), MAX_MESHES);
     }
 
     #[test]
