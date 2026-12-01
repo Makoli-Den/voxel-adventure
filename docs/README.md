@@ -15,7 +15,7 @@ They hold no history. If a page and the code disagree, the code is right and the
 | [crates/vox-game.md](crates/vox-game.md) | the executable: startup, the frame, streaming, editing, physics, options, controls, HUD |
 | [crates/vox-mods.md](crates/vox-mods.md) | the mod system for engine developers: manifest, discovery, resolution, sandbox, host API |
 | [crates/vox-world.md](crates/vox-world.md) | blocks, chunks, the world, terrain and biomes, LOD tiles, the mesher, raycast |
-| [crates/vox-render.md](crates/vox-render.md) | the `Renderer` trait, the frame, culling, fog, depth, textures, the shader contract |
+| [crates/vox-render.md](crates/vox-render.md) | the `Renderer` trait, the frame, culling, fog, depth, textures, the shader contract, shader packs |
 | [crates/vox-render-vulkan.md](crates/vox-render-vulkan.md) | the Vulkan internals: device, pipelines, frames in flight, memory, timing |
 | [crates/vox-resources.md](crates/vox-resources.md) | resource ids and layered packs |
 | [crates/vox-content.md](crates/vox-content.md) | the blocks file and the block texture array |

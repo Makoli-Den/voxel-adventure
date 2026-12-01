@@ -8,21 +8,25 @@
 //! Every check compares against the pipeline's own [`PipelineInterface`] from
 //! `crate::interface`. Checked: descriptor resources (every buffer, image or sampler the
 //! module declares, used or not, must be one the interface lists, at its set and binding,
-//! of its kind, in its stage; storage buffers read-only), push constants (only
-//! in the interface's stages, at most its size in bytes), vertex inputs (locations and
-//! exact types of the interface's attributes, built-ins limited to vertex and instance
-//! index), and every fragment input location against a vertex output of the same scalar
-//! or vector type. Not checked: interpolation qualifiers, and fragment outputs (writes
-//! to a location without a color attachment are discarded, which is valid). Matrices,
-//! arrays and structs are rejected as fragment inputs rather than compared.
+//! of its kind, in one of its stages; storage buffers read-only; the `Frame` uniform block a
+//! prefix of the engine's), push constants (only in the interface's stages, at most its size
+//! in bytes), vertex inputs (locations and exact types of the interface's attributes,
+//! built-ins limited to vertex and instance index), fragment outputs (only colour location 0
+//! and the depth), and every fragment input location against a vertex output of the same
+//! scalar or vector type. Not checked: interpolation qualifiers. Matrices, arrays and structs
+//! are rejected as fragment inputs rather than compared. Storage images cannot pass: no
+//! interface lists one, so the only writes left are colour output 0 and the depth
+//! (decision 0021, point 4).
 
 use naga::proc::Layouter;
 use naga::{
     AddressSpace, ArraySize, Binding, BuiltIn, EntryPoint, GlobalVariable, Handle, ImageClass,
     ImageDimension, Module, Scalar, ScalarKind, ShaderStage, StorageAccess, Type, TypeInner,
+    VectorSize,
 };
 
-use crate::interface::{PipelineInterface, ResourceKind, Stage};
+use crate::interface::pack::{FRAME_MEMBERS, FRAME_SIZE, FrameMember, frame_member_offsets};
+use crate::interface::{PipelineInterface, ResourceKind, Stage, stage_names};
 
 /// A scalar or vector type: the only types the checks compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,8 +46,32 @@ pub(super) fn check_stage(
 ) -> Result<(), String> {
     check_resources(module, stage, interface)?;
     check_push_constants(module, stage, interface)?;
-    if stage == ShaderStage::Vertex {
-        check_vertex_inputs(module, interface)?;
+    match stage {
+        ShaderStage::Vertex => check_vertex_inputs(module, interface)?,
+        ShaderStage::Fragment => check_fragment_outputs(module)?,
+        ShaderStage::Compute | ShaderStage::Task | ShaderStage::Mesh => {}
+    }
+    Ok(())
+}
+
+/// Fragment outputs: only the colour at location 0 and the depth. Every render pass has at
+/// most one colour attachment, and a pack must not write anything else (decision 0021).
+fn check_fragment_outputs(module: &Module) -> Result<(), String> {
+    let entry = entry_point(module, ShaderStage::Fragment)?;
+    for (binding, _) in outputs(module, entry) {
+        match binding {
+            Binding::Location { location: 0, .. } | Binding::BuiltIn(BuiltIn::FragDepth) => {}
+            Binding::Location { location, .. } => {
+                return Err(format!(
+                    "fragment output at location {location} does not exist; only location 0 (the colour) and gl_FragDepth may be written"
+                ));
+            }
+            Binding::BuiltIn(other) => {
+                return Err(format!(
+                    "fragment output built-in {other:?} is not available"
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -125,11 +153,14 @@ fn check_resource(
             provided_resources(interface)
         ));
     };
-    if pipeline_stage(stage) != Some(provided.stage) {
+    if !pipeline_stage(stage).is_some_and(|stage| provided.stages.contains(&stage)) {
         return Err(format!(
             "descriptor resource `{name}` at set {set}, binding {index} is only available in the {} stage",
-            provided.stage.name()
+            stage_names(provided.stages)
         ));
+    }
+    if provided.kind == ResourceKind::UniformFrame {
+        return check_frame(module, global, name);
     }
     if !is_kind(
         module,
@@ -159,7 +190,7 @@ fn provided_resources(interface: &PipelineInterface) -> String {
                 r.set,
                 r.binding,
                 r.kind.glsl_type(),
-                r.stage.name()
+                stage_names(r.stages)
             )
         })
         .collect();
@@ -194,8 +225,78 @@ fn is_kind(module: &Module, kind: ResourceKind, space: AddressSpace, inner: &Typ
                 },
             }
         ),
+        ResourceKind::SampledImage2D => matches!(
+            inner,
+            TypeInner::Image {
+                dim: ImageDimension::D2,
+                arrayed: false,
+                class: ImageClass::Sampled {
+                    kind: ScalarKind::Float,
+                    multi: false,
+                } | ImageClass::Depth { multi: false },
+            }
+        ),
         ResourceKind::Sampler => matches!(inner, TypeInner::Sampler { comparison: false }),
-        ResourceKind::StorageBuffer => false, // handled above
+        ResourceKind::ComparisonSampler => {
+            matches!(inner, TypeInner::Sampler { comparison: true })
+        }
+        // Handled above and in `check_frame`.
+        ResourceKind::StorageBuffer | ResourceKind::UniformFrame => false,
+    }
+}
+
+/// The `Frame` uniform block: a std140 `uniform` block whose members are a prefix of the
+/// engine's ([`FRAME_MEMBERS`]): the same types at the same offsets, names free. A larger
+/// block would read past the bound range.
+fn check_frame(module: &Module, global: &GlobalVariable, name: &str) -> Result<(), String> {
+    let TypeInner::Struct { members, .. } = &module.types[global.ty].inner else {
+        return Err(format!(
+            "descriptor resource `{name}` must be declared as a `uniform` block (std140)"
+        ));
+    };
+    if global.space != AddressSpace::Uniform {
+        return Err(format!(
+            "descriptor resource `{name}` must be declared as a `uniform` block (std140)"
+        ));
+    }
+    if members.len() > FRAME_MEMBERS.len() {
+        return Err(format!(
+            "uniform block `{name}` is larger than the engine's Frame ({} members, {FRAME_SIZE} bytes)",
+            FRAME_MEMBERS.len()
+        ));
+    }
+    for (member, (offset, expected)) in members.iter().zip(frame_member_offsets()) {
+        if member.offset != offset || !is_frame_member(&module.types[member.ty].inner, expected) {
+            let glsl = match expected {
+                FrameMember::Mat4 => "mat4",
+                FrameMember::Vec4 => "vec4",
+            };
+            return Err(format!(
+                "uniform block `{name}` must have a `{glsl}` at byte {offset}, as the engine's Frame"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `inner` is the `f32` matrix or vector `member` stands for.
+fn is_frame_member(inner: &TypeInner, member: FrameMember) -> bool {
+    match member {
+        FrameMember::Mat4 => matches!(
+            inner,
+            TypeInner::Matrix {
+                columns: VectorSize::Quad,
+                rows: VectorSize::Quad,
+                scalar: Scalar::F32,
+            }
+        ),
+        FrameMember::Vec4 => matches!(
+            inner,
+            TypeInner::Vector {
+                size: VectorSize::Quad,
+                scalar: Scalar::F32,
+            }
+        ),
     }
 }
 

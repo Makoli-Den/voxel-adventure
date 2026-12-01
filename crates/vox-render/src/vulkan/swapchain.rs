@@ -79,7 +79,8 @@ impl Swapchain {
     /// should try again later.
     ///
     /// Pass the previous swapchain as `old` when recreating after a resize,
-    /// so the driver can reuse its resources.
+    /// so the driver can reuse its resources. `depth_sampled` makes the depth image sampleable
+    /// by post passes (a shader pack's `scene_depth`).
     pub fn new(
         context: &Context,
         surface: &Surface,
@@ -87,6 +88,7 @@ impl Swapchain {
         render_pass: &RenderPass,
         size: (u32, u32),
         old: Option<&Self>,
+        depth_sampled: bool,
     ) -> Result<Option<Self>, RenderError> {
         // SAFETY: the physical device and the surface are alive and belong to the same instance.
         let capabilities = unsafe {
@@ -101,7 +103,7 @@ impl Swapchain {
         check_capabilities(&capabilities)?;
 
         // Created before the swapchain, so a failure below simply drops it unused.
-        let depth = DepthImage::new(gpu, render_pass.depth_format(), extent)?;
+        let depth = DepthImage::new(gpu, render_pass.depth_format(), extent, depth_sampled)?;
         let format = render_pass.format();
         if !is_listed(&query_formats(surface, gpu)?, format) {
             return Err(RenderError::Unsupported(
@@ -154,6 +156,16 @@ impl Swapchain {
     /// Size of the swapchain images in pixels.
     pub fn extent(&self) -> vk::Extent2D {
         self.extent
+    }
+
+    /// The colour views of the images, in image order.
+    pub fn views(&self) -> &[vk::ImageView] {
+        &self.views
+    }
+
+    /// The depth image every framebuffer shares.
+    pub fn depth(&self) -> &DepthImage {
+        &self.depth
     }
 
     /// The framebuffer of the image with the given index, as returned by

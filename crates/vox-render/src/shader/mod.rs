@@ -8,7 +8,8 @@
 //!
 //! Every shader is validated by naga and then checked against what the pipeline
 //! provides (`check`), so a pack shader that asks for more fails with a readable
-//! error instead of producing an invalid pipeline.
+//! error instead of producing an invalid pipeline. A line starting with `#extension` is
+//! refused before parsing: shaders use core GLSL 450 only (decision 0021, point 4).
 
 mod check;
 mod sources;
@@ -25,14 +26,19 @@ use crate::interface::PipelineInterface;
 pub use sources::{ShaderSource, ShaderSources};
 
 /// SPIR-V words of the vertex and fragment stage of one pipeline.
+#[derive(Clone, Debug)]
 pub(crate) struct PipelineShaders {
     /// The vertex stage.
     pub(crate) vertex: Vec<u32>,
-    /// The fragment stage.
-    pub(crate) fragment: Vec<u32>,
+    /// The fragment stage; `None` only for a depth-only pipeline (a shadow stage without one).
+    pub(crate) fragment: Option<Vec<u32>>,
 }
 
-/// Compiles the vertex and fragment shaders of one pipeline.
+/// `#define`s handed to every stage of a shader pack (its options, decision 0021): name and
+/// value, as naga's GLSL front end takes them.
+pub(crate) type Defines = [(String, String)];
+
+/// Compiles the vertex and fragment shaders of one built-in pipeline, without defines.
 ///
 /// Both are validated, checked against `interface`, the description of what that
 /// pipeline provides (see `crate::interface`), and checked against each other: every
@@ -42,18 +48,40 @@ pub(crate) fn load_pipeline_shaders(
     fragment: &ShaderSource,
     interface: &PipelineInterface,
 ) -> Result<PipelineShaders, RenderError> {
-    let vertex = compile_glsl(&vertex.text, ShaderStage::Vertex, interface, &vertex.name)?;
-    let fragment = compile_glsl(
-        &fragment.text,
-        ShaderStage::Fragment,
-        interface,
-        &fragment.name,
-    )?;
+    load_shaders(vertex, Some(fragment), interface, &[])
+}
+
+/// Compiles the vertex shader and, if there is one, the fragment shader of one pipeline with
+/// `defines`, checked as [`load_pipeline_shaders`] does.
+pub(crate) fn load_shaders(
+    vertex: &ShaderSource,
+    fragment: Option<&ShaderSource>,
+    interface: &PipelineInterface,
+    defines: &Defines,
+) -> Result<PipelineShaders, RenderError> {
+    let vertex = compile(vertex, ShaderStage::Vertex, interface, defines)?;
+    let Some(fragment) = fragment else {
+        return Ok(PipelineShaders {
+            vertex: vertex.to_spirv()?,
+            fragment: None,
+        });
+    };
+    let fragment = compile(fragment, ShaderStage::Fragment, interface, defines)?;
     link(&vertex, &fragment)?;
     Ok(PipelineShaders {
         vertex: vertex.to_spirv()?,
-        fragment: fragment.to_spirv()?,
+        fragment: Some(fragment.to_spirv()?),
     })
+}
+
+/// Compiles one stage of `source` with `defines`.
+fn compile(
+    source: &ShaderSource,
+    stage: ShaderStage,
+    interface: &PipelineInterface,
+    defines: &Defines,
+) -> Result<Compiled, RenderError> {
+    compile_with_defines(&source.text, stage, interface, &source.name, defines)
 }
 
 /// A validated shader module that passed the interface check of its stage.
@@ -75,14 +103,29 @@ impl Compiled {
 /// Parses and validates GLSL 450 (Vulkan style), then checks it against `interface`.
 ///
 /// `name` labels the shader in error messages, normally its resource id.
+#[cfg(test)]
 fn compile_glsl(
     source: &str,
     stage: ShaderStage,
     interface: &PipelineInterface,
     name: &str,
 ) -> Result<Compiled, RenderError> {
+    compile_with_defines(source, stage, interface, name, &[])
+}
+
+/// [`compile_glsl`] with `#define`s.
+fn compile_with_defines(
+    source: &str,
+    stage: ShaderStage,
+    interface: &PipelineInterface,
+    name: &str,
+    defines: &Defines,
+) -> Result<Compiled, RenderError> {
+    refuse_extensions(source).map_err(|message| shader_error(name, &message))?;
+    let mut options = glsl::Options::from(stage);
+    options.defines.extend(defines.iter().cloned());
     let module = glsl::Frontend::default()
-        .parse(&glsl::Options::from(stage), source)
+        .parse(&options, source)
         .map_err(|errors| shader_error(name, &errors.emit_to_string(source)))?;
     // Validation catches mistakes the parser lets through, so a broken shader pack
     // fails here with a readable message instead of crashing the driver.
@@ -96,6 +139,22 @@ fn compile_glsl(
         info,
         name: name.to_owned(),
     })
+}
+
+/// Refuses a line starting with `#extension` (spaces after the `#` allowed), naming its line
+/// number: extensions would need device features the renderer does not enable, and naga's own
+/// errors about them are hard to read.
+fn refuse_extensions(source: &str) -> Result<(), String> {
+    for (index, line) in source.lines().enumerate() {
+        let directive = line.trim_start().strip_prefix('#').map(str::trim_start);
+        if directive.is_some_and(|directive| directive.starts_with("extension")) {
+            return Err(format!(
+                "line {}: `#extension` is not allowed, shaders use core GLSL 450 only",
+                index + 1
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Checks that the fragment stage only reads what the vertex stage writes.
@@ -148,6 +207,7 @@ mod tests {
     use super::*;
     use crate::interface::chunk::INTERFACE as CHUNK;
     use crate::interface::overlay::INTERFACE as OVERLAY;
+    use crate::interface::pack;
 
     /// First word of every SPIR-V module.
     const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -213,7 +273,7 @@ mod tests {
         let fragment = built_in(&format!("{name}.frag"));
         let shaders = load_pipeline_shaders(&vertex, &fragment, interface).unwrap();
         assert_is_spirv(&shaders.vertex);
-        assert_is_spirv(&shaders.fragment);
+        assert_is_spirv(shaders.fragment.as_deref().unwrap());
     }
 
     #[test]
@@ -224,7 +284,7 @@ mod tests {
         let shaders =
             load_pipeline_shaders(&built_in("chunk.vert"), &built_in("water.frag"), &CHUNK)
                 .unwrap();
-        assert_is_spirv(&shaders.fragment);
+        assert_is_spirv(shaders.fragment.as_deref().unwrap());
     }
 
     #[test]
@@ -1161,5 +1221,101 @@ void main() { broken }
             quads_seen > 98_304,
             "the checkerboard alone has 98,304 quads"
         );
+    }
+
+    /// A post fragment shader declaring the engine block with `members`.
+    fn post_with_frame(members: &str) -> String {
+        format!(
+            "#version 450
+            layout(set = 1, binding = 0, std140) uniform Engine {{ {members} }} frame;
+            layout(location = 0) in vec2 v_uv;
+            layout(location = 0) out vec4 out_color;
+            void main() {{ out_color = vec4(v_uv, 0.0, 1.0); }}"
+        )
+    }
+
+    #[test]
+    fn a_prefix_of_the_frame_block_is_accepted() {
+        let source = post_with_frame("mat4 a; mat4 b; mat4 c; vec4 camera;");
+        assert!(compiles_for(&source, ShaderStage::Fragment, &pack::POST));
+    }
+
+    #[test]
+    fn a_frame_block_larger_than_the_engine_s_is_rejected() {
+        let members = "mat4 a; mat4 b; mat4 c; vec4 d; vec4 e; vec4 f; vec4 g; vec4 h; vec4 i; \
+                       vec4 j; vec4 extra;";
+        let source = post_with_frame(members);
+        let text = compile_error_for(&source, ShaderStage::Fragment, &pack::POST);
+        assert!(text.contains("larger than the engine's Frame"), "{text}");
+    }
+
+    #[test]
+    fn a_frame_member_of_another_type_is_rejected() {
+        let source = post_with_frame("mat4 a; vec4 not_a_matrix;");
+        let text = compile_error_for(&source, ShaderStage::Fragment, &pack::POST);
+        assert!(text.contains("`mat4` at byte 64"), "{text}");
+    }
+
+    #[test]
+    fn an_unlisted_set_1_binding_is_rejected() {
+        // `previous` is a post input; the sky has no previous pass.
+        let source = "#version 450
+            layout(set = 1, binding = 2) uniform texture2D previous;
+            layout(set = 1, binding = 5) uniform sampler linear_clamp;
+            layout(location = 0) in vec2 v_uv;
+            layout(location = 0) out vec4 out_color;
+            void main() { out_color = texture(sampler2D(previous, linear_clamp), v_uv); }";
+        let text = compile_error_for(source, ShaderStage::Fragment, &pack::SCREEN);
+        assert!(text.contains("set 1, binding 2 does not exist"), "{text}");
+        assert!(compiles_for(source, ShaderStage::Fragment, &pack::POST));
+    }
+
+    #[test]
+    fn naga_accepts_a_comparison_sampler_on_a_texture2d() {
+        // Decision 0021's risk: shadows sample through `samplerShadow`, no manual compare.
+        let source = "#version 450
+            layout(set = 1, binding = 4) uniform texture2D shadow_map;
+            layout(set = 1, binding = 6) uniform samplerShadow shadow_compare;
+            layout(location = 0) in vec2 v_uv;
+            layout(location = 0) out vec4 out_color;
+            void main() {
+                float lit = texture(sampler2DShadow(shadow_map, shadow_compare), vec3(v_uv, 0.5));
+                out_color = vec4(lit);
+            }";
+        let fragment =
+            compile_glsl(source, ShaderStage::Fragment, &pack::SCREEN, "sky.frag").unwrap();
+        assert_is_spirv(&fragment.to_spirv().unwrap());
+    }
+
+    #[test]
+    fn an_extension_line_is_refused_with_its_line_number() {
+        let source =
+            "#version 450\n\n  #  extension GL_EXT_nonuniform_qualifier : require\nvoid main() {}";
+        let text = compile_error(source, ShaderStage::Fragment);
+        assert!(
+            text.contains("line 3: `#extension` is not allowed"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_second_fragment_output_is_rejected() {
+        let source = "#version 450
+            layout(location = 0) out vec4 out_color;
+            layout(location = 1) out vec4 out_extra;
+            void main() { out_color = vec4(1.0); out_extra = vec4(0.0); }";
+        let text = compile_error_for(source, ShaderStage::Fragment, &pack::POST);
+        assert!(text.contains("fragment output at location 1"), "{text}");
+    }
+
+    #[test]
+    fn defines_reach_the_shader() {
+        let source = "#version 450
+            layout(location = 0) out vec4 out_color;
+            void main() { out_color = vec4(STRENGTH); }";
+        let defines = [(String::from("STRENGTH"), String::from("0.5"))];
+        let stage = ShaderStage::Fragment;
+        assert!(compile_with_defines(source, stage, &pack::POST, "a.frag", &defines).is_ok());
+        assert!(compile_glsl(source, stage, &pack::POST, "a.frag").is_err());
     }
 }

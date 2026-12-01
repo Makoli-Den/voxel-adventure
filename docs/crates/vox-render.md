@@ -21,21 +21,24 @@ internals (object ownership, synchronisation, memory, texture upload) are on
 | Overlay | `&[OverlayRect]` | the game (HUD, menus, text as rectangles) |
 | Block textures | `TextureLayers { size, layer_count, pixels }` | the game, from resource packs |
 | Shaders | `ShaderSources` (GLSL text plus a name per stage) | the game, from resource packs |
+| Shader pack | `ShaderPack { id, effects, defines, shadow_resolution, shadow_distance }` (section 7) | the game, from a pack's `pack.json` and settings |
+| Sun | `Sun { direction, time_of_day }` | the game's day clock |
 
 - The renderer reads no files. The game resolves shaders and textures through its packs
   (`core:shaders/chunk.vert` and so on) and hands over text and pixels.
-- Dependencies: `ash`, `ash-window`, `naga` (`glsl-in`, `spv-out`), `raw-window-handle`,
-  `vox-world`. `glam` is a dev-dependency only.
+- Dependencies: `ash`, `ash-window`, `glam` (matrix inverse and the sun's shadow matrix),
+  `naga` (`glsl-in`, `spv-out`), `raw-window-handle`, `vox-world`.
 - `unsafe` is denied in the workspace and allowed only in `src/vulkan/`. Everything outside
   that folder is pure and unit tested without a GPU: `frustum.rs`, `face_culling.rs`,
   `tile_box.rs`, `view.rs`, `chunk_push.rs`, `draw_list.rs`, `pool_allocator.rs`,
-  `depth_mode.rs`, `texture.rs`, `mipmap.rs`, `overlay.rs`, `stats.rs`, `interface/`,
-  `shader/`.
+  `depth_mode.rs`, `texture.rs`, `mipmap.rs`, `overlay.rs`, `stats.rs`, `shader_pack.rs`,
+  `pack_plan.rs`, `frame_uniform.rs`, `interface/`, `shader/`.
 
 ## 2. The `Renderer` trait
 
 Created by `create_renderer(window: Arc<W>, width, height, &ShaderSources)`. It picks a GPU,
-compiles and checks all five shaders once, and returns `Box<dyn Renderer>`. Errors: Vulkan
+compiles and checks all five shaders once, and returns `Box<dyn Renderer>`. It starts without a
+shader pack. Errors: Vulkan
 missing, `RenderError::NoSuitableGpu` (no GPU presents to the window with the device extensions
 `VK_KHR_swapchain` and `VK_KHR_storage_buffer_storage_class`), `RenderError::Unsupported`, or
 `RenderError::Shader`
@@ -45,7 +48,7 @@ outlives the surface.
 | Method | Contract |
 |---|---|
 | `resize(width, height)` | Physical pixels. Only records the size; the swapchain is rebuilt on the next frame. A zero side pauses drawing. |
-| `render_frame()` | Draws and presents one frame (section 3). **Waits** on the fence of the frame slot it reuses, so the CPU is at most `FRAMES_IN_FLIGHT` (2) frames ahead. A swapchain rebuild waits for the device to go idle. Returns `Ok` without drawing while minimized, while the swapchain cannot be rebuilt, or when the image is out of date. **Any error is final: drop the renderer.** Dropping waits for the GPU and is always safe. |
+| `render_frame()` | Draws and presents one frame (section 3). **Waits** on the fence of the frame slot it reuses, so the CPU is at most `FRAMES_IN_FLIGHT` (2) frames ahead. A swapchain rebuild waits for the device to go idle. Returns `Ok` without drawing while minimized, while the swapchain cannot be rebuilt, or when the image is out of date. **Any error is final: drop the renderer.** A lost GPU is `RenderError::DeviceLost`, so the game can reset the shader pack before it exits. Dropping waits for the GPU and is always safe. |
 | `device_name()` | The GPU name, or `"unknown GPU"` if the driver reports invalid text. |
 | `set_tile_mesh(tile, &quads, face_quads, water_quads)` | Adds or replaces the mesh of a chunk (`TilePos::chunk(pos)`, level 0) or a level-of-detail tile, given as packed 8-byte quads (`ChunkQuad`) grouped by face in `Face::ALL` order, `face_quads[i]` of each, then `water_quads` water quads (decision 0020; the game passes 0 until the mesher writes them). Cells count **cells** of the tile, `0..=32` per axis at the corners; a cell is `vox_world::cell_extent(level)` blocks per axis (the axes may differ). No quads removes the entry. Copies the quads on the calling thread into a free range of the mesh pool (section 4); the replaced range returns to the pool a few frames later. Waits for the GPU only when the pool is full (then it waits for idle, returns every retired range and tries once more). Errors: `RenderError::InvalidMesh` (`face_quads` plus `water_quads` not adding up to the quads, more than `MAX_MESH_QUADS` = 98,304 quads), `RenderError::OutOfMeshMemory` (no free range even after the wait, or a new tile beyond `MAX_MESHES` = 8,192), or a backend error from the wait. **On error the previous mesh is kept.** |
 | `remove_tile_mesh(tile)` | Removes the mesh if there is one and retires its pool range. Never waits, no driver call. |
@@ -54,6 +57,8 @@ outlives the surface.
 | `depth_mode()` | `DepthMode::Reversed` or `DepthMode::Standard`, fixed for the renderer's life. The game builds its projection to match and keeps its horizon within `DepthMode::max_horizon()`. |
 | `set_overlay(&[OverlayRect])` | Replaces the overlay. Window pixels from the top-left, drawn in slice order, blended by alpha, re-mapped every frame to the current size. Rectangles with width or height `<= 0` are skipped; an empty slice (or nothing with area) removes the overlay. Never waits. Errors: `RenderError::InvalidOverlay` (a non-finite coordinate or size, more than `u32::MAX / 6` rectangles, out of memory) or a backend error. **The previous overlay is kept on error.** |
 | `set_block_textures(&TextureLayers)` | Replaces the texture array. RGBA8, square power-of-two layers, base level only; the renderer builds the mips. **Waits for the GPU twice**: for its own upload fence, then for device idle before the swap. Meant for startup and pack reloads. Errors: `RenderError::InvalidTextures` (size not a power of two or above `TextureLayers::MAX_SIZE` = 256, layers 0 or above `TextureLayers::MAX_LAYERS` = 256 or the device limit, wrong pixel length, mip chain out of memory) before any GPU allocation; or a backend error. **The previous textures stay bound on error.** Until first called, a 2x2 magenta and black checker (`MISSING_SIZE`) is bound. |
+| `set_shader_pack(Option<&ShaderPack>)` | Makes the pack active (`None`: the built-in frame). Compiles and checks every stage first (section 7); an effect that cannot run is skipped and returned as a `SkippedEffect { effect, reason }`, its stages keep the built-in shaders. Then **waits for device idle**, drops the old pack's objects and builds the new ones; rebuilds the swapchain if the depth image must start or stop being sampleable. With no effect left nothing is allocated. Errors: a backend error from the wait (nothing changed) or from creating the pack's objects (no pack is active then, the built-in frame keeps working). |
+| `set_sun(Sun)` | Stores the sun for `Frame::sun` and the shadow pass. `direction` is normalized, a zero or non-finite one counts as straight up; default `Sun::NOON` (`[0, 1, 0]`, 0.5). Cheap. |
 | `stats()` | A copy of `RenderStats` (section 5). Cheap. |
 
 Coordinates and units in one place: quad cells in cells; tile origins and camera position
@@ -64,17 +69,19 @@ in blocks; overlay in window pixels; fog in blocks from the camera; texture size
 `VulkanRenderer::render_frame` in `src/vulkan/renderer.rs`:
 
 1. Return if the window size is zero. If `needs_recreate`, rebuild the swapchain (device wait
-   idle, free all retired buffers, recreate the per-image semaphores); return if the surface
-   has no area yet.
+   idle, free all retired buffers, recreate the per-image semaphores and the pack's screen
+   targets); return if the surface has no area yet.
 2. Take the current slot (`submitted % FRAMES_IN_FLIGHT`) and wait on its fence
    (`NO_TIMEOUT`).
 3. Read the GPU time of the frame that last used this slot, if it was measured.
 4. Free retired overlay buffers and return retired mesh pool ranges that no unfinished frame
    can read (`retired::completed_after_wait`), once per frame however many meshes changed.
 5. Acquire a swapchain image. `ERROR_OUT_OF_DATE_KHR` sets `needs_recreate` and returns `Ok`.
-6. `build_draws` (below) fills the `DrawList`, `DrawBuffers::write` copies its entries and
-   commands into the slot's draw buffer, then `record_frame`. The time from culling to the end
-   of the command buffer is `RenderStats::cpu_record_time`.
+6. With a pack: the sun's matrix (if a shadow stage runs) and the `Frame` block are computed
+   and written into the slot's `Frame` buffer (section 7). `build_draws` (below) fills the
+   `DrawList`, `DrawBuffers::write` copies its entries and commands into the slot's draw buffer,
+   then `record_frame`. The time from the sun's matrix to the end of the command buffer is
+   `RenderStats::cpu_record_time`.
 7. Submit: reset the fence right before `vkQueueSubmit`, wait on `image_available` at
    `COLOR_ATTACHMENT_OUTPUT`, signal the image's `render_finished` semaphore.
 8. `Frames::advance` (frame counter +1, slot flagged as measured).
@@ -99,35 +106,53 @@ the water draws are sorted):
   of its box centre (`Placement::distance_squared`). After the loop `DrawList::append_water`
   sorts them far to near (in place, `sort_unstable_by` with `total_cmp`) and lists them after
   every opaque draw. Within a mesh there is no sorting.
+- **Shadow draws** (only while a pack's shadow stage runs, decision 0021, point 6): after the
+  water, one draw of all opaque quads of every chunk (level 0; tiles cast no shadows) whose box
+  the sun's frustum may see (`Frustum::may_see_box` with the sun's matrix). They share
+  `MAX_DRAWS`; once the list is full further draws are dropped.
 - Each range becomes one `DrawCommand` (`indexCount` = 6 per quad, `firstIndex` 0,
   `vertexOffset` = 4 x the range's first quad in the pool, `instanceCount` 1, `firstInstance` =
   the draw's number) and one 32-byte entry: an `origin` `vec4` (relative to the camera, `w` 0)
   and a `cell` `vec4` (the cell size per axis in blocks, `w` 0).
 
-`record_frame`:
+`record_frame`, the fixed pass order of decision 0021 (the steps a pack adds are marked):
 
 1. Begin the command buffer; if the slot has a query pool, reset it and write the start
    timestamp (`TOP_OF_PIPE`).
-2. Begin the render pass: clear colour to the fog colour with alpha 1 (`Fog::color_values`), depth to
+2. *Pack with a shadow stage:* the shadow pass (`record_shadow_pass`): clear the shadow map to
+   1.0, viewport and scissor of the map's side, the shadow commands with the shadow pipeline
+   (`record_meshes`). Then the shadow-end timestamp, written whether or not the pass ran, as
+   every pass timestamp below.
+3. Begin the main render pass, into the swapchain image, or into the scene image when the
+   pack has post passes: clear colour to the fog colour with alpha 1 (`Fog::color_values`), depth to
    `DepthMode::far_depth()` (1.0 standard, 0.0 reversed). Set the dynamic viewport (depth
    `0..MAX_DEPTH`) and scissor to the full image.
-3. If there are opaque commands (`record_meshes`): bind the chunk pipeline, the slot's
-   descriptor set at `RESOURCE_SET` (0), the shared index buffer (`UINT32`), push the whole
+4. If there are opaque commands (`record_meshes`): bind the chunk pipeline (the pack's if it
+   replaces it), the slot's chunk set at `RESOURCE_SET` (0) and for a pack pipeline set 1
+   right after it, the shared index buffer (`UINT32`), push the whole
    96-byte block (`frame_bytes`), then draw by the device's `DrawPath`:
    - `MultiDrawIndirect` (the device has `multiDrawIndirect` and
      `drawIndirectFirstInstance`): **one** `vkCmdDrawIndexedIndirect` over the opaque commands
      in the slot's draw buffer (stride `DRAW_COMMAND_BYTES` = 20).
    - `DirectLoop` (either feature missing): one `vkCmdDrawIndexed` per command with the same
      values; direct draws honour `firstInstance` without any feature.
-4. If the slot has a query pool, write the chunk-pass end timestamp (`BOTTOM_OF_PIPE`, inside
-   the pass).
-5. If there are water commands, `record_meshes` again with the water pipeline: the same binds
-   and push, then one indirect call from the first water command on (or a direct loop). Write
-   the water-pass end timestamp.
-6. Overlay, if any: bind the overlay pipeline, push the image size (8 bytes,
-   `window_size_bytes`), one non-indexed draw of all rectangles.
-7. End the pass (it moves the image to the present layout), write the end timestamp
-   (`BOTTOM_OF_PIPE`), end the command buffer.
+5. Write the chunk-pass end timestamp (`BOTTOM_OF_PIPE`, inside the pass).
+6. If there are water commands, `record_meshes` again with the water pipeline (the pack's if it
+   replaces it): the same binds and push, then one indirect call from the first water command
+   on (or a direct loop). Write the water-pass end timestamp.
+7. *Pack with a sky:* bind the sky pipeline and set 1, draw the fullscreen triangle (3
+   vertices). Sky-end timestamp.
+8. *Pack with additive quads:* bind the additive pipeline and set 1, draw 6 vertices times
+   `additive_instances` instances without buffers. Additive-end timestamp.
+9. Without post passes: the post-end timestamp, the overlay if any (bind the overlay pipeline,
+   push the image size, 8 bytes, `window_size_bytes`, one non-indexed draw of all rectangles),
+   end the pass (it moves the image to the present layout).
+   *With post passes:* end the main pass (scene image and depth to the shader-read layouts),
+   then per post pass a colour-only render pass into the next ping-pong image (the last one
+   into the swapchain image): bind its pipeline and its set 1, draw the fullscreen triangle. In
+   the last one, after the draw, the post-end timestamp and the overlay (an overlay pipeline
+   built for the post pass).
+10. Write the end timestamp (`BOTTOM_OF_PIPE`), end the command buffer.
 
 **Water pipeline** (`Pipeline::water`): `chunk.vert` with `water.frag`, the chunk pipeline's
 interface, set layout and push block; depth test with the mode's compare but **no depth
@@ -186,7 +211,7 @@ The frustum extraction works unchanged for both.
 **Per-frame resources and synchronisation** (details in the Vulkan page):
 - `FRAMES_IN_FLIGHT` = 2 slots, each with a command buffer, an `image_available` semaphore,
   an `in_flight` fence (created signaled) and, if the queue writes timestamps, a query pool
-  of `TIMESTAMPS_PER_FRAME` (4) queries. One `render_finished` semaphore per swapchain image.
+  of `TIMESTAMPS_PER_FRAME` (8) queries. One `render_finished` semaphore per swapchain image.
 - **Retirement:** a replaced or removed mesh's pool range goes to the pool's
   `Retired<PoolRange>`, a replaced overlay buffer to `Retired<Buffer>`, each stamped with the
   number of frames submitted so far, and is released once that many frames are proven
@@ -275,22 +300,28 @@ The swapchain prefers `B8G8R8A8_UNORM`: shaders work in gamma space.
 | `triangles` | sum of index counts / 3 over the draw commands (saturating `u64`) |
 | `triangles_per_level` | the same split by tile level, `[u64; LOD_LEVEL_COUNT]` (8 entries, 0 = chunks) |
 | `gpu_time` | `Option<Duration>` between the start and end timestamps of the newest finished, read frame |
-| `gpu_chunk_time` | the part of that frame up to the end of the last opaque mesh draw: clear, image wait, chunk and tile draws |
+| `gpu_shadow_time` | the part of that frame up to the end of the pack's shadow pass (about 0 without one) |
+| `gpu_chunk_time` | from there to the end of the last opaque mesh draw: clear, image wait, chunk and tile draws |
 | `gpu_water_time` | from there to the end of the last water draw: the water pass |
-| `gpu_overlay_time` | the rest: the overlay draw and the end of the render pass; the three parts add up to `gpu_time` |
+| `gpu_sky_time`, `gpu_additive_time` | the pack's sky and additive quads (about 0 without) |
+| `gpu_post_time` | the pack's post passes, with the end of the main pass when there are any (about 0 without) |
+| `gpu_overlay_time` | the rest: the overlay draw and the end of the last render pass; the seven parts add up to `gpu_time` |
 | `cpu_record_time` | CPU time of that frame from culling to the end of the command buffer (`build_draws`, writing the draw buffer, `record_frame`) |
 
 Limits:
 - Counts keep their previous values for calls that record nothing (minimized, rebuild,
   out-of-date image).
-- The four GPU fields come from the same frame and are all `Some` or all `None`.
+- The eight GPU fields come from the same frame and are all `Some` or all `None`.
 - `gpu_time` lags the counts by about `FRAMES_IN_FLIGHT` frames, is `None` until the first
   read and forever on a queue without timestamps, and repeats the last value if a read fails.
 - `gpu_time` is an **upper bound**: the start timestamp is at `TOP_OF_PIPE` while colour
   output waits for the swapchain image, and frames can overlap when the GPU is the bottleneck.
   It includes the overlay and excludes presentation. The same holds for `gpu_chunk_time`,
-  which carries the image wait; `gpu_water_time` and `gpu_overlay_time` start after the
-  opaque draws and have none.
+  which carries the image wait; with post passes the main pass writes the scene image and the
+  wait moves to `gpu_post_time` (the last post pass writes the window). The other parts have
+  none.
+- The counts cover the camera's draws only: shadow draws add no meshes, draw calls or
+  triangles.
 
 ## 6. Performance
 
@@ -301,7 +332,8 @@ Limits:
   more draws, and `work` still fell. Since decision 0018 a frame is one indirect call on the
   development GPU. Overdraw has not been measured.
 - Texture sampling, mipmaps and fog: no measurable GPU cost on the development machine.
-- `// HOT PATH:` spots: `build_draws`, `record_frame`, `record_meshes`, `record_overlay`,
+- `// HOT PATH:` spots: `build_draws`, `push_shadow_draws`, `record_frame`, `record_meshes`,
+  `record_screen_draw`, `record_overlay`, `frame_uniform::frame_bytes`, `FrameSets::write_frame`,
   `DrawList::push`, `push_water`, `append_water`, `Placement::distance_squared`, `write_commands`, `write_entries`, `DrawBuffers::write`,
   `Frustum::may_see_box`, `visible_ranges`, `placement`, `tile_box`, `CameraView::relative`,
   `frame_bytes`, `window_size_bytes`, `RenderStats::count_mesh` and `count_draw`,
@@ -318,7 +350,114 @@ Limits:
   [frame budget on the route](../benchmarks.md#frame-budget-on-the-benchmark-route-2026-12-01-roadmap-phase-0),
   [draw model](../benchmarks.md#draw-model-mesh-pool-and-indirect-draws-2026-12-01-steps-3d-and-3e-of-decision-0018).
 
-## 7. Decisions
+## 7. Shader packs
+
+Decision 0021. The renderer knows passes and stages, never effects. `src/shader_pack.rs` holds
+the public plain data, `src/pack_plan.rs` decides what runs (pure, tested), `src/interface/pack.rs`
+the stage interfaces, set 1 and `Frame`, `src/frame_uniform.rs` the `Frame` bytes and the sun's
+matrix, `src/vulkan/pack.rs` the GPU objects.
+
+**Public API.** `ShaderPack { id, effects, defines, shadow_resolution, shadow_distance }`;
+`Effect { id, needs: Vec<Need>, stages: EffectStages }`; `EffectStages` has an
+`Option<ShaderSource>` per stage (`shadow_vertex`, `shadow_fragment`, `chunk_vertex`,
+`chunk_fragment`, `water_vertex`, `water_fragment`, `sky`, `additive_vertex`,
+`additive_fragment`, `post`) and `additive_instances`; `Need::SceneDepth`;
+`SkippedEffect { effect, reason }` (`Display`: "effect `x` skipped: reason"); `Sun`;
+`SHADER_API_VERSION` = (1, 0); `SHADOW_RESOLUTION_RANGE` = 512..=4096 (a power of two),
+`SHADOW_DISTANCE_RANGE` = 32..=512 blocks. `defines` become naga `#define`s in every stage of the
+pack (built-in shaders compiled for the pack get them too). `RenderError::DeviceLost`
+(Vulkan's `ERROR_DEVICE_LOST`, for example a pack shader that hangs the GPU) lets the game reset
+the pack setting before it exits.
+
+**Planning** (`pack_plan::plan`, effects in order; an effect is skipped whole, the plan stays
+as before it):
+
+| Skipped when | Reason text says |
+|---|---|
+| a need is missing (`SceneDepth`: the depth format has no `SAMPLED_IMAGE`) | `needs scene_depth, ...` |
+| a replacing stage (`shadow`, `chunk_vertex`, `chunk_fragment`, `water_vertex`, `water_fragment`, `sky`, `additive`) is filled by an earlier effect | the stage and that effect |
+| a post pass on a window format without colour attachment, sampling and linear filtering | `cannot be sampled` |
+| additive quads on a format that cannot blend, `additive_instances` outside 1..=4096, only one of the two additive shaders | the cause |
+| a shadow stage with `shadow_resolution` or `shadow_distance` out of range, a shadow fragment without vertex | the value |
+| more than `MAX_POST_PASSES` = 8 post passes | the count |
+| a shader fails to compile, check or link | the `RenderError::Shader` text |
+
+The chunk pipeline of a pack is its `chunk_vertex` (or the current one) with its `chunk_fragment`
+(or the current one), checked and linked together, so two effects may fill the two halves. The
+water's built-in vertex shader is `chunk_vertex` of the built-in sources. A plan without any
+effect allocates nothing.
+
+**Stages and interfaces** (`interface/pack.rs`; no vertex inputs anywhere):
+
+| Stage | Interface | Push constants | Pipeline |
+|---|---|---|---|
+| shadow | `SHADOW`: chunk set 0 + `Frame` | chunk block (96 bytes) | depth-only pass, `D16_UNORM`, no culling, `LESS` with write, cleared to 1 |
+| chunk, water | `MESH`: chunk set 0 + `Frame`, `shadow_map`, both samplers | chunk block | as the built-in chunk and water pipelines, layout with set 1 |
+| sky | `SCREEN`: `Frame`, `shadow_map`, both samplers, block textures and sampler | none | engine fullscreen triangle at the far depth, `GREATER_OR_EQUAL` (reversed) or `LESS_OR_EQUAL`, no depth write, opaque |
+| additive | `SCREEN` | none | 6 vertices per instance, no buffers, depth tested without write, no culling, `ONE + ONE` colour, alpha kept |
+| post | `POST`, or `POST_WITH_DEPTH` for an effect with `SceneDepth` | none | engine fullscreen triangle, colour-only pass, opaque |
+
+Set 1 (the same layout for every pack pipeline, `FRAME_SET` = 1, bound right after the chunk
+set):
+
+| Binding | GLSL | Content |
+|---|---|---|
+| 0 | `uniform Frame` (std140) | `Frame`, below; one buffer per frame slot |
+| 1 | `texture2D` | `scene_color` (post) |
+| 2 | `texture2D` | `previous`: the scene for the first post pass, else the last post output |
+| 3 | `texture2D` | `scene_depth` (post with the need; read-only depth layout) |
+| 4 | `texture2D` | `shadow_map`: 0 at the sun, 1 away; a 1x1 map at 1.0 ("all lit") without a shadow stage |
+| 5 | `sampler` | `linear_clamp`: linear, clamp to edge, no mips |
+| 6 | `samplerShadow` | `shadow_compare`: `LESS_OR_EQUAL` (1.0 = lit), white border (outside the map is lit), `LINEAR` where `D16_UNORM` filters linearly, else `NEAREST` |
+| 7, 8 | `texture2DArray`, `sampler` | the block textures and their sampler |
+
+Read depth images (`shadow_map`, `scene_depth`) with `texelFetch` or through `shadow_compare`:
+linear filtering of depth formats is not guaranteed. naga makes `shadow_map` a depth image once
+a shader samples it through `sampler2DShadow(...)`; that shader can then not also read it
+through `sampler2D`.
+
+`Frame` (304 bytes, written once per frame while a pack is active; a shader may declare a
+prefix, names free; the chunk push block is also called `Frame` in the built-in shaders, so a
+pack names its uniform block differently):
+
+| Byte | Member | Content |
+|---|---|---|
+| 0 | `mat4` | the camera's view-projection without translation |
+| 64 | `mat4` | its inverse (zero if it has none) |
+| 128 | `mat4` | the sun's matrix (identity without a shadow stage) |
+| 192 | `vec4` | camera position in blocks, each axis wrapped to `0..CAMERA_WRAP` (4096) |
+| 208 | `vec4` | unit direction to the sun, `w` time of day |
+| 224 | `vec4` | `w, h, 1/w, 1/h` of the window |
+| 240, 256 | `vec4`, `vec4` | the chunk push block's fog and fog colour |
+| 272 | `vec4` | `x` seconds since start wrapped at `TIME_WRAP` (3600), `y` the last frame time |
+| 288 | `vec4` | `x` the near plane in blocks (read back from the camera matrix), `y` 1 for reversed Z |
+
+The engine's fullscreen vertex shader (`FULLSCREEN_VERTEX`, `engine:shaders/fullscreen.vert`)
+writes `location 0 vec2 v_uv`, 0..1 from the top-left; sky and post fragment shaders read it.
+
+**The sun's matrix** (`frame_uniform::light_view_projection`): an orthographic view along the
+sun, `shadow_distance` blocks wide, centred on the camera, covering `shadow_distance` blocks
+towards and away from the sun. The centre is snapped to whole texels in `f64` from the world
+position, so a fixed world point keeps its texel while the camera moves (pinned by a test). It
+maps camera-relative positions, like the camera's matrix.
+
+**Check extensions** (decision 0021, point 4, `shader/check.rs` and `shader/mod.rs`): only
+listed bindings; `Frame` no larger than the engine's and a prefix of it; fragment outputs only
+colour location 0 and `gl_FragDepth` (no storage images can pass, since no interface lists
+one); storage buffers read-only as before; a line starting with `#extension` is refused with its
+number. Loop bounds are not checked.
+
+**Targets.** All shared by both frames in flight (decision 0021, *decided in 6b*): the depth
+image (made sampleable only while a post pass reads it), the scene image and up to two
+ping-pong images (the window's format, `COLOR_ATTACHMENT | SAMPLED`, rebuilt with the
+swapchain), the shadow map. Without post passes nothing screen-sized is allocated.
+
+**Test pack.** `crates/vox-render/test-pack/shaders/` holds small shaders for every stage kind,
+used only by tests and quiet window checks: `shadow.vert`, `lit.frag` and `lit_water.frag`
+(shadowed by `SHADOW_DARKNESS`, a define), `sky.frag`, `sparks.vert`/`.frag` (64 additive
+glows on a world grid), `grayscale.frag` (post) and `depth_tint.frag` (post with `SceneDepth`).
+
+## 8. Decisions
 
 | Decision | Reason | ADR |
 |---|---|---|
@@ -334,9 +473,10 @@ Limits:
 | Camera-relative drawing, fog, per-direction culling, tile meshes with cell size, reversed Z on `D32_SFLOAT` | precision and a far horizon at low cost | [0015](../decisions/0015-deep-world-and-far-horizon.md) |
 | Fog as a light haze by distance plus a narrow edge fade | near terrain clear at every horizon, no visible edge | [0019](../decisions/0019-far-horizon.md) |
 | Water quads after the opaque ones in the same pool range, one water draw per mesh sorted far to near, a blended pass without depth write, alpha from a per-quad depth | visible water depth for a one-layer surface at the cost of one sort per frame | [0020](../decisions/0020-transparent-water.md) |
+| Shader packs as fixed stages (shadow, chunk, water, sky, additive, up to 8 post), engine inputs in set 1, effects skipped on a missing need or a failing shader, shared targets | effects without effect code in the core; no pack, no cost | [0021](../decisions/0021-shader-pack-api.md) |
 | Per-draw entry of origin plus a cell size per axis (32 bytes) | flat far cells without a world rule in every shader pack | [0019](../decisions/0019-far-horizon.md) |
 
-## 8. Limits and known gaps
+## 9. Limits and known gaps
 
 - **The mesh pool is fixed** at 128 MiB, host-visible (read over the bus on discrete GPUs),
   never grown or defragmented. A full pool first waits for the GPU and returns retired ranges,
@@ -351,7 +491,12 @@ Limits:
   shadows**: a fixed brightness per face (`FACE_SHADE`).
 - No occlusion culling, no front-to-back order of the opaque draws; culling and the draw
   commands are built on the CPU every frame.
-- Shaders compile only in `create_renderer`; there is no shader reload.
+- Built-in shaders compile only in `create_renderer`; a shader pack compiles in
+  `set_shader_pack` (device idle).
+- Shadow draws share `MAX_DRAWS` with the camera's; a full list drops them silently. Far tiles
+  cast no shadows; casters more than `shadow_distance` blocks towards the sun are clipped.
+- A window resize with an active pack rebuilds its targets; this path has no automated or
+  window test yet.
 - The surface format is chosen once; if the surface stops offering it, the rebuild fails
   with `RenderError::Unsupported`.
 - **Validation layer:** enabled only in debug builds and only if
@@ -359,14 +504,17 @@ Limits:
   tests only; no test creates a Vulkan device.
 - Errors from `render_frame` are not recoverable.
 
-## 9. How to test
+## 10. How to test
 
 - `cargo test -p vox-render`: all unit tests and doc tests. None needs a GPU; they cover
   push layouts, culling, depth mode, shader checks against the real files in
   `assets/core/shaders/` (including the quad unpack against the old vertices and a Rust copy of
   `water.frag`'s depth-to-alpha rule), draw commands and the index pattern, the far-to-near
   water order, the water quad counts, the draw path choice, mip chains, overlay bytes, retirement, timestamp math
-  and the pool allocator (100,000 random operations against a reference model).
+  and the pool allocator (100,000 random operations against a reference model). Shader packs:
+  `pack_plan.rs` plans the test pack (every stage, no skip) and each skip reason; the shader
+  tests pin the check extensions and naga's `samplerShadow`; `frame_uniform.rs` pins the
+  `Frame` values, the near plane and the shadow map's texel snapping.
 - `cargo clippy -p vox-render -- -D warnings` and `cargo fmt` before every commit.
 - Ignored timing test, CPU cost per mesh of the frustum test plus per-direction culling
   (`face_culling.rs`, module `timing`):

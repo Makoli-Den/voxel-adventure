@@ -151,7 +151,7 @@ pub(crate) const VEC4_FLOATS: u32 = 4;
 pub(crate) const VEC4_SIZE: u32 = VEC4_FLOATS * F32_SIZE;
 
 /// Bytes of a `mat4`: one `vec4` per column, one column per homogeneous coordinate.
-const MAT4_SIZE: u32 = VEC4_FLOATS * VEC4_SIZE;
+pub(crate) const MAT4_SIZE: u32 = VEC4_FLOATS * VEC4_SIZE;
 
 /// Byte offset of the fog distances inside the push constants, right after the matrix.
 pub(crate) const FOG_OFFSET: u32 = MAT4_SIZE;
@@ -179,30 +179,30 @@ pub(crate) const QUADS_BINDING: u32 = 2;
 pub(crate) const DRAWS_BINDING: u32 = 3;
 
 /// Every descriptor resource, matching the table in the module docs.
-const RESOURCES: [ResourceBinding; 4] = [
+pub(crate) const RESOURCES: [ResourceBinding; 4] = [
     ResourceBinding {
         set: RESOURCE_SET,
         binding: BLOCK_TEXTURES_BINDING,
         kind: ResourceKind::SampledImage2DArray,
-        stage: Stage::Fragment,
+        stages: &[Stage::Fragment],
     },
     ResourceBinding {
         set: RESOURCE_SET,
         binding: BLOCK_SAMPLER_BINDING,
         kind: ResourceKind::Sampler,
-        stage: Stage::Fragment,
+        stages: &[Stage::Fragment],
     },
     ResourceBinding {
         set: RESOURCE_SET,
         binding: QUADS_BINDING,
         kind: ResourceKind::StorageBuffer,
-        stage: Stage::Vertex,
+        stages: &[Stage::Vertex],
     },
     ResourceBinding {
         set: RESOURCE_SET,
         binding: DRAWS_BINDING,
         kind: ResourceKind::StorageBuffer,
-        stage: Stage::Vertex,
+        stages: &[Stage::Vertex],
     },
 ];
 
@@ -249,12 +249,16 @@ mod tests {
         assert_eq!(image.kind, ResourceKind::SampledImage2DArray);
         assert_eq!((sampler.set, sampler.binding), (0, 1));
         assert_eq!(sampler.kind, ResourceKind::Sampler);
-        assert!([image, sampler].iter().all(|r| r.stage == Stage::Fragment));
+        assert!(
+            [image, sampler]
+                .iter()
+                .all(|r| r.stages == [Stage::Fragment])
+        );
         assert_eq!((quads.set, quads.binding), (0, 2));
         assert_eq!((draws.set, draws.binding), (0, 3));
         for buffer in [quads, draws] {
             assert_eq!(buffer.kind, ResourceKind::StorageBuffer);
-            assert_eq!(buffer.stage, Stage::Vertex);
+            assert_eq!(buffer.stages, [Stage::Vertex]);
         }
     }
 }

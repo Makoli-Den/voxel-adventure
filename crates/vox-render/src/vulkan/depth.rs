@@ -18,6 +18,20 @@ const DEPTH_CANDIDATES: [vk::Format; 3] = [
     vk::Format::D24_UNORM_S8_UINT,
 ];
 
+/// Whether depth images of `format` can be sampled: the `scene_depth` need of shader packs
+/// (decision 0021, point 5).
+pub fn can_sample(context: &Context, gpu: &Gpu, format: vk::Format) -> bool {
+    // SAFETY: the physical device was enumerated from this live instance.
+    let properties = unsafe {
+        context
+            .instance()
+            .get_physical_device_format_properties(gpu.physical(), format)
+    };
+    properties
+        .optimal_tiling_features
+        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+}
+
 /// Chooses the depth format for this GPU and the depth mapping that goes with it. Called once
 /// at startup.
 pub fn depth_setup(context: &Context, gpu: &Gpu) -> Result<(vk::Format, DepthMode), RenderError> {
@@ -69,11 +83,21 @@ pub struct DepthImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+    /// A view of the depth aspect alone for sampling (a combined depth-stencil view cannot be
+    /// sampled); null unless the image was made to be sampled.
+    sample_view: vk::ImageView,
 }
 
 impl DepthImage {
-    /// Creates a depth image of `format` and `extent` in device-local memory.
-    pub fn new(gpu: &Gpu, format: vk::Format, extent: vk::Extent2D) -> Result<Self, RenderError> {
+    /// Creates a depth image of `format` and `extent` in device-local memory. If `sampled`, it
+    /// can also be sampled in post passes; the caller checked that the format allows it
+    /// ([`can_sample`]).
+    pub fn new(
+        gpu: &Gpu,
+        format: vk::Format,
+        extent: vk::Extent2D,
+        sampled: bool,
+    ) -> Result<Self, RenderError> {
         let device = gpu.device();
         // Start with null handles: if a later call fails, `Drop` destroys whatever
         // was created so far (destroying or freeing a null handle is a no-op).
@@ -82,10 +106,12 @@ impl DepthImage {
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),
+            sample_view: vk::ImageView::null(),
         };
-        let info = image_info(format, extent);
+        let info = image_info(format, extent, sampled);
         // SAFETY: the device is alive, `info` outlives the call, and the format supports
-        // depth attachments with optimal tiling (checked by `depth_setup`).
+        // depth attachments with optimal tiling (checked by `depth_setup`), and sampling if
+        // asked (checked by the caller).
         depth.image = unsafe { device.create_image(&info, None)? };
         // SAFETY: the image was just created from this device.
         let requirements = unsafe { device.get_image_memory_requirements(depth.image) };
@@ -97,25 +123,43 @@ impl DepthImage {
         )?;
         // SAFETY: the memory was allocated for this image's requirements and is unbound.
         unsafe { device.bind_image_memory(depth.image, depth.memory, 0)? };
+        depth.view = depth.create_view(format, aspect_mask(format))?;
+        if sampled {
+            depth.sample_view = depth.create_view(format, vk::ImageAspectFlags::DEPTH)?;
+        }
+        Ok(depth)
+    }
+
+    /// Creates a view of the image covering `aspect`.
+    fn create_view(
+        &self,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<vk::ImageView, RenderError> {
         let view_info = vk::ImageViewCreateInfo::default()
-            .image(depth.image)
+            .image(self.image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(format)
             .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: aspect_mask(format),
+                aspect_mask: aspect,
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
                 layer_count: 1,
             });
-        // SAFETY: the image is alive, bound to memory and was created with `format`.
-        depth.view = unsafe { device.create_image_view(&view_info, None)? };
-        Ok(depth)
+        // SAFETY: the image is alive, bound to memory and was created with `format`, which has
+        // the aspect.
+        Ok(unsafe { self.device.create_image_view(&view_info, None)? })
     }
 
     /// The view used as the framebuffer's depth attachment.
     pub fn view(&self) -> vk::ImageView {
         self.view
+    }
+
+    /// The depth-only view for sampling, or `None` if the image cannot be sampled.
+    pub fn sample_view(&self) -> Option<vk::ImageView> {
+        (self.sample_view != vk::ImageView::null()).then_some(self.sample_view)
     }
 }
 
@@ -125,6 +169,7 @@ impl Drop for DepthImage {
         // its framebuffers (which point at the view) are destroyed first. The view goes
         // before the image, the image before its memory. Null handles are ignored.
         unsafe {
+            self.device.destroy_image_view(self.sample_view, None);
             self.device.destroy_image_view(self.view, None);
             self.device.destroy_image(self.image, None);
             self.device.free_memory(self.memory, None);
@@ -132,8 +177,16 @@ impl Drop for DepthImage {
     }
 }
 
-/// A single-sample 2D depth attachment that is never read after the frame.
-fn image_info(format: vk::Format, extent: vk::Extent2D) -> vk::ImageCreateInfo<'static> {
+/// A single-sample 2D depth attachment, also sampled by post passes if `sampled`.
+fn image_info(
+    format: vk::Format,
+    extent: vk::Extent2D,
+    sampled: bool,
+) -> vk::ImageCreateInfo<'static> {
+    let mut usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    if sampled {
+        usage |= vk::ImageUsageFlags::SAMPLED;
+    }
     vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
         .format(format)
@@ -146,7 +199,7 @@ fn image_info(format: vk::Format, extent: vk::Extent2D) -> vk::ImageCreateInfo<'
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
         .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+        .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED)
 }

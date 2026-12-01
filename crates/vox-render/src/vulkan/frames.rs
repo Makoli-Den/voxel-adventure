@@ -19,8 +19,8 @@ pub struct FrameSlot {
     pub image_available: vk::Semaphore,
     /// Signaled when the GPU finished this frame; lets the CPU reuse the slot.
     pub in_flight: vk::Fence,
-    /// The frame's timestamps (start, chunk-pass end, end); `None` if the queue cannot
-    /// write them.
+    /// The frame's timestamps (start, one per pass, end); `None` if the queue cannot write
+    /// them.
     pub timestamps: Option<vk::QueryPool>,
 }
 

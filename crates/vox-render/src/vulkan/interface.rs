@@ -6,7 +6,7 @@
 
 use ash::vk;
 
-use crate::interface::{AttributeFormat, PipelineInterface, ResourceKind, Stage};
+use crate::interface::{AttributeFormat, PipelineInterface, ResourceBinding, ResourceKind, Stage};
 
 /// The vertex buffer binding: one tightly packed vertex after another. None for a pipeline
 /// without attributes, which pulls its data from storage buffers instead.
@@ -37,9 +37,13 @@ pub fn vertex_attributes(
         .collect()
 }
 
-/// The pipeline layout's only push-constant range, at offset 0.
-pub fn push_constant_ranges(interface: &PipelineInterface) -> [vk::PushConstantRange; 1] {
-    [vk::PushConstantRange {
+/// The pipeline layout's only push-constant range, at offset 0; none for a pipeline without
+/// push constants (size 0).
+pub fn push_constant_ranges(interface: &PipelineInterface) -> Vec<vk::PushConstantRange> {
+    if interface.push_constants.size == 0 {
+        return Vec::new();
+    }
+    vec![vk::PushConstantRange {
         stage_flags: push_constant_stages(interface),
         offset: 0,
         size: interface.push_constants.size,
@@ -49,32 +53,33 @@ pub fn push_constant_ranges(interface: &PipelineInterface) -> [vk::PushConstantR
 /// The stage flags a `vkCmdPushConstants` for this pipeline must name: exactly those of
 /// the range.
 pub fn push_constant_stages(interface: &PipelineInterface) -> vk::ShaderStageFlags {
-    interface
-        .push_constants
-        .stages
-        .iter()
-        .fold(vk::ShaderStageFlags::empty(), |flags, &stage| {
-            flags | stage_flags(stage)
-        })
+    stages_flags(interface.push_constants.stages)
 }
 
-/// The bindings of the pipeline's descriptor set layout (set `RESOURCE_SET`), one
-/// descriptor each, visible only to the stage that may use it. Empty if the pipeline has
-/// no resources.
+/// The bindings of a descriptor set layout holding `resources` (all of one set), one
+/// descriptor each, visible only to the stages that may use it.
 pub fn descriptor_set_bindings(
-    interface: &PipelineInterface,
+    resources: &[ResourceBinding],
 ) -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
-    interface
-        .resources
+    resources
         .iter()
         .map(|resource| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(resource.binding)
                 .descriptor_type(descriptor_type(resource.kind))
                 .descriptor_count(1)
-                .stage_flags(stage_flags(resource.stage))
+                .stage_flags(stages_flags(resource.stages))
         })
         .collect()
+}
+
+/// The flags of every stage in `stages`.
+fn stages_flags(stages: &[Stage]) -> vk::ShaderStageFlags {
+    stages
+        .iter()
+        .fold(vk::ShaderStageFlags::empty(), |flags, &stage| {
+            flags | stage_flags(stage)
+        })
 }
 
 fn stage_flags(stage: Stage) -> vk::ShaderStageFlags {
@@ -88,9 +93,12 @@ fn stage_flags(stage: Stage) -> vk::ShaderStageFlags {
 /// shader declares them (see `crate::interface::chunk`).
 pub fn descriptor_type(kind: ResourceKind) -> vk::DescriptorType {
     match kind {
-        ResourceKind::SampledImage2DArray => vk::DescriptorType::SAMPLED_IMAGE,
-        ResourceKind::Sampler => vk::DescriptorType::SAMPLER,
+        ResourceKind::SampledImage2DArray | ResourceKind::SampledImage2D => {
+            vk::DescriptorType::SAMPLED_IMAGE
+        }
+        ResourceKind::Sampler | ResourceKind::ComparisonSampler => vk::DescriptorType::SAMPLER,
         ResourceKind::StorageBuffer => vk::DescriptorType::STORAGE_BUFFER,
+        ResourceKind::UniformFrame => vk::DescriptorType::UNIFORM_BUFFER,
     }
 }
 
@@ -105,7 +113,7 @@ fn vk_format(format: AttributeFormat) -> vk::Format {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::interface::{chunk, overlay};
+    use crate::interface::{chunk, overlay, pack};
 
     #[test]
     fn the_chunk_pipeline_has_no_vertex_buffer() {
@@ -125,20 +133,24 @@ mod tests {
 
     #[test]
     fn push_constant_ranges_follow_the_interface() {
-        let [chunk_range] = push_constant_ranges(&chunk::INTERFACE);
+        let [chunk_range] = push_constant_ranges(&chunk::INTERFACE)[..] else {
+            panic!("one range");
+        };
         assert_eq!(
             chunk_range.stage_flags,
             vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT
         );
         assert_eq!((chunk_range.offset, chunk_range.size), (0, 96));
-        let [overlay_range] = push_constant_ranges(&overlay::INTERFACE);
+        let [overlay_range] = push_constant_ranges(&overlay::INTERFACE)[..] else {
+            panic!("one range");
+        };
         assert_eq!(overlay_range.stage_flags, vk::ShaderStageFlags::VERTEX);
         assert_eq!((overlay_range.offset, overlay_range.size), (0, 8));
     }
 
     #[test]
     fn descriptor_bindings_follow_the_interface() {
-        let bindings = descriptor_set_bindings(&chunk::INTERFACE);
+        let bindings = descriptor_set_bindings(chunk::INTERFACE.resources);
         let seen: Vec<_> = bindings
             .iter()
             .map(|b| (b.binding, b.descriptor_type, b.stage_flags))
@@ -155,6 +167,19 @@ mod tests {
             ]
         );
         assert!(bindings.iter().all(|b| b.descriptor_count == 1));
-        assert!(descriptor_set_bindings(&overlay::INTERFACE).is_empty());
+        assert!(descriptor_set_bindings(overlay::INTERFACE.resources).is_empty());
+    }
+
+    #[test]
+    fn pack_screen_stages_have_no_push_range_and_set_1_is_seen_by_both_stages() {
+        assert!(push_constant_ranges(&pack::SCREEN).is_empty());
+        let bindings = descriptor_set_bindings(&pack::FRAME_SET_RESOURCES);
+        let both = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
+        assert!(bindings.iter().all(|b| b.stage_flags == both));
+        assert_eq!(
+            bindings[0].descriptor_type,
+            vk::DescriptorType::UNIFORM_BUFFER
+        );
+        assert_eq!(bindings[6].descriptor_type, vk::DescriptorType::SAMPLER);
     }
 }

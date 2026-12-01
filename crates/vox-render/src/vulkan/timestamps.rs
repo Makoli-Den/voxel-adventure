@@ -1,10 +1,11 @@
 //! GPU frame timing with timestamp queries (core Vulkan 1.0).
 //!
-//! Each frame slot owns a query pool with four timestamps: one written before the
-//! frame's first command, one after the last opaque mesh draw (the end of the chunk pass), one
-//! after the last water draw and one after its last command. [`TimestampClock`] turns two raw counter values into a duration
-//! and [`FrameTimes::read`] splits a frame into its passes; both are pure arithmetic and
-//! unit tested. See decision 0008.
+//! Each frame slot owns a query pool with one timestamp before the frame's first command, one
+//! after each pass of the fixed pass order (shadow, opaque chunks, water, sky, additive, post;
+//! decision 0021) and one after its last command. A pass a frame does not run still writes its
+//! timestamp, right after the previous one, so every frame has the same queries.
+//! [`TimestampClock`] turns two raw counter values into a duration and [`FrameTimes::read`]
+//! splits a frame into its passes; both are pure arithmetic and unit tested. See decision 0008.
 
 use std::time::Duration;
 
@@ -12,23 +13,33 @@ use ash::vk;
 
 /// The query that holds the timestamp written before the frame's commands.
 pub const FRAME_START_QUERY: u32 = 0;
-/// The query that holds the timestamp written after the last opaque mesh draw: the end of the
-/// chunk pass and the start of the water pass.
-pub const CHUNKS_END_QUERY: u32 = 1;
-/// The query that holds the timestamp written after the last water draw: the end of the water
-/// pass and the start of the overlay.
-pub const WATER_END_QUERY: u32 = 2;
+/// After the shadow pass (before the main render pass).
+pub const SHADOW_END_QUERY: u32 = 1;
+/// After the last opaque mesh draw: the end of the chunk pass.
+pub const CHUNKS_END_QUERY: u32 = 2;
+/// After the last water draw.
+pub const WATER_END_QUERY: u32 = 3;
+/// After the sky.
+pub const SKY_END_QUERY: u32 = 4;
+/// After the additive quads.
+pub const ADDITIVE_END_QUERY: u32 = 5;
+/// After the last post pass, before the overlay.
+pub const POST_END_QUERY: u32 = 6;
 /// The query that holds the timestamp written after the frame's commands.
-pub const FRAME_END_QUERY: u32 = 3;
-/// Queries in each frame slot's pool: the start, the chunk-pass end, the water-pass end and the
-/// end timestamp.
+pub const FRAME_END_QUERY: u32 = 7;
+/// Queries in each frame slot's pool: the start, one end per pass and the end timestamp.
 pub const TIMESTAMPS_PER_FRAME: u32 = FRAME_END_QUERY + 1;
-// The one reset of `0..TIMESTAMPS_PER_FRAME` must cover every query, in the order written.
+// The one reset of `0..TIMESTAMPS_PER_FRAME` must cover every query, numbered in the order
+// written, so each span below is between neighbours.
 const _: () = assert!(
     FRAME_START_QUERY == 0
-        && FRAME_START_QUERY < CHUNKS_END_QUERY
-        && CHUNKS_END_QUERY < WATER_END_QUERY
-        && WATER_END_QUERY < FRAME_END_QUERY
+        && SHADOW_END_QUERY == FRAME_START_QUERY + 1
+        && CHUNKS_END_QUERY == SHADOW_END_QUERY + 1
+        && WATER_END_QUERY == CHUNKS_END_QUERY + 1
+        && SKY_END_QUERY == WATER_END_QUERY + 1
+        && ADDITIVE_END_QUERY == SKY_END_QUERY + 1
+        && POST_END_QUERY == ADDITIVE_END_QUERY + 1
+        && FRAME_END_QUERY == POST_END_QUERY + 1
 );
 
 /// Width of the widest timestamp counter: a query result is a `u64`, and Vulkan allows
@@ -79,18 +90,26 @@ impl TimestampClock {
     }
 }
 
-/// The GPU time of one frame, whole and split by pass.
+/// The GPU time of one frame, whole and split by pass; the parts add up to the whole.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameTimes {
     /// From the start to the end timestamp: the whole frame.
     pub total: Duration,
-    /// From the start timestamp to the end of the last opaque mesh draw: the clear, the wait
-    /// for the swapchain image and the opaque chunk and tile draws.
+    /// From the start timestamp to the end of the shadow pass.
+    pub shadow: Duration,
+    /// From there to the end of the last opaque mesh draw: the clear, the wait for the
+    /// swapchain image and the opaque chunk and tile draws.
     pub chunks: Duration,
     /// From the end of the last opaque mesh draw to the end of the last water draw.
     pub water: Duration,
-    /// From the end of the last water draw to the end timestamp: the overlay draw and the end
-    /// of the render pass.
+    /// The sky.
+    pub sky: Duration,
+    /// The additive quads.
+    pub additive: Duration,
+    /// The post passes (with the end of the main render pass when there are any).
+    pub post: Duration,
+    /// From the end of the post passes to the end timestamp: the overlay draw and the end of
+    /// the last render pass.
     pub overlay: Duration,
 }
 
@@ -102,11 +121,17 @@ impl FrameTimes {
         ticks: &[u64; TIMESTAMPS_PER_FRAME as usize],
     ) -> Option<Self> {
         let at = |query: u32| ticks[query as usize];
+        // The span that ends at `query`, from the query before it.
+        let span = |query: u32| clock.elapsed(at(query - 1), at(query));
         Some(Self {
             total: clock.elapsed(at(FRAME_START_QUERY), at(FRAME_END_QUERY))?,
-            chunks: clock.elapsed(at(FRAME_START_QUERY), at(CHUNKS_END_QUERY))?,
-            water: clock.elapsed(at(CHUNKS_END_QUERY), at(WATER_END_QUERY))?,
-            overlay: clock.elapsed(at(WATER_END_QUERY), at(FRAME_END_QUERY))?,
+            shadow: span(SHADOW_END_QUERY)?,
+            chunks: span(CHUNKS_END_QUERY)?,
+            water: span(WATER_END_QUERY)?,
+            sky: span(SKY_END_QUERY)?,
+            additive: span(ADDITIVE_END_QUERY)?,
+            post: span(POST_END_QUERY)?,
+            overlay: span(FRAME_END_QUERY)?,
         })
     }
 }
@@ -142,34 +167,23 @@ pub unsafe fn record_frame_start(
     }
 }
 
-/// Writes the chunk-pass end timestamp once every earlier command of the frame (the opaque
-/// mesh draws) has completed. Allowed inside the render pass.
+/// Writes the end timestamp of the pass whose query is `query` (one of the `*_END_QUERY`
+/// constants before [`FRAME_END_QUERY`]) once every earlier command of the frame has
+/// completed. Allowed inside a render pass.
 ///
 /// # Safety
 /// The conditions of [`record_frame_start`] hold, except that the command buffer may be
 /// inside a render pass, and it was recorded earlier into the same `command_buffer` (so the
-/// query was reset and is still unwritten).
-pub unsafe fn record_chunks_end(
+/// query was reset); `query` is written once per frame.
+pub unsafe fn record_pass_end(
     device: &ash::Device,
     command_buffer: vk::CommandBuffer,
     pool: vk::QueryPool,
+    query: u32,
 ) {
+    debug_assert!(FRAME_START_QUERY < query && query < FRAME_END_QUERY);
     // SAFETY: forwarded from this function's contract.
-    unsafe { write_after_earlier_commands(device, command_buffer, pool, CHUNKS_END_QUERY) };
-}
-
-/// Writes the water-pass end timestamp once every earlier command of the frame (the opaque and
-/// water draws) has completed. Allowed inside the render pass.
-///
-/// # Safety
-/// As for [`record_chunks_end`].
-pub unsafe fn record_water_end(
-    device: &ash::Device,
-    command_buffer: vk::CommandBuffer,
-    pool: vk::QueryPool,
-) {
-    // SAFETY: forwarded from this function's contract.
-    unsafe { write_after_earlier_commands(device, command_buffer, pool, WATER_END_QUERY) };
+    unsafe { write_after_earlier_commands(device, command_buffer, pool, query) };
 }
 
 /// Writes the end timestamp once every earlier command of the frame has completed.
@@ -237,19 +251,35 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_splits_into_the_chunk_pass_the_water_pass_and_the_overlay() {
-        let times = FrameTimes::read(&nanosecond_clock(), &[1_000, 4_000, 4_200, 4_500]).unwrap();
+    fn a_frame_splits_into_its_passes() {
+        let ticks = [1_000, 1_100, 4_000, 4_200, 4_250, 4_270, 4_400, 4_500];
+        let times = FrameTimes::read(&nanosecond_clock(), &ticks).unwrap();
         assert_eq!(times.total, Duration::from_nanos(3_500));
-        assert_eq!(times.chunks, Duration::from_nanos(3_000));
+        assert_eq!(times.shadow, Duration::from_nanos(100));
+        assert_eq!(times.chunks, Duration::from_nanos(2_900));
         assert_eq!(times.water, Duration::from_nanos(200));
-        assert_eq!(times.overlay, Duration::from_nanos(300));
-        assert_eq!(times.chunks + times.water + times.overlay, times.total);
+        assert_eq!(times.sky, Duration::from_nanos(50));
+        assert_eq!(times.additive, Duration::from_nanos(20));
+        assert_eq!(times.post, Duration::from_nanos(130));
+        assert_eq!(times.overlay, Duration::from_nanos(100));
+        let parts = [
+            times.shadow,
+            times.chunks,
+            times.water,
+            times.sky,
+            times.additive,
+            times.post,
+            times.overlay,
+        ];
+        assert_eq!(parts.iter().sum::<Duration>(), times.total);
     }
 
     #[test]
     fn a_span_that_does_not_fit_gives_no_frame_times() {
         let huge_period = TimestampClock::new(64, f32::MAX).unwrap();
-        assert_eq!(FrameTimes::read(&huge_period, &[0, 0, 0, u64::MAX]), None);
+        let mut ticks = [0; TIMESTAMPS_PER_FRAME as usize];
+        ticks[FRAME_END_QUERY as usize] = u64::MAX;
+        assert_eq!(FrameTimes::read(&huge_period, &ticks), None);
     }
 
     #[test]

@@ -13,10 +13,9 @@ workspace = true
 [dependencies]
 ash = "0.38.0"
 ash-window = "0.13.0"
+# Matrix inverse and the sun's orthographic matrix for shader packs (decision 0021); the game
+# already depends on it.
+glam = "0.34.3"
 naga = { version = "28.0.0", features = ["glsl-in", "spv-out"] }
 raw-window-handle = { version = "0.6.2", features = ["std"] }
 vox-world = { path = "../vox-world" }
-
-[dev-dependencies]
-# Builds real camera matrices in the camera-relative tests, the way the game does.
-glam = "0.34.3"

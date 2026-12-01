@@ -9,12 +9,15 @@ mod depth_mode;
 mod draw_list;
 mod error;
 mod face_culling;
+mod frame_uniform;
 mod frustum;
 mod interface;
 mod mipmap;
 mod overlay;
+mod pack_plan;
 mod pool_allocator;
 mod shader;
+mod shader_pack;
 mod stats;
 mod texture;
 mod tile_box;
@@ -29,6 +32,10 @@ pub use depth_mode::{D24_MAX_HORIZON, DepthMode};
 pub use error::RenderError;
 pub use overlay::OverlayRect;
 pub use shader::{ShaderSource, ShaderSources};
+pub use shader_pack::{
+    Effect, EffectStages, Need, SHADER_API_VERSION, SHADOW_DISTANCE_RANGE, SHADOW_RESOLUTION_RANGE,
+    ShaderPack, SkippedEffect, Sun,
+};
 pub use stats::{LOD_LEVEL_COUNT, RenderStats};
 pub use texture::TextureLayers;
 pub use view::{CameraView, Fog};
@@ -178,6 +185,34 @@ pub trait Renderer {
     /// before the swap fails (the new image is then freed and the old one stays bound). The
     /// previous textures are kept in every case.
     fn set_block_textures(&mut self, textures: &TextureLayers<'_>) -> Result<(), RenderError>;
+
+    /// Makes `pack` the active shader pack (decision 0021), or switches back to the built-in
+    /// frame with `None`. Returns the effects that do not run, each with the reason: a
+    /// missing need, a stage another effect already fills, a stage the window cannot run
+    /// (post passes need a sampleable window format, additive quads a blendable one), a
+    /// shadow setting out of range, or a shader that does not compile, check or link. Their
+    /// stages keep the built-in shaders; the other effects run.
+    ///
+    /// The frame then runs in the fixed order: the shadow pass, the main pass (opaque, water,
+    /// sky, additive), up to eight post passes, the overlay. Without post passes the main pass
+    /// draws into the window as without a pack; without any effect nothing is allocated.
+    ///
+    /// **Waits for the GPU** (device idle) before it replaces the pack's objects, and may
+    /// rebuild the window's images: meant for startup and a menu action, never per frame.
+    ///
+    /// # Errors
+    /// A backend error if waiting for the GPU fails (nothing changed then), or if the GPU
+    /// cannot create the pack's pipelines, targets or sets (no pack is active then; the
+    /// built-in frame keeps working).
+    fn set_shader_pack(
+        &mut self,
+        pack: Option<&ShaderPack>,
+    ) -> Result<Vec<SkippedEffect>, RenderError>;
+
+    /// Sets the sun the shader pack's stages read (`Frame::sun`) and the shadow pass looks
+    /// from; [`Sun::NOON`] until called. Cheap (it only stores the value), so it may be called
+    /// every frame. The built-in shaders do not read it.
+    fn set_sun(&mut self, sun: Sun);
 
     /// What the renderer drew and how long the GPU took. Cheap: returns a copy.
     ///
