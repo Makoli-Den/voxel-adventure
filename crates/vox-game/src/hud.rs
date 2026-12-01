@@ -9,7 +9,7 @@
 use font8x8::legacy::BASIC_LEGACY;
 use vox_render::{OverlayRect, RenderStats};
 
-use crate::input_mode::MenuButton;
+use crate::input_mode::{MenuButton, SettingsRow};
 use crate::metrics::{LOW_0_1_PERCENT_LABEL, LOW_1_PERCENT_LABEL, Summary, millis};
 use crate::selection::SLOT_KEYS;
 use crate::streaming::StreamStats;
@@ -286,8 +286,194 @@ pub fn menu_buttons(width: u32, height: u32) -> MenuButtons {
 const fn button_label(button: MenuButton) -> &'static str {
     match button {
         MenuButton::Resume => "Resume",
+        MenuButton::Settings => "Settings",
         MenuButton::Quit => "Quit",
     }
+}
+
+/// The title of the settings page.
+const SETTINGS_TITLE: &str = "Settings";
+/// The label of the settings page's back button.
+const BACK_LABEL: &str = "Back";
+/// Window pixels per font pixel of a slider's label line.
+const SLIDER_LABEL_SCALE: f32 = 2.0;
+/// Width of a slider's track, in window pixels.
+const SLIDER_TRACK_WIDTH: f32 = 480.0;
+/// Height of a slider's track, in window pixels.
+const SLIDER_TRACK_HEIGHT: f32 = 24.0;
+/// Space between a slider's label and its track, in window pixels.
+const SLIDER_LABEL_GAP: f32 = 8.0;
+/// Width of a slider's knob, in window pixels.
+const SLIDER_KNOB_WIDTH: f32 = 12.0;
+/// How far the highlight of the selected slider row reaches past the row, in window pixels:
+/// half the gap between two rows, so highlights never touch.
+const SLIDER_HIGHLIGHT_PADDING: f32 = MENU_BUTTON_GAP / 2.0;
+/// The empty part of a track: dark grey.
+const SLIDER_TRACK_COLOR: [f32; 4] = [0.15, 0.15, 0.15, 0.9];
+/// The filled part of a track, left of the knob: the selected-button blue.
+const SLIDER_FILL_COLOR: [f32; 4] = [0.3, 0.35, 0.6, 0.95];
+/// The knob: opaque white.
+const SLIDER_KNOB_COLOR: [f32; 4] = TEXT_COLOR;
+/// A slider row's height: its label line and the track below it.
+const SLIDER_ROW_HEIGHT: f32 =
+    GLYPH_PIXELS as f32 * SLIDER_LABEL_SCALE + SLIDER_LABEL_GAP + SLIDER_TRACK_HEIGHT;
+
+/// The hit box of every settings row in the order of [`SettingsRow::ALL`] (the sliders include
+/// their label line, the back button is the button), and the track of every slider.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SettingsLayout {
+    /// Where a row reacts to the mouse.
+    pub rows: [HitBox; SettingsRow::ALL.len()],
+    /// The track of each slider, in the order of the slider rows.
+    pub tracks: [HitBox; SettingsRow::SLIDER_COUNT],
+}
+
+/// The height of the settings page's title, the sliders and the back button together.
+fn settings_block_height() -> f32 {
+    let sliders = SettingsRow::SLIDER_COUNT as f32;
+    GLYPH_PIXELS as f32 * MENU_TITLE_SCALE
+        + MENU_TITLE_GAP
+        + sliders * (SLIDER_ROW_HEIGHT + MENU_BUTTON_GAP)
+        + MENU_BUTTON_HEIGHT
+}
+
+/// Where the settings rows are in a window of `width` by `height` pixels.
+pub fn settings_layout(width: u32, height: u32) -> SettingsLayout {
+    let (width, height) = (width as f32, height as f32);
+    let top = centred(height, settings_block_height());
+    let first_y = top + GLYPH_PIXELS as f32 * MENU_TITLE_SCALE + MENU_TITLE_GAP;
+    let slider_x = centred(width, SLIDER_TRACK_WIDTH);
+    let label_height = GLYPH_PIXELS as f32 * SLIDER_LABEL_SCALE + SLIDER_LABEL_GAP;
+    let slider_y = |index: usize| first_y + index as f32 * (SLIDER_ROW_HEIGHT + MENU_BUTTON_GAP);
+    let back_y = slider_y(SettingsRow::SLIDER_COUNT);
+    let rows = std::array::from_fn(|index| {
+        if index < SettingsRow::SLIDER_COUNT {
+            HitBox {
+                x: slider_x,
+                y: slider_y(index),
+                width: SLIDER_TRACK_WIDTH,
+                height: SLIDER_ROW_HEIGHT,
+            }
+        } else {
+            HitBox {
+                x: centred(width, MENU_BUTTON_WIDTH),
+                y: back_y,
+                width: MENU_BUTTON_WIDTH,
+                height: MENU_BUTTON_HEIGHT,
+            }
+        }
+    });
+    let tracks = std::array::from_fn(|index| HitBox {
+        x: slider_x,
+        y: slider_y(index) + label_height,
+        width: SLIDER_TRACK_WIDTH,
+        height: SLIDER_TRACK_HEIGHT,
+    });
+    SettingsLayout { rows, tracks }
+}
+
+/// The settings row under the point `(x, y)` in window pixels, if any.
+pub fn settings_row_at(layout: &SettingsLayout, x: f32, y: f32) -> Option<SettingsRow> {
+    SettingsRow::ALL
+        .into_iter()
+        .zip(&layout.rows)
+        .find(|(_, hit_box)| hit_box.contains(x, y))
+        .map(|(row, _)| row)
+}
+
+/// Where along `track` the window pixel column `x` is, 0 (left edge or beyond) to 1 (right
+/// edge or beyond): a drag may leave the track sideways and still holds the slider.
+pub fn track_fraction(track: &HitBox, x: f32) -> f32 {
+    ((x - track.x) / track.width).clamp(0.0, 1.0)
+}
+
+/// What the settings page shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SettingsView {
+    /// The horizon in blocks and where it sits on its slider, 0 to 1.
+    pub horizon: (i32, f32),
+    /// The full-detail radius in chunks and where it sits on its slider, 0 to 1.
+    pub view_radius: (i32, f32),
+    /// The selected row.
+    pub selected: SettingsRow,
+}
+
+/// The settings page: the dimmed window, the title, a slider with its current value for every
+/// slider row and the back button, the selected row highlighted.
+pub fn settings_menu(width: u32, height: u32, view: &SettingsView) -> Vec<OverlayRect> {
+    let layout = settings_layout(width, height);
+    let (width, height) = (width as f32, height as f32);
+    let mut rects = vec![rect(0.0, 0.0, width, height, MENU_DIM_COLOR)];
+    let title_x = centred(width, text_width(SETTINGS_TITLE, MENU_TITLE_SCALE));
+    rects.extend(text_rects_scaled(
+        SETTINGS_TITLE,
+        title_x,
+        centred(height, settings_block_height()),
+        MENU_TITLE_SCALE,
+    ));
+    let sliders = [
+        (
+            format!("Draw distance: {} blocks", view.horizon.0),
+            view.horizon.1,
+        ),
+        (
+            format!("Full detail: {} chunks", view.view_radius.0),
+            view.view_radius.1,
+        ),
+    ];
+    for (index, (label, fraction)) in sliders.iter().enumerate() {
+        let row = layout.rows[index];
+        let track = layout.tracks[index];
+        let selected = view.selected == SettingsRow::ALL[index];
+        if selected {
+            rects.push(rect(
+                row.x - SLIDER_HIGHLIGHT_PADDING,
+                row.y - SLIDER_HIGHLIGHT_PADDING,
+                row.width + 2.0 * SLIDER_HIGHLIGHT_PADDING,
+                row.height + 2.0 * SLIDER_HIGHLIGHT_PADDING,
+                MENU_BUTTON_COLOR,
+            ));
+        }
+        rects.extend(text_rects_scaled(label, row.x, row.y, SLIDER_LABEL_SCALE));
+        rects.push(rect(
+            track.x,
+            track.y,
+            track.width,
+            track.height,
+            SLIDER_TRACK_COLOR,
+        ));
+        let knob_x = track.x + fraction * (track.width - SLIDER_KNOB_WIDTH);
+        rects.push(rect(
+            track.x,
+            track.y,
+            knob_x - track.x,
+            track.height,
+            SLIDER_FILL_COLOR,
+        ));
+        rects.push(rect(
+            knob_x,
+            track.y,
+            SLIDER_KNOB_WIDTH,
+            track.height,
+            SLIDER_KNOB_COLOR,
+        ));
+    }
+    let back = layout.rows[SettingsRow::SLIDER_COUNT];
+    let color = if view.selected == SettingsRow::Back {
+        MENU_BUTTON_SELECTED_COLOR
+    } else {
+        MENU_BUTTON_COLOR
+    };
+    rects.push(rect(back.x, back.y, back.width, back.height, color));
+    let label_x = back.x + centred(back.width, text_width(BACK_LABEL, MENU_LABEL_SCALE));
+    let label_y = back.y + centred(back.height, GLYPH_PIXELS as f32 * MENU_LABEL_SCALE);
+    rects.extend(text_rects_scaled(
+        BACK_LABEL,
+        label_x,
+        label_y,
+        MENU_LABEL_SCALE,
+    ));
+    rects
 }
 
 /// The pause menu for a window of `width` by `height` pixels: a dimmed full-window rectangle,
@@ -751,8 +937,9 @@ mod tests {
                 assert_eq!(hit_box.width, MENU_BUTTON_WIDTH);
                 assert_eq!(hit_box.height, MENU_BUTTON_HEIGHT);
             }
-            let [first, second] = buttons;
-            assert_eq!(second.y, first.y + MENU_BUTTON_HEIGHT + MENU_BUTTON_GAP);
+            for pair in buttons.windows(2) {
+                assert_eq!(pair[1].y, pair[0].y + MENU_BUTTON_HEIGHT + MENU_BUTTON_GAP);
+            }
         }
     }
 
@@ -838,7 +1025,7 @@ mod tests {
     #[test]
     fn clicks_outside_the_buttons_find_nothing() {
         let buttons = menu_buttons(1280, 720);
-        let [first, second] = buttons;
+        let [first, second, _] = buttons;
         assert_eq!(button_at(&buttons, 0.0, 0.0), None);
         // The right and bottom edges are outside; the gap between the buttons is too.
         assert_eq!(
@@ -904,6 +1091,98 @@ mod tests {
         for button in MenuButton::ALL {
             assert!(button_label(button).is_ascii());
         }
+    }
+
+    fn settings_view(selected: SettingsRow) -> SettingsView {
+        SettingsView {
+            horizon: (2048, 0.5),
+            view_radius: (8, 0.5),
+            selected,
+        }
+    }
+
+    #[test]
+    fn slider_tracks_sit_inside_their_rows_and_rows_do_not_overlap() {
+        let layout = settings_layout(1280, 720);
+        for (track, row) in layout.tracks.iter().zip(&layout.rows) {
+            assert!(track.x >= row.x && track.x + track.width <= row.x + row.width);
+            assert!(track.y >= row.y && track.y + track.height <= row.y + row.height);
+        }
+        for pair in layout.rows.windows(2) {
+            assert!(pair[0].y + pair[0].height <= pair[1].y, "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_page_is_centred_vertically() {
+        for height in [600_u32, 720, 1081] {
+            let layout = settings_layout(1280, height);
+            let top_gap =
+                layout.rows[0].y - GLYPH_PIXELS as f32 * MENU_TITLE_SCALE - MENU_TITLE_GAP;
+            let last = layout.rows[SettingsRow::ALL.len() - 1];
+            let bottom_gap = height as f32 - (last.y + last.height);
+            assert!(
+                (top_gap - bottom_gap).abs() <= 1.0,
+                "{top_gap} {bottom_gap}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_mouse_finds_the_row_under_it() {
+        let layout = settings_layout(1280, 720);
+        for (row, hit_box) in SettingsRow::ALL.into_iter().zip(layout.rows) {
+            let (x, y) = (hit_box.x + 1.0, hit_box.y + 1.0);
+            assert_eq!(settings_row_at(&layout, x, y), Some(row));
+        }
+        assert_eq!(settings_row_at(&layout, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_drag_maps_the_pixel_to_a_fraction_and_holds_beyond_the_ends() {
+        let track = settings_layout(1280, 720).tracks[0];
+        assert_eq!(track_fraction(&track, track.x), 0.0);
+        assert_eq!(track_fraction(&track, track.x + track.width), 1.0);
+        assert_eq!(track_fraction(&track, track.x + track.width / 2.0), 0.5);
+        assert_eq!(track_fraction(&track, track.x - 100.0), 0.0);
+        assert_eq!(track_fraction(&track, track.x + track.width + 100.0), 1.0);
+    }
+
+    #[test]
+    fn the_knob_stays_inside_the_track_at_both_ends() {
+        let layout = settings_layout(1280, 720);
+        for fraction in [0.0, 1.0] {
+            let view = SettingsView {
+                horizon: (0, fraction),
+                view_radius: (0, fraction),
+                selected: SettingsRow::Back,
+            };
+            let track = layout.tracks[0];
+            let knobs: Vec<_> = settings_menu(1280, 720, &view)
+                .into_iter()
+                .filter(|r| {
+                    r.color == SLIDER_KNOB_COLOR && r.height == track.height && r.y == track.y
+                })
+                .collect();
+            assert_eq!(knobs.len(), 1);
+            let knob = knobs[0];
+            assert!(knob.x >= track.x && knob.x + knob.width <= track.x + track.width);
+        }
+    }
+
+    #[test]
+    fn the_settings_page_shows_the_values_and_is_finite_in_any_window() {
+        for (width, height) in [(0, 0), (1, 1), (1280, 720)] {
+            for selected in SettingsRow::ALL {
+                let rects = settings_menu(width, height, &settings_view(selected));
+                assert!(
+                    rects
+                        .iter()
+                        .all(|r| [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()))
+                );
+            }
+        }
+        assert!(SETTINGS_TITLE.is_ascii() && BACK_LABEL.is_ascii());
     }
 
     #[test]

@@ -32,6 +32,10 @@ pub struct Options {
     /// radius, 0..=[`MAX_HORIZON_BLOCKS`]; 0 draws no tiles (only the full-detail circle). The
     /// game may lower it for the mesh budget or the depth buffer (`view_distance`).
     pub horizon: i32,
+    /// Whether `--view-radius` was given: it then wins over the settings file.
+    pub view_radius_given: bool,
+    /// Whether `--horizon` was given: it then wins over the settings file.
+    pub horizon_given: bool,
     /// Fly sideways at [`FLY_SPEED`] for this many seconds and then quit, for measuring
     /// how streaming behaves while the camera moves. `None` leaves the camera to the player.
     pub fly_seconds: Option<f32>,
@@ -50,6 +54,8 @@ impl Default for Options {
             background: false,
             view_radius: DEFAULT_VIEW_RADIUS,
             horizon: DEFAULT_HORIZON_BLOCKS,
+            view_radius_given: false,
+            horizon_given: false,
             fly_seconds: None,
             packs: Vec::new(),
             mods: Vec::new(),
@@ -105,10 +111,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--view-radius" => {
                 let value = args.next().ok_or("--view-radius needs a number")?;
                 options.view_radius = parse_view_radius(&value)?;
+                options.view_radius_given = true;
             }
             "--horizon" => {
                 let value = args.next().ok_or("--horizon needs a number of blocks")?;
                 options.horizon = parse_horizon(&value)?;
+                options.horizon_given = true;
             }
             "--pack" => {
                 let dir = args.next().ok_or("--pack needs a directory")?;
@@ -232,6 +240,17 @@ mod tests {
         assert!(run(&["--horizon", "2k"]).is_err());
         let error = parse_all(&["--horizon"]).unwrap_err();
         assert!(error.contains("--horizon"), "{error}");
+    }
+
+    #[test]
+    fn the_options_remember_which_distances_were_given() {
+        let given = |args: &[&str]| match parse_all(args) {
+            Ok(Command::Run(options)) => (options.view_radius_given, options.horizon_given),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(given(&[]), (false, false));
+        assert_eq!(given(&["--view-radius", "8"]), (true, false));
+        assert_eq!(given(&["--horizon", "2048"]), (false, true));
     }
 
     #[test]

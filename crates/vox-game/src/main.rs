@@ -22,6 +22,7 @@ mod pacing;
 mod packs;
 mod physics;
 mod selection;
+mod settings;
 mod startup;
 mod streaming;
 mod view_distance;
@@ -30,6 +31,7 @@ use std::env;
 use std::error::Error;
 use std::fmt::Display;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,11 +57,12 @@ use cli::{Command, Options};
 use content::Content;
 use controls::Controls;
 use editing::{Edit, EditAction, EditedChunks, REACH};
-use input_mode::{InputMode, MenuButton, Outcome};
+use input_mode::{InputMode, MenuButton, Outcome, Page, SettingsRow};
 use metrics::FrameHistory;
 use pacing::MAX_FRAME_TIME;
 use physics::{Body, Space, WalkInput};
 use selection::Selection;
+use settings::{Settings, Slider};
 use streaming::{ChunkStreamer, ColumnSpans, StreamStats, Terrain, area, remesh};
 
 /// The window title.
@@ -196,6 +199,15 @@ impl FillReport {
 /// Application state driven by the window event loop.
 struct App {
     options: Options,
+    /// The view distances the player set (the file's, over which the command line won); the
+    /// settings page moves them.
+    settings: Settings,
+    /// Where `settings` is saved.
+    settings_path: PathBuf,
+    /// Whether `settings` changed since it was last saved.
+    settings_dirty: bool,
+    /// The slider the left button holds while it is down on the settings page.
+    dragging: Option<SettingsRow>,
     /// The GLSL of every pipeline, read from the packs before the window opens.
     shaders: ShaderSources,
     /// The block textures, read from the packs before the window opens and handed to the
@@ -286,8 +298,14 @@ impl App {
     fn new(options: Options, shaders: ShaderSources, content: Content, mods: ModHost) -> Self {
         let input_mode = InputMode::new(input_mode::starts_awaiting(&options));
         // Without tiles until `start` knows what the renderer's depth buffer allows.
-        let fog = view_distance::fog(options.view_radius, 0);
+        let settings_path = settings::file_path();
+        let settings = Settings::load(&settings_path).with_overrides(&options);
+        let fog = view_distance::fog(settings.view_radius, 0);
         Self {
+            settings,
+            settings_path,
+            settings_dirty: false,
+            dragging: None,
             terrain: Arc::new(Terrain::new(
                 WORLD_SEED,
                 content.terrain,
@@ -363,17 +381,19 @@ impl App {
         }
         self.depth_mode = renderer.depth_mode();
         let horizon = view_distance::effective_horizon(
-            self.options.horizon,
-            self.options.view_radius,
+            self.settings.horizon,
+            self.settings.view_radius,
             self.depth_mode.max_horizon(),
         );
         if let Some(note) =
-            view_distance::horizon_note(self.options.horizon, self.options.view_radius, horizon)
+            view_distance::horizon_note(self.settings.horizon, self.settings.view_radius, horizon)
         {
             eprintln!("{note}");
         }
         self.horizon = horizon.blocks;
-        self.fog = view_distance::fog(self.options.view_radius, self.horizon);
+        // The slider shows what the game really uses.
+        self.settings.horizon = horizon.blocks;
+        self.fog = view_distance::fog(self.settings.view_radius, self.horizon);
         self.far_plane = view_distance::far_plane(self.fog);
         renderer.set_fog(self.fog);
         renderer.set_camera(&self.camera_view(size.width, size.height));
@@ -382,7 +402,7 @@ impl App {
         self.fill = FillReport::new();
         self.streamer = Some(ChunkStreamer::new(
             Arc::clone(&self.terrain),
-            self.options.view_radius,
+            self.settings.view_radius,
             self.horizon,
         ));
         self.window = Some(window);
@@ -714,6 +734,7 @@ impl App {
 
     /// Hands the renderer the current metrics panel, or removes it while it is hidden.
     fn refresh_hud(&mut self) -> Result<(), RenderError> {
+        let settings_view = self.settings_view();
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };
@@ -738,11 +759,10 @@ impl App {
             let size = window.inner_size();
             if self.input_mode.is_paused() {
                 // The menu covers the crosshair, which means nothing while nothing can be edited.
-                rects.extend(hud::menu(
-                    size.width,
-                    size.height,
-                    self.input_mode.selected(),
-                ));
+                rects.extend(match self.input_mode.page() {
+                    Page::Main => hud::menu(size.width, size.height, self.input_mode.selected()),
+                    Page::Settings => hud::settings_menu(size.width, size.height, &settings_view),
+                });
             } else {
                 // The crosshair is always visible, also while the metrics panel is hidden.
                 rects.extend(hud::crosshair(size.width, size.height));
@@ -751,10 +771,10 @@ impl App {
         renderer.set_overlay(&rects)
     }
 
-    /// The menu button under the mouse cursor, if the menu is open and the cursor is on one.
+    /// The menu button under the mouse cursor, if the main page is open and the cursor is on one.
     fn button_under_cursor(&self) -> Option<MenuButton> {
         let window = self.window.as_ref()?;
-        if !self.input_mode.is_paused() {
+        if !self.input_mode.is_paused() || self.input_mode.page() != Page::Main {
             return None;
         }
         let size = window.inner_size();
@@ -763,6 +783,110 @@ impl App {
             self.cursor.0,
             self.cursor.1,
         )
+    }
+
+    /// The settings row under the mouse cursor, if the settings page is open and the cursor is
+    /// on one.
+    fn settings_row_under_cursor(&self) -> Option<SettingsRow> {
+        let window = self.window.as_ref()?;
+        if !self.input_mode.is_paused() || self.input_mode.page() != Page::Settings {
+            return None;
+        }
+        let size = window.inner_size();
+        hud::settings_row_at(
+            &hud::settings_layout(size.width, size.height),
+            self.cursor.0,
+            self.cursor.1,
+        )
+    }
+
+    /// What the settings page shows: the values and where they sit on their sliders.
+    fn settings_view(&self) -> hud::SettingsView {
+        let depth = self.depth_mode.max_horizon();
+        let settings = self.settings;
+        let horizon = Settings::horizon_slider(settings.view_radius, depth);
+        let radius = Settings::radius_slider();
+        hud::SettingsView {
+            horizon: (settings.horizon, horizon.fraction(settings.horizon)),
+            view_radius: (settings.view_radius, radius.fraction(settings.view_radius)),
+            selected: self.input_mode.row(),
+        }
+    }
+
+    /// Moves the slider of `row` to the value `pick` chooses from the slider's range and its
+    /// current value, and applies it at once: the horizon, fog and far plane change and the
+    /// streamer selects the tiles again. Does nothing for the back row or an unchanged value.
+    fn set_slider(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        row: SettingsRow,
+        pick: impl FnOnce(Slider, i32) -> i32,
+    ) {
+        let depth = self.depth_mode.max_horizon();
+        let settings = self.settings;
+        self.settings = match row {
+            SettingsRow::DrawDistance => {
+                let slider = Settings::horizon_slider(settings.view_radius, depth);
+                settings.with_horizon(pick(slider, settings.horizon), depth)
+            }
+            SettingsRow::DetailDistance => {
+                let slider = Settings::radius_slider();
+                settings.with_radius(pick(slider, settings.view_radius), depth)
+            }
+            SettingsRow::Back => return,
+        };
+        if self.settings == settings {
+            return;
+        }
+        self.settings_dirty = true;
+        self.apply_view_settings();
+        self.refresh_after_toggle(event_loop);
+    }
+
+    /// Puts the slider of `row` where the cursor is in the window.
+    fn drag_slider(&mut self, event_loop: &ActiveEventLoop, row: SettingsRow) {
+        let Some(size) = self.window.as_ref().map(|window| window.inner_size()) else {
+            return;
+        };
+        let layout = hud::settings_layout(size.width, size.height);
+        let Some(track) = layout.tracks.get(row.index()) else {
+            return;
+        };
+        let fraction = hud::track_fraction(track, self.cursor.0);
+        self.set_slider(event_loop, row, |slider, _| slider.value_at(fraction));
+    }
+
+    /// Takes the settings into use after the player changed them: the horizon the game can
+    /// afford, the fog and far plane that follow it, and new tiles from the streamer.
+    fn apply_view_settings(&mut self) {
+        let horizon = view_distance::effective_horizon(
+            self.settings.horizon,
+            self.settings.view_radius,
+            self.depth_mode.max_horizon(),
+        );
+        self.horizon = horizon.blocks;
+        self.fog = view_distance::fog(self.settings.view_radius, self.horizon);
+        self.far_plane = view_distance::far_plane(self.fog);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_fog(self.fog);
+        }
+        if let Some(streamer) = self.streamer.as_mut() {
+            streamer.set_view(self.settings.view_radius, self.horizon);
+        }
+    }
+
+    /// Writes the settings if they changed since the last write; a failure is a warning only.
+    fn save_settings(&mut self) {
+        if !self.settings_dirty {
+            return;
+        }
+        self.settings_dirty = false;
+        if let Err(error) = self.settings.save(&self.settings_path) {
+            eprintln!(
+                "warning: cannot save the settings to {}: {error}",
+                self.settings_path.display()
+            );
+        }
     }
 
     /// Hides and captures the cursor while playing, and frees and shows it otherwise.
@@ -806,6 +930,9 @@ impl App {
         if self.input_mode == before {
             return;
         }
+        if before.page() == Page::Settings && self.input_mode.page() != Page::Settings {
+            self.save_settings();
+        }
         let effects = input_mode::effects(before.mode(), self.input_mode.mode());
         if effects.release_controls {
             self.controls.release_all();
@@ -827,6 +954,17 @@ impl App {
         });
         if outcome == Outcome::Quit {
             event_loop.exit();
+        }
+    }
+
+    /// A click on a settings row: a slider is grabbed and set to the cursor (the drag goes on
+    /// until the button is released), the back button goes back.
+    fn click_settings_row(&mut self, event_loop: &ActiveEventLoop, row: SettingsRow) {
+        if row.is_slider() {
+            self.dragging = Some(row);
+            self.drag_slider(event_loop, row);
+        } else {
+            self.change_input_mode(event_loop, |input| input.activate_row(row));
         }
     }
 
@@ -853,8 +991,20 @@ impl App {
         ))
     }
 
-    /// Handles a key while the menu is open: Escape closes it, Up/W and Down/S move the
-    /// selection, Enter uses the selected button. Everything else is ignored.
+    /// Moves the selected slider of the settings page `steps` steps; nothing on other pages or
+    /// rows.
+    fn step_selected_slider(&mut self, event_loop: &ActiveEventLoop, steps: i32) {
+        if self.input_mode.page() == Page::Settings {
+            let row = self.input_mode.row();
+            self.set_slider(event_loop, row, |slider, value| {
+                slider.stepped(value, steps)
+            });
+        }
+    }
+
+    /// Handles a key while the menu is open: Escape closes it (or goes back from the settings
+    /// page), Up/W and Down/S move the selection, Left/A and Right/D move a slider, Enter uses
+    /// the selected button. Everything else is ignored.
     /// The selection keys repeat when held; Escape and Enter act on the press only.
     fn handle_menu_key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, repeat: bool) {
         match code {
@@ -868,6 +1018,9 @@ impl App {
             KeyCode::Enter | KeyCode::NumpadEnter if !repeat => {
                 self.use_menu_button(event_loop, None);
             }
+            // Left and right move the selected slider one step; held keys repeat.
+            KeyCode::ArrowLeft | KeyCode::KeyA => self.step_selected_slider(event_loop, -1),
+            KeyCode::ArrowRight | KeyCode::KeyD => self.step_selected_slider(event_loop, 1),
             _ => {}
         }
     }
@@ -970,11 +1123,21 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x as f32, position.y as f32);
+                if let Some(row) = self.dragging {
+                    self.drag_slider(event_loop, row);
+                }
                 // The mouse selects the button it is over, so Enter then uses that one too.
                 if let Some(button) = self.button_under_cursor() {
                     self.change_input_mode(event_loop, |input| input.select(button));
+                } else if let Some(row) = self.settings_row_under_cursor() {
+                    self.change_input_mode(event_loop, |input| input.select_row(row));
                 }
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => self.dragging = None,
             // The right button has no use yet.
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -985,8 +1148,14 @@ impl ApplicationHandler for App {
                     // A click outside the buttons does nothing, and neither does the one that
                     // focused the window.
                     if input_mode::click_activates(self.controls.just_focused()) {
-                        if let Some(button) = self.button_under_cursor() {
+                        // Both asked first: the click that changes the page must not also
+                        // hit what the new page shows under the cursor.
+                        let (button, row) =
+                            (self.button_under_cursor(), self.settings_row_under_cursor());
+                        if let Some(button) = button {
                             self.use_menu_button(event_loop, Some(button));
+                        } else if let Some(row) = row {
+                            self.click_settings_row(event_loop, row);
                         }
                     }
                 } else {
@@ -1173,6 +1342,8 @@ fn main() -> ExitCode {
     let mods = start_mods(&startup.mods);
     let mut app = App::new(options, shaders, content, mods);
     let result = event_loop.run_app(&mut app);
+    // A slider moved just before the window closed is not lost.
+    app.save_settings();
     // The summary is printed however the loop ended. A closed standard output is not a
     // reason to fail (`println!` would panic), so a write error is ignored.
     if let Some(summary) = app.run_summary() {

@@ -32,20 +32,69 @@ pub enum Mode {
 pub enum MenuButton {
     /// Closes the menu and goes back to the game.
     Resume,
+    /// Opens the settings page.
+    Settings,
     /// Ends the game.
     Quit,
 }
 
 impl MenuButton {
     /// Every button, top to bottom.
-    pub const ALL: [MenuButton; 2] = [MenuButton::Resume, MenuButton::Quit];
+    pub const ALL: [MenuButton; 3] = [MenuButton::Resume, MenuButton::Settings, MenuButton::Quit];
 
     /// The position of the button in [`MenuButton::ALL`].
     fn index(self) -> usize {
         match self {
             MenuButton::Resume => 0,
-            MenuButton::Quit => 1,
+            MenuButton::Settings => 1,
+            MenuButton::Quit => 2,
         }
+    }
+}
+
+/// Which page of the open menu is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    /// The buttons: resume, settings, quit.
+    Main,
+    /// The sliders and the back button.
+    Settings,
+}
+
+/// A row of the settings page, in the order it is drawn from top to bottom: the sliders first,
+/// then the back button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsRow {
+    /// The slider of the horizon (how far the terrain reaches).
+    DrawDistance,
+    /// The slider of the full-detail radius.
+    DetailDistance,
+    /// Goes back to the main page.
+    Back,
+}
+
+impl SettingsRow {
+    /// Every row, top to bottom.
+    pub const ALL: [SettingsRow; 3] = [
+        SettingsRow::DrawDistance,
+        SettingsRow::DetailDistance,
+        SettingsRow::Back,
+    ];
+    /// How many rows are sliders; they come first in [`SettingsRow::ALL`].
+    pub const SLIDER_COUNT: usize = 2;
+
+    /// The position of the row in [`SettingsRow::ALL`].
+    pub fn index(self) -> usize {
+        match self {
+            SettingsRow::DrawDistance => 0,
+            SettingsRow::DetailDistance => 1,
+            SettingsRow::Back => 2,
+        }
+    }
+
+    /// Whether the row is a slider.
+    pub fn is_slider(self) -> bool {
+        self.index() < Self::SLIDER_COUNT
     }
 }
 
@@ -88,12 +137,25 @@ pub fn effects(before: Mode, after: Mode) -> Effects {
     }
 }
 
+/// The index one place after (`forward`) or before `index` in a list of `len`, wrapping around.
+fn wrapped_step(index: usize, len: usize, forward: bool) -> usize {
+    if forward {
+        (index + 1) % len
+    } else {
+        (index + len - 1) % len
+    }
+}
+
 /// The input mode and the menu's selected button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InputMode {
     mode: Mode,
-    /// The button Enter would activate; only meaningful while paused.
+    /// The button Enter would activate; only meaningful while paused on the main page.
     selected: MenuButton,
+    /// The page of the open menu; [`Page::Main`] whenever the menu is not open.
+    page: Page,
+    /// The settings row that is selected; only meaningful on the settings page.
+    row: SettingsRow,
 }
 
 impl InputMode {
@@ -107,7 +169,19 @@ impl InputMode {
                 Mode::Playing
             },
             selected: MenuButton::Resume,
+            page: Page::Main,
+            row: SettingsRow::DrawDistance,
         }
+    }
+
+    /// The page of the open menu.
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    /// The selected settings row.
+    pub fn row(&self) -> SettingsRow {
+        self.row
     }
 
     /// The current mode.
@@ -133,16 +207,19 @@ impl InputMode {
     /// Opens the menu with the first button selected.
     fn open_menu(&mut self) {
         self.mode = Mode::Paused;
+        self.page = Page::Main;
         self.selected = MenuButton::Resume;
     }
 
-    /// The Escape key was pressed: opens the menu, or closes it again.
+    /// The Escape key was pressed: opens the menu, goes back from the settings page, or closes
+    /// the menu.
     pub fn escape(&mut self) {
-        match self.mode {
-            Mode::Playing => self.open_menu(),
-            Mode::Paused => self.mode = Mode::Playing,
+        match (self.mode, self.page) {
+            (Mode::Playing, _) => self.open_menu(),
+            (Mode::Paused, Page::Settings) => self.page = Page::Main,
+            (Mode::Paused, Page::Main) => self.mode = Mode::Playing,
             // No focus yet, so no key can have come from the player.
-            Mode::AwaitingFocus => {}
+            (Mode::AwaitingFocus, _) => {}
         }
     }
 
@@ -163,32 +240,49 @@ impl InputMode {
 
     /// Selects the button above the selected one, wrapping to the last. Only while paused.
     pub fn select_previous(&mut self) {
-        self.step_selection(MenuButton::ALL.len() - 1);
+        self.step_selection(false);
     }
 
     /// Selects the button below the selected one, wrapping to the first. Only while paused.
     pub fn select_next(&mut self) {
-        self.step_selection(1);
+        self.step_selection(true);
     }
 
-    /// Moves the selection by `step` buttons, wrapping around.
-    fn step_selection(&mut self, step: usize) {
-        if self.is_paused() {
-            let next = (self.selected.index() + step) % MenuButton::ALL.len();
-            self.selected = MenuButton::ALL[next];
+    /// Moves the selection of the page one place, wrapping around.
+    fn step_selection(&mut self, forward: bool) {
+        if !self.is_paused() {
+            return;
+        }
+        match self.page {
+            Page::Main => {
+                let next = wrapped_step(self.selected.index(), MenuButton::ALL.len(), forward);
+                self.selected = MenuButton::ALL[next];
+            }
+            Page::Settings => {
+                let next = wrapped_step(self.row.index(), SettingsRow::ALL.len(), forward);
+                self.row = SettingsRow::ALL[next];
+            }
         }
     }
 
-    /// Selects `button`, for example because the mouse is over it. Only while paused.
+    /// Selects `button`, for example because the mouse is over it. Only on the main page.
     pub fn select(&mut self, button: MenuButton) {
-        if self.is_paused() {
+        if self.is_paused() && self.page == Page::Main {
             self.selected = button;
         }
     }
 
-    /// Uses `button`. Only while paused; at any other time nothing happens.
+    /// Selects a settings row, for example because the mouse is over it. Only on the settings
+    /// page.
+    pub fn select_row(&mut self, row: SettingsRow) {
+        if self.is_paused() && self.page == Page::Settings {
+            self.row = row;
+        }
+    }
+
+    /// Uses `button`. Only on the main page while paused; at any other time nothing happens.
     pub fn activate(&mut self, button: MenuButton) -> Outcome {
-        if !self.is_paused() {
+        if !self.is_paused() || self.page != Page::Main {
             return Outcome::Continue;
         }
         match button {
@@ -196,13 +290,32 @@ impl InputMode {
                 self.mode = Mode::Playing;
                 Outcome::Continue
             }
+            MenuButton::Settings => {
+                self.page = Page::Settings;
+                self.row = SettingsRow::DrawDistance;
+                Outcome::Continue
+            }
             MenuButton::Quit => Outcome::Quit,
         }
     }
 
-    /// Uses the selected button (the Enter key).
+    /// Uses a settings row: the back button returns to the main page, a slider does nothing
+    /// here (the window code moves it).
+    pub fn activate_row(&mut self, row: SettingsRow) {
+        if self.is_paused() && self.page == Page::Settings && row == SettingsRow::Back {
+            self.page = Page::Main;
+        }
+    }
+
+    /// Uses the selected button or row (the Enter key).
     pub fn activate_selected(&mut self) -> Outcome {
-        self.activate(self.selected)
+        match self.page {
+            Page::Main => self.activate(self.selected),
+            Page::Settings => {
+                self.activate_row(self.row);
+                Outcome::Continue
+            }
+        }
     }
 }
 
@@ -287,7 +400,7 @@ mod tests {
         let mut input = paused();
         input.select_next();
         input.focus_lost();
-        assert_eq!(input.selected(), MenuButton::Quit);
+        assert_eq!(input.selected(), MenuButton::Settings);
     }
 
     #[test]
@@ -302,14 +415,74 @@ mod tests {
     #[test]
     fn selection_wraps_in_both_directions() {
         let mut input = paused();
-        input.select_next();
-        assert_eq!(input.selected(), MenuButton::Quit);
-        input.select_next();
-        assert_eq!(input.selected(), MenuButton::Resume);
+        for expected in [MenuButton::Settings, MenuButton::Quit, MenuButton::Resume] {
+            input.select_next();
+            assert_eq!(input.selected(), expected);
+        }
+        for expected in [MenuButton::Quit, MenuButton::Settings, MenuButton::Resume] {
+            input.select_previous();
+            assert_eq!(input.selected(), expected);
+        }
+    }
+
+    fn settings_page() -> InputMode {
+        let mut input = paused();
+        input.select(MenuButton::Settings);
+        assert_eq!(input.activate_selected(), Outcome::Continue);
+        input
+    }
+
+    #[test]
+    fn the_settings_button_opens_the_settings_page_and_stays_paused() {
+        let input = settings_page();
+        assert_eq!(input.page(), Page::Settings);
+        assert!(input.is_paused());
+        assert_eq!(input.row(), SettingsRow::DrawDistance);
+    }
+
+    #[test]
+    fn escape_goes_back_from_settings_before_it_closes_the_menu() {
+        let mut input = settings_page();
+        input.escape();
+        assert_eq!((input.page(), input.mode()), (Page::Main, Mode::Paused));
+        input.escape();
+        assert_eq!(input.mode(), Mode::Playing);
+    }
+
+    #[test]
+    fn rows_wrap_in_both_directions_and_the_back_row_returns() {
+        let mut input = settings_page();
         input.select_previous();
-        assert_eq!(input.selected(), MenuButton::Quit);
-        input.select_previous();
-        assert_eq!(input.selected(), MenuButton::Resume);
+        assert_eq!(input.row(), SettingsRow::Back);
+        input.select_next();
+        assert_eq!(input.row(), SettingsRow::DrawDistance);
+        input.select_row(SettingsRow::Back);
+        assert_eq!(input.activate_selected(), Outcome::Continue);
+        assert_eq!(input.page(), Page::Main);
+    }
+
+    #[test]
+    fn a_slider_row_is_not_activated_and_buttons_are_not_used_on_the_settings_page() {
+        let mut input = settings_page();
+        input.activate_row(SettingsRow::DetailDistance);
+        assert_eq!(input.page(), Page::Settings);
+        assert_eq!(input.activate(MenuButton::Quit), Outcome::Continue);
+        assert!(
+            SettingsRow::ALL[..SettingsRow::SLIDER_COUNT]
+                .iter()
+                .all(|row| row.is_slider())
+        );
+        assert!(!SettingsRow::Back.is_slider());
+    }
+
+    #[test]
+    fn reopening_the_menu_starts_on_the_main_page() {
+        let mut input = settings_page();
+        input.focus_lost();
+        input.escape();
+        input.escape();
+        input.escape();
+        assert_eq!((input.page(), input.mode()), (Page::Main, Mode::Paused));
     }
 
     #[test]
@@ -337,7 +510,7 @@ mod tests {
     #[test]
     fn quit_asks_to_end_the_game() {
         let mut input = paused();
-        input.select_next();
+        input.select_previous();
         assert_eq!(input.activate_selected(), Outcome::Quit);
         assert_eq!(input.activate(MenuButton::Quit), Outcome::Quit);
     }
