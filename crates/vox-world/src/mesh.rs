@@ -15,6 +15,7 @@ use crate::block::BlockId;
 use crate::chunk::{
     AXIS_STRIDES, AXIS_X, AXIS_Y, AXIS_Z, CHUNK_SIZE, CHUNK_VOLUME, Chunk, LocalPos,
 };
+use crate::quad::ChunkQuad;
 use crate::registry::{FaceTextures, TextureLayer};
 use crate::world::Neighbours;
 use std::ops::Range;
@@ -80,7 +81,7 @@ impl Face {
     /// merged rectangle grows along. `u` is the one that lies closer together in the
     /// chunk's block array (see [`AXIS_STRIDES`]), so the inner loop of the mask fill
     /// reads memory in short steps; the order does not change the winding of a quad.
-    const fn axes(self) -> [usize; 3] {
+    pub(crate) const fn axes(self) -> [usize; 3] {
         match self {
             Face::PosX | Face::NegX => [AXIS_X, AXIS_Z, AXIS_Y],
             Face::PosY | Face::NegY => [AXIS_Y, AXIS_X, AXIS_Z],
@@ -93,7 +94,7 @@ impl Face {
     /// Every face uses the same winding, so the cross product of the first two
     /// edges always points along [`Face::offset`]. A merged quad stretches these unit
     /// corners along its two tangent axes, which keeps the winding.
-    const fn corners(self) -> [[u8; 3]; VERTICES_PER_QUAD] {
+    pub(crate) const fn corners(self) -> [[u8; 3]; VERTICES_PER_QUAD] {
         match self {
             Face::PosX => [[1, 0, 0], [1, 1, 0], [1, 1, 1], [1, 0, 1]],
             Face::NegX => [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
@@ -184,6 +185,50 @@ impl ChunkMesh {
         let quads_before: u32 = self.face_quads[..face_index].iter().sum();
         let start = quads_before * INDICES_PER_QUAD as u32;
         start..start + self.face_quads[face_index] * INDICES_PER_QUAD as u32
+    }
+
+    /// The mesh as packed quads (8 bytes each), in the same order as the quads of `vertices`,
+    /// so [`ChunkMesh::face_quads`] groups them too. Appends to `out`.
+    ///
+    /// Derived from the vertices of the quads, so it costs nothing in the mesher; it is
+    /// the packed output of decision 0018 until the renderer takes over the mesh format.
+    pub fn pack_quads_into(&self, out: &mut Vec<ChunkQuad>) {
+        out.reserve(self.quad_count());
+        for quad in self.vertices.chunks_exact(VERTICES_PER_QUAD) {
+            let face = Face::ALL[usize::from(quad[0].face)];
+            let [normal, u_axis, v_axis] = face.axes();
+            let lowest: [u8; 3] = std::array::from_fn(|axis| {
+                quad.iter()
+                    .map(|vertex| vertex.position[axis])
+                    .min()
+                    .unwrap_or(0)
+            });
+            let highest: [u8; 3] = std::array::from_fn(|axis| {
+                quad.iter()
+                    .map(|vertex| vertex.position[axis])
+                    .max()
+                    .unwrap_or(0)
+            });
+            let mut cell = lowest;
+            // A positive face lies on the upper side of its cell, see `ChunkQuad`.
+            if face.offset()[normal] > 0 {
+                cell[normal] -= 1;
+            }
+            out.push(ChunkQuad::new(
+                cell,
+                highest[u_axis] - lowest[u_axis],
+                highest[v_axis] - lowest[v_axis],
+                face,
+                quad[0].texture,
+            ));
+        }
+    }
+
+    /// The packed quads of the mesh, see [`ChunkMesh::pack_quads_into`].
+    pub fn pack_quads(&self) -> Vec<ChunkQuad> {
+        let mut quads = Vec::new();
+        self.pack_quads_into(&mut quads);
+        quads
     }
 }
 
