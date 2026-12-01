@@ -91,6 +91,7 @@ pub fn tile_layers(level: u8) -> RangeInclusive<i32>;    // layers that can hold
 pub fn tile_layers_in(level: u8) -> RangeInclusive<i32>; // minus the uniform layers under the sea
 pub fn tile_layer_bound(level: u8) -> usize;             // mesh count per tile; 1 for level 0
 pub const fn cell_size(level: u8) -> i32;                // 2^level, level clamped to MAX_LOD_LEVEL
+pub const fn cell_extent(level: u8) -> [i32; 3];         // cell size per axis [x, y, z]; today [2^level; 3]
 pub fn solid_chunk(block: BlockId) -> Chunk;
 pub fn build_tile_mesh_into(tile: &Chunk, below: &Chunk, textures: &FaceTextures, mesh: &mut ChunkMesh);
 pub fn skirt_quads(mesh: &ChunkMesh) -> usize;
@@ -193,8 +194,11 @@ top over the 32 x 32 columns, raised by `TREE_MAX_HEIGHT` (9) wherever a tree ma
 36 x 36 area. Clamped to the world layers.
 
 **Level of detail** (`lod.rs`). A tile of level `k` is a `Chunk` of 32^3 cells of `2^k` blocks,
-fixed to the world grid. Each cell column samples the landscape once at its centre block; cells
-are solid up to the top cell (nearest rounding, ties up), water between ground and top, the
+fixed to the world grid. From level 1 up, a tile samples the landscape at its 33 x 33 cell
+corners (one row kept for the next, so each corner is sampled once) and a cell column takes the
+mean of its 4 corners' ground and water level, rounded to the nearest block, and the biome of
+its lowest corner. Corners of level `k + 1` are corners of level `k`, so neighbouring levels
+share samples. Level 0 is the block itself. Cells are solid up to the top cell (nearest rounding, ties up), water between ground and top, the
 ground cell is the surface block, cells below follow the same layer rule. `MAX_LOD_LEVEL` = 4
 (cells of 16, tiles of 512 blocks). Level 1 needs `tile_layers` 0..=2, level 2 0..=1, levels 3
 and 4 just 0. A tile is meshed alone over a solid stand-in, so its sides become walls (skirts)

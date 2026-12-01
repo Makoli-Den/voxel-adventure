@@ -17,7 +17,9 @@ use crate::block::BlockId;
 use crate::bounds::{CHUNK_SIZE_I32, WORLD_FLOOR_Y};
 use crate::chunk::{CHUNK_SIZE, Chunk, LocalPos};
 use crate::chunk_pos::ChunkPos;
-use crate::landscape::{LAKE_CELL, LAKE_CELLS_PER_AXIS, Landscape, MAX_SURFACE, SEA_LEVEL};
+use crate::landscape::{
+    ColumnInfo, LAKE_CELL, LAKE_CELLS_PER_AXIS, Landscape, MAX_SURFACE, SEA_LEVEL,
+};
 use crate::mesh::{ChunkMesh, Face, VERTICES_PER_QUAD, build_mesh_with_neighbours_into};
 use crate::registry::FaceTextures;
 use crate::terrain::{Layers, TerrainBlocks, block_at_depth};
@@ -53,6 +55,21 @@ pub const fn cell_size(level: u8) -> i32 {
         level
     };
     1 << level
+}
+
+/// Size in blocks of one cell of a tile of `level` on each axis `[x, y, z]`. Today every axis
+/// is [`cell_size`]`(level)`; a renderer scales a tile mesh by this and never assumes the three
+/// are equal, so the vertical size can be capped later (decision 0019).
+///
+/// # Example
+///
+/// ```
+/// use vox_world::cell_extent;
+///
+/// assert_eq!(cell_extent(3), [8, 8, 8]);
+/// ```
+pub const fn cell_extent(level: u8) -> [i32; 3] {
+    [cell_size(level); 3]
 }
 
 /// Where a tile sits in the world: its level and its position in that level's own grid.
@@ -196,11 +213,13 @@ pub fn tile_layer_bound(level: u8) -> usize {
 /// [`generate_chunk`](crate::generate_chunk) with its trees left out (tiles ignore trees at
 /// every level; the full-detail chunks draw them).
 ///
-/// A cell column samples the landscape **once**, at its centre block: the block
-/// `2^level / 2` blocks in from the cell's lowest corner on X and Z (the block just above
-/// the middle, since a cell has an even number of blocks; at level 0 that is the block
-/// itself). With `g` the ground height and `t` the top (the water surface where the column
-/// has water, else `g`), the cells are solid up to and including row `surface_cell(t)` (see
+/// From level 1 up, a cell column takes the **mean of the landscape at its 4 corners**: the
+/// blocks at the cell's lowest corner and one cell further on X, on Z and on both (a 2 x 2 box
+/// filter, so the terrain is smoothed and not lifted). Neighbouring cells share corners, and
+/// the corners of level `k + 1` are corners of level `k`, so levels share samples. The ground
+/// height and the water level are averaged and rounded to the nearest block; the biome is that
+/// of the lowest corner. Level 0 is the column's own block. With `g` the ground height and `t`
+/// the top (the water surface where the column has water, else `g`), the cells are solid up to and including row `surface_cell(t)` (see
 /// that function: `t / 2^level` rounded to nearest, ties up, floor-based for negative
 /// heights). Which block a solid cell holds follows the full-detail column:
 ///
@@ -223,7 +242,8 @@ pub fn tile_layer_bound(level: u8) -> usize {
 /// worker can ask for any layer without first checking the world bounds. [`tile_layers`]
 /// says which layers can hold terrain.
 ///
-/// The cost is 1,024 column evaluations and one fill, about that of one chunk.
+/// The cost is 1,089 column evaluations (33 x 33 corners; 1,024 at level 0) and one fill,
+/// about that of one chunk.
 ///
 /// # Example
 ///
@@ -254,20 +274,29 @@ pub fn generate_lod_chunk(seed: u32, tile: TilePos, blocks: &TerrainBlocks) -> C
     let [origin_x, _, origin_z] = tile.origin();
     let base_row = i64::from(tile.pos().y) * CHUNK_SIZE_I64;
     let floor_row = i64::from(WORLD_FLOOR_Y).div_euclid(i64::from(cell));
-    let last = tile.extent() - 1;
+    // One block more than the tile, for the far corners of the last cells.
+    let last = tile.extent();
     let landscape = Landscape::for_area(
         seed,
         [origin_x, origin_z],
         [origin_x.saturating_add(last), origin_z.saturating_add(last)],
     );
-    // HOT PATH: 1,024 column evaluations per tile, the same cost as one chunk; the cells of
-    // a column are written by one loop.
+    let mut corners = CornerRows::new(&landscape, origin_x, origin_z, cell);
+    // HOT PATH: 1,024 cell columns per tile, from 1,089 corner samples at levels above 0
+    // (each corner is shared by four cells, so a row of corners is sampled once and kept for
+    // the next row), the same cost as one chunk; the cells of a column are written by one loop.
     for z in 0..CHUNK_SIZE {
+        corners.advance(&landscape, origin_x, origin_z, cell, z);
         for x in 0..CHUNK_SIZE {
-            // Saturating like `generate_chunk`, so a far tile degrades without wrapping.
-            let centre_x = origin_x.saturating_add(cell_offset(x, cell));
-            let centre_z = origin_z.saturating_add(cell_offset(z, cell));
-            let info = landscape.column(centre_x, centre_z);
+            let info = if level == 0 {
+                // Level 0 is the block itself, so it equals `generate_chunk`.
+                landscape.column(
+                    origin_x.saturating_add(x as i32),
+                    origin_z.saturating_add(z as i32),
+                )
+            } else {
+                corners.cell(x)
+            };
             let column = CellColumn {
                 base_row,
                 top_row: i64::from(surface_cell(info.top(), level)),
@@ -284,17 +313,95 @@ pub fn generate_lod_chunk(seed: u32, tile: TilePos, blocks: &TerrainBlocks) -> C
     chunk
 }
 
-/// Blocks from a tile's edge to the centre block of its cell number `index`: the cell's
-/// start plus half a cell.
-fn cell_offset(index: usize, cell: i32) -> i32 {
-    // `index < 32` and `cell <= 16`, so the product is far inside `i32`.
-    index as i32 * cell + half_cell(cell)
+/// Corner samples per tile axis: one more than the cells, because a cell is bounded by corners
+/// on both sides.
+const CORNERS: usize = CHUNK_SIZE + 1;
+
+/// Number of corners of a cell, the divisor of the mean in [`CornerRows::cell`].
+const CELL_CORNERS: i32 = 4;
+
+/// The two rows of cell corners around the cell row being filled, so every corner of a tile is
+/// sampled once (decision 0019): the corners of level `k + 1` are a subset of those of level
+/// `k` (cells are powers of two on the same grid), so neighbouring levels share samples and a
+/// level border does not jump by a whole independent sample.
+struct CornerRows {
+    /// The corners at the lower edge of the current cell row, `[x]`.
+    lower: [ColumnInfo; CORNERS],
+    /// The corners at its upper edge.
+    upper: [ColumnInfo; CORNERS],
 }
 
-// A tile is scanned for lakes as one area. Tiles are aligned to their own extent, a power of
-// two, so a tile no wider than the lake cells the landscape keeps touches at most that many.
-const _: () =
-    assert!(CHUNK_SIZE_I32 * cell_size(MAX_LOD_LEVEL) <= LAKE_CELL * LAKE_CELLS_PER_AXIS as i32);
+impl CornerRows {
+    /// Samples the lower edge of cell row 0 into `upper`, which the first
+    /// [`CornerRows::advance`] moves down. Level 0 (`cell` is 1) never reads corners, so it
+    /// samples nothing.
+    fn new(landscape: &Landscape, origin_x: i32, origin_z: i32, cell: i32) -> Self {
+        let first = landscape.column(origin_x, origin_z);
+        let mut rows = Self {
+            lower: [first; CORNERS],
+            upper: [first; CORNERS],
+        };
+        if cell > 1 {
+            rows.sample(landscape, origin_x, origin_z, cell);
+        }
+        rows
+    }
+
+    /// Samples the row of corners at world `z` into `upper`.
+    fn sample(&mut self, landscape: &Landscape, origin_x: i32, z: i32, cell: i32) {
+        for (i, slot) in self.upper.iter_mut().enumerate() {
+            // `i <= 32` and `cell <= 16`: far inside `i32`.
+            let x = origin_x.saturating_add(i as i32 * cell);
+            *slot = landscape.column(x, z);
+        }
+    }
+
+    /// Moves to cell row `z`: the old upper corners become the lower ones, and the corners at
+    /// the upper edge of row `z` are sampled. Does nothing at level 0 (`cell` is 1).
+    fn advance(
+        &mut self,
+        landscape: &Landscape,
+        origin_x: i32,
+        origin_z: i32,
+        cell: i32,
+        z: usize,
+    ) {
+        if cell == 1 {
+            return;
+        }
+        std::mem::swap(&mut self.lower, &mut self.upper);
+        let upper_z = origin_z.saturating_add((z as i32 + 1) * cell);
+        self.sample(landscape, origin_x, upper_z, cell);
+    }
+
+    /// The column of cell `x` in the current row: the mean of its 4 corners' ground and water
+    /// level (a 2 x 2 box filter: it smooths without lifting the terrain, which a maximum
+    /// would do), rounded to the nearest block. The biome is that of the cell's lowest corner.
+    fn cell(&self, x: usize) -> ColumnInfo {
+        let corners = [
+            &self.lower[x],
+            &self.lower[x + 1],
+            &self.upper[x],
+            &self.upper[x + 1],
+        ];
+        let mean = |value: fn(&ColumnInfo) -> i32| {
+            let sum: i32 = corners.iter().map(|corner| value(corner)).sum();
+            (sum + CELL_CORNERS / 2).div_euclid(CELL_CORNERS)
+        };
+        ColumnInfo {
+            ground: mean(|info| info.ground),
+            water_level: mean(|info| info.water_level),
+            biome: self.lower[x].biome,
+        }
+    }
+}
+
+// A tile and the corner just past it are scanned for lakes as one area. Tiles are aligned to
+// their own extent, a power of two, so a tile of `n` lake cells (or less) touches at most
+// `n + 1` of them with that corner, and the landscape must keep that many.
+const _: () = assert!(
+    CHUNK_SIZE_I32 * cell_size(MAX_LOD_LEVEL) + LAKE_CELL <= LAKE_CELL * LAKE_CELLS_PER_AXIS as i32
+);
 
 /// What [`fill_cell_column`] needs to know about one column of cells.
 struct CellColumn {
@@ -477,6 +584,13 @@ mod tests {
     }
 
     #[test]
+    fn cell_extent_is_the_cell_size_on_every_axis() {
+        for level in [0, 1, MAX_LOD_LEVEL, u8::MAX] {
+            assert_eq!(cell_extent(level), [cell_size(level); 3]);
+        }
+    }
+
+    #[test]
     fn tile_origin_and_extent_follow_the_level() {
         let tile = TilePos::new(2, ChunkPos::new(1, -1, 3));
         assert_eq!(tile.extent(), 128);
@@ -547,6 +661,28 @@ mod tests {
         Landscape::for_area(seed, [x, z], [x, z]).column(x, z)
     }
 
+    /// What a tile of `level` makes of the cell whose lowest corner is the world column
+    /// `(wx, wz)`, computed on its own: the mean (rounded to the nearest block) of the ground and
+    /// the water level of the four corners, and the biome of the lowest one.
+    fn cell_info(seed: u32, level: u8, wx: i32, wz: i32) -> ColumnInfo {
+        let cell = 1_i32 << level;
+        let corners = [
+            info_at(seed, wx, wz),
+            info_at(seed, wx + cell, wz),
+            info_at(seed, wx, wz + cell),
+            info_at(seed, wx + cell, wz + cell),
+        ];
+        let mean = |value: fn(&ColumnInfo) -> i32| {
+            let sum: i32 = corners.iter().map(value).sum();
+            (sum as f64 / 4.0 + 0.5).floor() as i32
+        };
+        ColumnInfo {
+            ground: mean(|info| info.ground),
+            water_level: mean(|info| info.water_level),
+            biome: corners[0].biome,
+        }
+    }
+
     /// The cells of one column of the tile column `(tx, tz)` of `level`, from row 0 of tile
     /// layer 0 up through the highest layer that can hold terrain: `rows[i]` is cell row `i`.
     fn cell_column(seed: u32, level: u8, tx: i32, tz: i32, x: usize, z: usize) -> Vec<BlockId> {
@@ -563,15 +699,12 @@ mod tests {
         rows.iter().rposition(|b| !b.is_air()).unwrap()
     }
 
-    /// The world column of the centre of cell `(x, z)` of the level's tile column `(tx, tz)`:
-    /// the tile's origin plus the cell's start plus half a cell, written out by hand.
-    fn centre_of(level: u8, tx: i32, tz: i32, x: usize, z: usize) -> (i32, i32) {
+    /// The world column of the lowest corner of cell `(x, z)` of the level's tile column
+    /// `(tx, tz)`: the tile's origin plus the cell's start, written out by hand.
+    fn corner_of(level: u8, tx: i32, tz: i32, x: usize, z: usize) -> (i32, i32) {
         let cell = 1_i32 << level;
         let extent = 32 * cell;
-        (
-            tx * extent + x as i32 * cell + cell / 2,
-            tz * extent + z as i32 * cell + cell / 2,
-        )
+        (tx * extent + x as i32 * cell, tz * extent + z as i32 * cell)
     }
 
     #[test]
@@ -590,18 +723,18 @@ mod tests {
     }
 
     #[test]
-    fn cell_columns_sample_the_centre_block_of_the_cell() {
+    fn cell_columns_average_the_four_corners_of_the_cell() {
         // Level 2, tile (1, ., -1): its origin is block (128, ., -128), a cell is 4 blocks,
-        // so cell (5, ., 7) has its centre block at x = 128 + 5*4 + 2 = 150 and
-        // z = -128 + 7*4 + 2 = -98.
+        // so cell (5, ., 7) has its lowest corner at x = 128 + 5*4 = 148 and
+        // z = -128 + 7*4 = -100.
         let seed = 7;
-        assert_eq!(centre_of(2, 1, -1, 5, 7), (150, -98));
+        assert_eq!(corner_of(2, 1, -1, 5, 7), (148, -100));
         for ((x, z), (wx, wz)) in [
-            ((5, 7), (150, -98)),
-            ((0, 0), (130, -126)),
-            ((31, 31), (254, -2)),
+            ((5, 7), (148, -100)),
+            ((0, 0), (128, -128)),
+            ((31, 31), (252, -4)),
         ] {
-            let top = info_at(seed, wx, wz).top();
+            let top = cell_info(seed, 2, wx, wz).top();
             let rows = cell_column(seed, 2, 1, -1, x, z);
             assert_eq!(
                 top_of(&rows),
@@ -619,8 +752,8 @@ mod tests {
             let mut water = 0;
             for z in 0..CHUNK_SIZE {
                 for x in 0..CHUNK_SIZE {
-                    let (wx, wz) = centre_of(level, tx, tz, x, z);
-                    let info = info_at(3, wx, wz);
+                    let (wx, wz) = corner_of(level, tx, tz, x, z);
+                    let info = cell_info(3, level, wx, wz);
                     let layers = crate::terrain::Layers::of(&info, &TEST_BLOCKS);
                     let rows = cell_column(3, level, tx, tz, x, z);
                     let ground = surface_cell(info.ground, level) as usize;
@@ -655,8 +788,8 @@ mod tests {
             let cell = cell_size(level);
             for z in (0..CHUNK_SIZE).step_by(3) {
                 for x in (0..CHUNK_SIZE).step_by(3) {
-                    let (wx, wz) = centre_of(level, 0, 0, x, z);
-                    let info = info_at(seed, wx, wz);
+                    let (wx, wz) = corner_of(level, 0, 0, x, z);
+                    let info = cell_info(seed, level, wx, wz);
                     let layers = crate::terrain::Layers::of(&info, &TEST_BLOCKS);
                     let rows = cell_column(seed, level, 0, 0, x, z);
                     let ground_row = surface_cell(info.ground, level) as usize;
@@ -740,19 +873,19 @@ mod tests {
     #[test]
     fn tiles_are_fixed_to_the_world_grid() {
         let seed = 11;
-        // Level 1: tile (1, ., 0) cell (0, 3) has its centre block at x = 64 + 1,
-        // z = 3*2 + 1; tile (-1, ., 0) cell (31, 0) at x = -64 + 62 + 1 = -1, z = 1.
-        assert_eq!(centre_of(1, 1, 0, 0, 3), (65, 7));
-        assert_eq!(centre_of(1, -1, 0, 31, 0), (-1, 1));
+        // Level 1: tile (1, ., 0) cell (0, 3) has its lowest corner at x = 64,
+        // z = 3*2; tile (-1, ., 0) cell (31, 0) at x = -64 + 62 = -2, z = 0.
+        assert_eq!(corner_of(1, 1, 0, 0, 3), (64, 6));
+        assert_eq!(corner_of(1, -1, 0, 31, 0), (-2, 0));
         let east = cell_column(seed, 1, 1, 0, 0, 3);
         let west = cell_column(seed, 1, -1, 0, 31, 0);
         assert_eq!(
             top_of(&east),
-            surface_cell(info_at(seed, 65, 7).top(), 1) as usize
+            surface_cell(cell_info(seed, 1, 64, 6).top(), 1) as usize
         );
         assert_eq!(
             top_of(&west),
-            surface_cell(info_at(seed, -1, 1).top(), 1) as usize
+            surface_cell(cell_info(seed, 1, -2, 0).top(), 1) as usize
         );
     }
 
@@ -994,6 +1127,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The mean top height difference in blocks across level borders over [`SHARE_SEEDS`] and
+    /// the borders 0|1 to 3|4 with centre sampling (the code before step 4c1 of decision 0019,
+    /// measured on `main`: 1.2945). Corner sampling measured 1.3805: it does not lower the
+    /// ledges, because the terrain is smooth (the heights of neighbouring samples differ by
+    /// 0.1 to 1.5 blocks before rounding) and the ledges are the rounding of a height to a
+    /// cell of `2^level` blocks; step 4c3's vertical cell cap is what removes them.
+    const LEDGE_MEAN_CENTRE: f64 = 1.2945;
+
+    /// How much above [`LEDGE_MEAN_CENTRE`] the mean ledge of corner sampling may be.
+    const LEDGE_TOLERANCE: f64 = 1.1;
+
+    /// The mean top height difference in blocks across level borders: for each border between
+    /// a level `k` tile (west) and a level `k + 1` tile (east), every fine column along it is
+    /// compared with the coarse column it touches.
+    fn mean_ledge() -> f64 {
+        let (mut sum, mut count) = (0_i64, 0_i64);
+        for seed in SHARE_SEEDS {
+            for level in 0..MAX_LOD_LEVEL {
+                for (cx, cz) in [(0, 0), (5, -2), (-3, 4)] {
+                    for half in 0..2 {
+                        // The coarse tile `(cx, cz)` of `level + 1`; the fine tile (west of it)
+                        // is one of the two level `level` tiles along the coarse tile's side.
+                        let fine_z = cz * 2 + half;
+                        for z in 0..CHUNK_SIZE {
+                            let fine =
+                                cell_column(seed, level, cx * 2 - 1, fine_z, CHUNK_SIZE - 1, z);
+                            let coarse_z = (half as usize * CHUNK_SIZE + z) / 2;
+                            let coarse = cell_column(seed, level + 1, cx, cz, 0, coarse_z);
+                            let fine_h = top_of(&fine) as i64 * i64::from(cell_size(level));
+                            let coarse_h = top_of(&coarse) as i64 * i64::from(cell_size(level + 1));
+                            sum += (fine_h - coarse_h).abs();
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        sum as f64 / count as f64
+    }
+
+    #[test]
+    fn ledges_across_level_borders_are_not_worse_than_with_centre_sampling() {
+        let mean = mean_ledge();
+        println!("mean ledge {mean:.4} blocks");
+        assert!(mean <= LEDGE_MEAN_CENTRE * LEDGE_TOLERANCE, "mean {mean}");
     }
 
     #[test]
