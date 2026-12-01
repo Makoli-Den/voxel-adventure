@@ -21,6 +21,12 @@ They hold no history. If a page and the code disagree, the code is right and the
 | [crates/vox-content.md](crates/vox-content.md) | the blocks file and the block texture array |
 | [mod-api.md](mod-api.md) | the reference for mod authors: the Lua API, events, limits |
 
+## Plans
+
+| Page | What it is |
+|---|---|
+| [roadmap.md](roadmap.md) | the phases and steps ahead, their order and status |
+
 ## History and background
 
 These pages are not rewritten to match the code.
