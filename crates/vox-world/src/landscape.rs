@@ -7,7 +7,8 @@
 //! bowl per lake cell, and the biome follows from the height, the water and two climate
 //! fields (temperature and humidity).
 
-use crate::bounds::WORLD_FLOOR_Y;
+use crate::bounds::{CHUNK_SIZE_I32, WORLD_FLOOR_Y};
+use crate::lod::{MAX_LOD_LEVEL, cell_size};
 use crate::noise::{Fractal, cell_hash, lerp, ramp, smooth_noise, smoothstep};
 use crate::trees::tree_stands_at;
 
@@ -248,10 +249,11 @@ const LAKE_MAX_GROUND: i32 = ROCK_LINE_BASE - ROCK_LINE_HALF_SPREAD - LAKE_ROCK_
 /// lakes are rare.
 const LAKE_ROCK_MARGIN: i32 = 2;
 /// Number of lake cells along one axis that a scanned area may touch. Areas are a chunk plus
-/// the tree margin (36 blocks) or a level-of-detail tile and the corner just past it (up to
-/// 513 blocks, the tile aligned to its own size), which touch three cells at most (checked in
-/// `lod.rs`, where the widest area is made).
-pub(crate) const LAKE_CELLS_PER_AXIS: usize = 3;
+/// the tree margin (36 blocks) or a level-of-detail tile and the corner just past it (the
+/// widest is a tile of [`MAX_LOD_LEVEL`] plus one block, aligned to its own size), so the widest
+/// touches its own lake cells plus one (checked in `lod.rs`, where that area is made).
+pub(crate) const LAKE_CELLS_PER_AXIS: usize =
+    (CHUNK_SIZE_I32 * cell_size(MAX_LOD_LEVEL) / LAKE_CELL) as usize + 1;
 
 // A lake and its rim, with the widest shape, fit in the middle half of a cell.
 const _: () = assert!(

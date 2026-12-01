@@ -136,7 +136,7 @@ Measured numbers live in [docs/benchmarks.md](../benchmarks.md).
 | span | the chunk layers of a column that can show a face; below is solid, above is air |
 | cell | one voxel of a tile: one block at level 0; `2^level` blocks wide and at most 2 tall at level `level` |
 | tile | a chunk-shaped grid of 32^3 cells, addressed by `TilePos` (level and position); level 0 is a chunk |
-| level | the LOD level of a tile, 0 to `MAX_LOD_LEVEL` (4) |
+| level | the LOD level of a tile, 0 to `MAX_LOD_LEVEL` (7) |
 | horizon | how far tiles reach, in blocks, from the centre of the camera's column |
 | pack | a folder of resources laid out as `<namespace>/<path>`, one layer of the `PackStack` |
 | mod | a folder with `mod.json` and an optional `assets/` pack; may have a Lua entry script |

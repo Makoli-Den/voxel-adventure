@@ -113,14 +113,17 @@ stands still and the world keeps drawing.
 The unit of full detail is a **column**: all chunks with one `(x, z)`. Of a column only its
 **span** is generated and meshed: the chunk layers that can show a face
 (`vox_world::column_span`). Below the span everything is solid, above it everything is air.
-Far away the unit is a **tile** of level 1 to `MAX_LOD_LEVEL` (4); a tile keeps only its mesh.
+Far away the unit is a **tile** of level 1 to `MAX_LOD_LEVEL` (7); a tile keeps only its mesh.
 
 ### What is wanted (`area`, `lod`, `plan`)
 
 - `area::wanted`: the circle of columns within the view radius, nearest first.
-- `lod::select_tiles`: a quadtree over the horizon disc. Root tiles are level 4. A tile splits
-  while it is closer than `radius * SPLIT_RATIO_PER_RADIUS_CHUNK + SNAP_SLACK_TILES` tiles of
-  its own size, measured from the camera snapped to that level's grid. Leaves of level 0 are
+- `lod::select_tiles`: a quadtree over the horizon disc. Root tiles are level 7 (4,096 blocks).
+  A tile splits while it is closer than its level's threshold in tiles of its own size, measured
+  from the camera snapped to that level's grid (`split_thresholds`): level 1 uses
+  `radius * SPLIT_RATIO_PER_RADIUS_CHUNK + SNAP_SLACK_TILES`, each coarser level
+  `max(LOD_SPLIT_TILES, threshold below / 2 + PARENT_MARGIN_TILES)`. So from level 2 up every
+  ring holds about 231 tiles at any radius (radius 8 at 32,768 blocks: 1,856 leaves). Leaves of level 0 are
   columns; coarser leaves are tiles. Neighbouring leaves differ by at most one level.
 - Every layer in `tile_layers_in(level)` of a selected tile is a tile of its own and a job of
   its own (layers under the sea are skipped).
@@ -200,8 +203,9 @@ keys (`Plan::branches`), so a stale tile of level 7 costs a few lookups, not one
   (`D24_MAX_HORIZON` = 1024 blocks without a 32-bit float depth buffer, no limit with reversed
   Z).
 - `max_horizon_for` bisects in steps of `HORIZON_STEP_BLOCKS` (256) for the largest horizon
-  whose `mesh_cost` stays under `MAX_LEAVES` (3000) with a `LEAF_COUNT_SAFETY_PERCENT` (5)
-  margin.
+  whose `mesh_cost` stays under `MAX_LEAVES` (6000) with a `LEAF_COUNT_SAFETY_PERCENT` (5)
+  margin. Every radius the game allows keeps `MAX_HORIZON_BLOCKS`; only the selection's own
+  clamp radii above 27 are cut (15,360 blocks at 30).
 - `fog`: the end is the farther of `(radius - sqrt 2) * 32` (at least `MIN_FOG_END`, 32 blocks)
   and `horizon - HORIZON_INSET_BLOCKS` (about 22.6). The edge fade covers the last
   `EDGE_FADE_FRACTION` (0.15) before the end. A haze by distance alone, the same at every
@@ -216,15 +220,17 @@ a Back button:
 
 | Row | Setting | Range | Step |
 |---|---|---|---|
-| Draw distance | horizon in blocks (`Settings::horizon`) | 0 to the largest horizon `effective_horizon` allows at the current radius and the renderer's depth mode | `HORIZON_STEP_BLOCKS` (256) |
+| Draw distance | horizon in blocks (`Settings::horizon`) | 0 to the largest horizon `effective_horizon` allows at the current radius and the renderer's depth mode | `HORIZON_STEP_BLOCKS` (256) up to `HORIZON_COARSE_FROM_BLOCKS` (4096), `HORIZON_COARSE_STEP_BLOCKS` (1024) above |
 | Full detail | radius in chunks (`Settings::view_radius`) | 0 to `MAX_VIEW_RADIUS` (16) | 1 |
 
 - The horizon slider's top is `effective_horizon(MAX_HORIZON_BLOCKS, radius, depth limit)`:
-  4096 at most, lower at a large radius (mesh budget) and 1024 (`D24_MAX_HORIZON`) without a
-  32-bit float depth buffer. `Settings::horizon` is the horizon the player wants; the slider
-  shows and the game uses `Settings::shown_horizon` (the wanted one lowered to that top). A
-  larger radius lowers the shown horizon, a smaller one brings the wanted horizon back.
-  Moving the horizon slider starts from the shown value.
+  32,768, and 1024 (`D24_MAX_HORIZON`) without a 32-bit float depth buffer. `Settings::horizon`
+  is the horizon the player wants; the slider shows and the game uses `Settings::shown_horizon`
+  (the wanted one lowered to that top), so the wanted horizon comes back on a device or radius
+  that allows it. Moving the horizon slider starts from the shown value.
+- A slider stops at `min`, then a step at a time, and at `max` (`Slider::coarse` switches to the
+  larger step from its value). Every stop is equally wide on the track; the arrow keys move one
+  stop from the stop nearest the current value.
 - The lower bounds (`MIN_VIEW_RADIUS`, `MIN_HORIZON_BLOCKS`, both 0) live in `cli` and serve
   the command line, the file and the sliders.
 - A change applies at once (`App::set_slider`): horizon, fog and far plane are recomputed and
@@ -232,7 +238,7 @@ a Back button:
   and still wanted stays; the rest leaves as in any plan change. Leaving the settings page or
   losing the focus ends a drag.
 - The file `settings.txt` sits next to the executable: `view_radius=N` and `horizon=N`, one
-  per line. A missing file, a missing key or a bad value gives the default (8 chunks, 2048
+  per line. A missing file, a missing key or a bad value gives the default (8 chunks, 4096
   blocks); numbers are limited to the ranges the command line accepts. `--view-radius` and
   `--horizon` win over the file for that run (`Options::view_radius_given`,
   `horizon_given`).
@@ -246,16 +252,19 @@ a Back button:
 |---|---|---|
 | `DEFAULT_VIEW_RADIUS` | 8 chunks | `cli` |
 | `MAX_VIEW_RADIUS` | 16 chunks | `cli` |
-| `DEFAULT_HORIZON_BLOCKS` | 2048 | `streaming::lod` |
-| `MAX_HORIZON_BLOCKS` | 4096 | `streaming::lod` |
-| `MAX_LEAVES` | 3000 meshes | `streaming::lod` |
+| `DEFAULT_HORIZON_BLOCKS` | 4096 | `streaming::lod` |
+| `MAX_HORIZON_BLOCKS` | 32768 | `streaming::lod` |
+| `MAX_LEAVES` | 6000 meshes | `streaming::lod` |
 | `HORIZON_STEP_BLOCKS` | 256 | `streaming::lod` |
-| `SPLIT_RATIO_PER_RADIUS_CHUNK` | 0.5 | `streaming::lod` |
+| `HORIZON_COARSE_FROM_BLOCKS` / `HORIZON_COARSE_STEP_BLOCKS` | 4096 / 1024 | `settings` |
+| `SPLIT_RATIO_PER_RADIUS_CHUNK` | 0.5 (level 1) | `streaming::lod` |
+| `LOD_SPLIT_TILES` | 4.375 tiles (levels 2 and up) | `streaming::lod` |
+| `PARENT_MARGIN_TILES` | 1.0 tile | `streaming::lod` |
 | `SNAP_SLACK_TILES` | 0.375 | `streaming::lod` |
-| `MIN_BALANCED_RADIUS` / `MAX_VIEW_RADIUS_CHUNKS` | 1 / 30 (selection clamp) | `streaming::lod` |
+| `MIN_BALANCED_RADIUS` / `MAX_VIEW_RADIUS_CHUNKS` | 0 / 30 (selection clamp) | `streaming::lod` |
 | `UNLOAD_MARGIN` | 1 chunk | `streaming::area` |
 | `JOBS_PER_WORKER` | 2 | `streaming` |
-| `MAX_UPLOADS_PER_FRAME` | 4 meshes | `streaming` |
+| `MAX_UPLOADS_PER_FRAME` | 16 meshes | `streaming` |
 | `EDGE_FADE_FRACTION` | 0.15 | `view_distance` |
 | `HAZE_HALF_DISTANCE` | 6144 blocks | `view_distance` |
 | `FAR_PLANE_MARGIN` | 1.0 block | `view_distance` |
@@ -328,7 +337,7 @@ of solid blocks; flying is always allowed.
 |---|---|
 | `--background` | open the window without taking the focus; start in `AwaitingFocus` |
 | `--view-radius N` | full-detail radius in chunks, 0 to `MAX_VIEW_RADIUS` (16), default 8; wins over the settings file |
-| `--horizon BLOCKS` | tile horizon, 0 to `MAX_HORIZON_BLOCKS` (4096), default 2048; 0 means no tiles; may be lowered at start; wins over the settings file |
+| `--horizon BLOCKS` | tile horizon, 0 to `MAX_HORIZON_BLOCKS` (32768), default 4096; 0 means no tiles; may be lowered at start; wins over the settings file |
 | `--fly SECONDS` | fly sideways at `FLY_SPEED` (160 blocks/s), then quit |
 | `--route` | fly the fixed benchmark route (see [One frame](#one-frame)), print a line per second, then quit; not with `--fly` |
 | `--pack DIR` | layer a pack over the mods' assets; repeatable, a later one wins |
@@ -417,7 +426,6 @@ after the first fill.
 - The built-in pack and mods folder are found from the source tree at build time
   (`WORKSPACE_ROOT`); a copied executable does not find them.
 - Physics keeps sub-block precision to about 4000 blocks from the origin (`SKIN`).
-- `MAX_UPLOADS_PER_FRAME` is provisional until the upload cost is measured.
 
 ## Tests
 

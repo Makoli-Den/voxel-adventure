@@ -388,9 +388,10 @@ mod tests {
     fn the_real_tile_layer_meshes_of_a_plan_stay_inside_the_budget() {
         // The budget counts meshes, not leaves: summed over the real layers of the plan, at the
         // largest radius with its clamped horizon (MAX_LEAVES) and at the game's defaults
-        // (radius 8, horizon 2048: about 1,550 meshes, since tiles of every level from 1 up are two layers).
+        // (radius 8, horizon 4096: at most 1,165 leaves, of them 308 columns, and two layers for
+        // each of the other 857, since tiles of every level from 1 up are two layers).
         use crate::streaming::lod::{MAX_LEAVES, max_horizon_for};
-        const DEFAULT_BUDGET: usize = 1600;
+        const DEFAULT_BUDGET: usize = 308 + 2 * 857;
         let largest = 16;
         for (radius, horizon, budget) in [
             (largest, max_horizon_for(largest), MAX_LEAVES),

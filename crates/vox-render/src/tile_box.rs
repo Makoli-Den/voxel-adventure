@@ -156,11 +156,11 @@ mod tests {
             assert_eq!(cell_extent_f32(tile)[0], wide);
             assert_eq!(cell_extent_f32(tile)[2], wide);
         }
-        // Hand-computed: level 4 is 32 cells of 16 blocks on X and Z and of 2 blocks on Y.
+        // Hand-computed: level 7 is 32 cells of 128 blocks on X and Z and of 2 blocks on Y.
         let coarsest = TilePos::new(MAX_LOD_LEVEL, ChunkPos::ORIGIN);
         assert_eq!(
             tile_box([0.0; 3], coarsest, FULL_HEIGHT).1,
-            [512.0, 64.0, 512.0]
+            [4096.0, 64.0, 4096.0]
         );
     }
 

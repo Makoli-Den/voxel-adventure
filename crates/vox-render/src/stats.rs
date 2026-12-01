@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(stats.meshes_drawn, 2);
         assert_eq!(stats.draw_calls, 0, "counted by the renderer per path");
         assert_eq!(stats.triangles, 8);
-        assert_eq!(stats.triangles_per_level, [8, 0, 0, 0, 0]);
+        assert_eq!(stats.triangles_per_level, [8, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -134,12 +134,12 @@ mod tests {
         stats.count_draw(MAX_LOD_LEVEL, 30);
         // A level past the maximum is the maximum, as `TilePos` clamps it.
         stats.count_draw(u8::MAX, 3);
-        assert_eq!(stats.triangles_per_level, [2, 0, 6, 0, 11]);
+        assert_eq!(stats.triangles_per_level, [2, 0, 6, 0, 0, 0, 0, 11]);
         assert_eq!(
             stats.triangles_per_level.iter().sum::<u64>(),
             stats.triangles
         );
-        assert_eq!(LOD_LEVEL_COUNT, 5);
+        assert_eq!(LOD_LEVEL_COUNT, 8);
     }
 
     #[test]

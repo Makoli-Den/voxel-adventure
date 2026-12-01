@@ -45,8 +45,10 @@ use workers::Workers;
 const JOBS_PER_WORKER: usize = 2;
 
 /// The most non-empty meshes handed to the renderer in one frame, columns and tiles together.
-/// Provisional: it is fixed by measuring the cost of an upload (step 7 of decision 0010).
-pub const MAX_UPLOADS_PER_FRAME: usize = 4;
+/// An upload (packing included) costs about 0.02 ms (`docs/benchmarks.md`), so 16 are about
+/// 0.3 ms of an 11.1 ms frame, and a fill of a few thousand meshes takes a few hundred frames
+/// (decision 0019).
+pub const MAX_UPLOADS_PER_FRAME: usize = 16;
 
 /// A column that finished loading: its span and the generated chunks of the span.
 #[derive(Debug)]

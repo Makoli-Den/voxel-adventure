@@ -137,7 +137,7 @@ visible by the next submit).
 
 | Resource | Memory | Filled by |
 |---|---|---|
-| Mesh pool (`MeshPool`, 64 MiB, `STORAGE_BUFFER`) | `HOST_VISIBLE` + `HOST_COHERENT`, mapped for life | `write_quads` into the mesh's range |
+| Mesh pool (`MeshPool`, 128 MiB, `STORAGE_BUFFER`) | `HOST_VISIBLE` + `HOST_COHERENT`, mapped for life | `write_quads` into the mesh's range |
 | Shared index buffer (2.25 MiB, `INDEX_BUFFER`) | same | map, copy, unmap (`Buffer::fill`), once |
 | Draw buffers (`DrawBuffers`, one per slot, `STORAGE_BUFFER` + `INDIRECT_BUFFER`) | same, mapped for life | `DrawList::write_entries` and `write_commands` after the slot's fence wait |
 | Overlay buffer (`GpuOverlay`) | same | map, copy, unmap (`Buffer::fill`) |

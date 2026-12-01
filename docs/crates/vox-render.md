@@ -162,10 +162,12 @@ The frustum extraction works unchanged for both.
 ## 4. Resources
 
 **Meshes and GPU memory (decision 0018).** Every mesh lives in **one mesh pool**: a
-host-visible, host-coherent `STORAGE_BUFFER` of `MESH_POOL_BYTES` = 64 MiB, mapped for its
+host-visible, host-coherent `STORAGE_BUFFER` of `MESH_POOL_BYTES` = 128 MiB (the guaranteed
+`maxStorageBufferRange`; the largest settings measured 32.5 MiB of payload, up to twice that in
+buddy blocks), mapped for its
 whole life. A mesh is a range of 8-byte packed quads in it (`ChunkQuad`: cell x, y, z, width - 1,
 height - 1, face; texture layer; see `interface/chunk.rs`), so the meshes at the maximum
-settings take 15 to 17 MiB (measured). The vertex shader has no vertex inputs: it reads the quad with
+settings (radius 16, horizon 32,768) take 31 to 33 MiB (measured). The vertex shader has no vertex inputs: it reads the quad with
 `gl_VertexIndex >> 2` and the corner with `& 3`. Next to the pool: one **shared index buffer**
 of `4q + {0, 1, 2, 0, 2, 3}` for `MAX_MESH_QUADS` = 98,304 quads (2.25 MiB, built once), and
 per frame slot one **draw buffer** (`DrawBuffers`) holding `MAX_DRAWS` = 24,576 entries (32
@@ -179,7 +181,7 @@ graphics API. `PoolAllocator::allocate(quads)` returns a `PoolRange` (first quad
 or `None` when the count is above `MAX_BLOCK_QUADS` or no free block is large enough;
 `free(range)` merges the block with its free buddies and panics on a range that is not live.
 Blocks are powers of two from `MIN_BLOCK_QUADS` = 32 to `MAX_BLOCK_QUADS` = 131,072 quads;
-`MESH_POOL_QUADS` = 8 M quads. Free lists are linked through a per-slot array (one slot per 32
+`MESH_POOL_QUADS` = 16 M quads. Free lists are linked through a per-slot array (one slot per 32
 quads), so both calls are O(log n) with no allocation: about 9 ns per allocation and 16 ns per
 free in release on the development machine (`pool_timing`, an ignored test). The pool is never
 grown or defragmented; a mesh that finds no range is `RenderError::OutOfMeshMemory`.
@@ -235,7 +237,7 @@ The swapchain prefers `B8G8R8A8_UNORM`: shaders work in gamma space.
 | `meshes_drawn` | meshes with at least one draw in the most recently recorded frame |
 | `draw_calls` | draw calls in that frame: 1 on the multi-draw indirect path (0 without meshes), one per command (1 to 3 per mesh) on the direct loop |
 | `triangles` | sum of index counts / 3 over the draw commands (saturating `u64`) |
-| `triangles_per_level` | the same split by tile level, `[u64; LOD_LEVEL_COUNT]` (5 entries, 0 = chunks) |
+| `triangles_per_level` | the same split by tile level, `[u64; LOD_LEVEL_COUNT]` (8 entries, 0 = chunks) |
 | `gpu_time` | `Option<Duration>` between the start and end timestamps of the newest finished, read frame |
 | `gpu_chunk_time` | the part of that frame up to the end of the last mesh draw: clear, image wait, chunk and tile draws |
 | `gpu_overlay_time` | the rest: the overlay draw and the end of the render pass; the two parts add up to `gpu_time` |
@@ -297,7 +299,7 @@ Limits:
 
 ## 8. Limits and known gaps
 
-- **The mesh pool is fixed** at 64 MiB, host-visible (read over the bus on discrete GPUs),
+- **The mesh pool is fixed** at 128 MiB, host-visible (read over the bus on discrete GPUs),
   never grown or defragmented. A full pool first waits for the GPU and returns retired ranges,
   then fails with `RenderError::OutOfMeshMemory` (the game then skips that mesh and warns once).
 - **Devices without `VK_KHR_storage_buffer_storage_class` are not supported** (naga writes

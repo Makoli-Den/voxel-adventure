@@ -36,31 +36,32 @@ use vox_world::{CHUNK_SIZE, ChunkPos, MAX_LOD_LEVEL, TilePos, tile_layer_bound};
 /// of a column come from its span (decision 0015).
 const TERRAIN_LAYER: i32 = 0;
 
-/// The horizon the game starts with: 2048 blocks (decision 0015, "Answers to the open
-/// questions"). Tiles of level 4 are used only beyond `(view_radius / 2 + 0.375) * 512`
-/// blocks (2240 at radius 8), so at the default radius the outermost tiles are level 3.
-pub const DEFAULT_HORIZON_BLOCKS: i32 = 2048;
+/// The horizon the game starts with: 4096 blocks (decision 0019, step 4f). On the development
+/// machine (RTX 4070 SUPER) the route at radius 8 keeps every flying frame under 8.2 ms with
+/// it, fills in about 0.12 s and holds 10.4 MiB of meshes, so it is safe with a wide margin;
+/// the haze makes a larger default worth little near the ground.
+pub const DEFAULT_HORIZON_BLOCKS: i32 = 4096;
 
-/// The largest horizon in blocks; a larger request is cut to it. It is eight root tiles
-/// (`2^MAX_LOD_LEVEL` chunks, 512 blocks) from the camera: the far end the decision's
-/// budgets (meshes, GPU memory, depth precision with reversed Z) were worked out for.
-pub const MAX_HORIZON_BLOCKS: i32 = 4096;
+/// The largest horizon in blocks; a larger request is cut to it. Eight root tiles of
+/// [`MAX_LOD_LEVEL`] (4,096 blocks) from the camera: the peak of the measurement of decision
+/// 0019 (radius 8 and 16, horizons 4096 to 32,768, every run within the 11.1 ms frame and the
+/// mesh pool). Farther than about 16 km a level adds only a few pixel rows.
+pub const MAX_HORIZON_BLOCKS: i32 = 32768;
 
 /// The largest view radius the selection accepts, in chunks; a larger one counts as this. It
 /// only keeps the arithmetic far from overflow; the game's own maximum is lower (16, S7) and
 /// the mesh budget ([`max_horizon_for`]) is what limits a big radius in practice.
 pub const MAX_VIEW_RADIUS_CHUNKS: i32 = 30;
 
-/// The smallest view radius that is used, in chunks; a smaller one counts as this. Below it
-/// the split threshold (`radius / 2 + slack` tiles) is under one tile and a ring can be
-/// thinner than the snap error of the next one, so neighbouring leaves could differ by two
-/// levels (measured with radius 0, see the test). An unbalanced selection is worse than a
-/// column more of full detail.
-pub const MIN_BALANCED_RADIUS: i32 = 1;
+/// The smallest view radius that is used, in chunks; a negative one counts as this. Radius 0
+/// is balanced since level 2 and up split at [`LOD_SPLIT_TILES`] (decision 0019): a thin
+/// level-1 ring then lies inside a wide level-2 ring (the balance tests cover radius 0).
+pub const MIN_BALANCED_RADIUS: i32 = 0;
 
-/// The most leaves (meshes) one selection may have: decision 0015 gives the mesh budget of
-/// the far horizon as 3000 (about 90 MB of GPU memory at 30 KB a tile).
-pub const MAX_LEAVES: usize = 3000;
+/// The most meshes one selection may cost ([`mesh_cost`]): decision 0019. It stays below the
+/// renderer's `MAX_MESHES` (8,192) with room for the meshes a level crossing keeps until their
+/// replacement is uploaded.
+pub const MAX_LEAVES: usize = 6000;
 
 /// The steps [`max_horizon_for`] moves the horizon in: half a root tile, so a horizon of a
 /// whole number of steps ends on a tile border of level 3.
@@ -71,12 +72,26 @@ pub const HORIZON_STEP_BLOCKS: i32 = 256;
 /// the root tile grid (measured: under 1 percent; the test checks every position).
 const LEAF_COUNT_SAFETY_PERCENT: usize = 5;
 
-/// How many tiles of its own size a tile must be away from the camera before it is split, per
-/// chunk of view radius: `SPLIT_RATIO = view_radius / 2` (decision 0015). A level-1 tile is two
+/// How many tiles of its own size a level-1 tile must be away from the camera before it is
+/// split, per chunk of view radius: `view_radius / 2` (decision 0015). A level-1 tile is two
 /// chunks wide, so it splits within `view_radius` chunks and the level-0 leaves form a disc of
-/// about `view_radius` chunks. Each coarser ring is twice as wide as the one inside it, which
-/// keeps the size of a cell on the screen about constant (the "screen error" of the decision).
+/// about `view_radius` chunks. Coarser levels use [`LOD_SPLIT_TILES`] (decision 0019).
 const SPLIT_RATIO_PER_RADIUS_CHUNK: f64 = 0.5;
+
+/// The split threshold of levels 2 and up, in tiles of their own size, unless the level below
+/// needs more (decision 0019): the level-1 threshold at radius 8 (`8 * 0.5 + 0.375`), so the
+/// default selection is the one of decision 0015. A fixed ratio keeps a ring at about 231 tiles
+/// at every radius, and each ring twice as wide as the one inside it, which keeps the size of a
+/// cell on the screen about constant (the "screen error").
+const LOD_SPLIT_TILES: f64 = 4.375;
+
+/// Margin in tiles of the parent level that a level's threshold keeps beyond the half of the
+/// level below (`R(k) >= R(k-1) / 2 + 1`), so a ring is never thinner than one parent tile and
+/// neighbouring leaves differ by at most one level (decision 0019; the balance tests check it).
+const PARENT_MARGIN_TILES: f64 = 1.0;
+
+/// Number of levels a selection has: `0..=MAX_LOD_LEVEL`.
+const LEVEL_COUNT: usize = MAX_LOD_LEVEL as usize + 1;
 
 /// Extra distance, in tiles of the level being split, added to the split threshold.
 ///
@@ -129,8 +144,8 @@ struct Selector {
     camera: CameraColumn,
     /// Squared horizon in blocks.
     horizon_squared: i64,
-    /// Squared split threshold in tiles of the tile's own level.
-    split_squared: f64,
+    /// Squared split threshold in tiles of the tile's own level, by level (0 is unused).
+    split_squared: [f64; LEVEL_COUNT],
     /// Leaves with their squared distance (nearest point, blocks) for the final sort.
     leaves: Vec<(i64, TilePos)>,
 }
@@ -164,7 +179,7 @@ impl Selector {
         let half_tiles_squared = (gap_x * gap_x + gap_z * gap_z) as f64;
         let distance_squared =
             half_tiles_squared / (HALF_TILES_PER_TILE * HALF_TILES_PER_TILE) as f64;
-        distance_squared < self.split_squared
+        distance_squared < self.split_squared[usize::from(level)]
     }
 
     fn visit(&mut self, level: u8, x: i64, z: i64) {
@@ -186,6 +201,21 @@ impl Selector {
             self.leaves.push((distance, TilePos::new(level, pos)));
         }
     }
+}
+
+/// The split threshold of every level in tiles of its own size: level 1 follows the radius,
+/// each coarser level is [`LOD_SPLIT_TILES`] or the half of the level below plus
+/// [`PARENT_MARGIN_TILES`], whichever is larger. Level 0 never splits (its entry is 0).
+fn split_thresholds(radius: i32) -> [f64; LEVEL_COUNT] {
+    let mut tiles = [0.0; LEVEL_COUNT];
+    let mut below = f64::from(radius.max(0)) * SPLIT_RATIO_PER_RADIUS_CHUNK + SNAP_SLACK_TILES;
+    for (level, slot) in tiles.iter_mut().enumerate().skip(1) {
+        if level > 1 {
+            below = LOD_SPLIT_TILES.max(below / 2.0 + PARENT_MARGIN_TILES);
+        }
+        *slot = below;
+    }
+    tiles
 }
 
 /// The tiles to show around `camera` (only its column counts, the `y` is ignored), nearest
@@ -219,19 +249,14 @@ pub fn select_tiles(
     horizon_blocks: i32,
 ) -> Vec<TilePos> {
     let radius = view_radius_chunks.clamp(MIN_BALANCED_RADIUS, MAX_VIEW_RADIUS_CHUNKS);
-    select_with_radius(camera, radius, horizon_blocks)
-}
-
-/// [`select_tiles`] without the radius clamp (the tests use it to show why the minimum exists).
-fn select_with_radius(camera: ChunkPos, radius: i32, horizon_blocks: i32) -> Vec<TilePos> {
     let horizon = i64::from(horizon_blocks.clamp(0, MAX_HORIZON_BLOCKS));
-    let split_tiles = f64::from(radius.max(0)) * SPLIT_RATIO_PER_RADIUS_CHUNK + SNAP_SLACK_TILES;
     let mut selector = Selector {
         camera: CameraColumn::new(camera),
         horizon_squared: horizon * horizon,
-        split_squared: split_tiles * split_tiles,
+        split_squared: split_thresholds(radius).map(|tiles| tiles * tiles),
         leaves: Vec::new(),
     };
+
     let root_extent = extent_blocks(MAX_LOD_LEVEL);
     let [centre_x, centre_z] = selector.camera.centre;
     let root_range = |centre: i64| {
@@ -346,9 +371,16 @@ mod tests {
     const SAMPLE_STEP_BLOCKS: i64 = 24;
     /// The cost the decision expects of one selection, in microseconds.
     const MAX_SELECTION_MICROS: u128 = 1000;
-    /// Camera positions repeat with the root tile (the selection depends on the camera only
-    /// modulo this many chunks): the number of distinct positions per axis.
-    const RESIDUES: i32 = 1 << MAX_LOD_LEVEL;
+    /// The coarsest leaf level at the horizons the exhaustive tests use (at most
+    /// [`EXHAUSTIVE_HORIZON`]): every coarser tile splits there, checked by [`all_residues`]'
+    /// users.
+    const RESIDUE_LEVEL: u8 = 4;
+    /// The largest horizon of the tests over every camera position: its leaves are of level
+    /// [`RESIDUE_LEVEL`] or finer (level-5 tiles split within `4.375 * 1024` blocks).
+    const EXHAUSTIVE_HORIZON: i32 = 2048;
+    /// With leaves of level [`RESIDUE_LEVEL`] at most, the selection depends on the camera only
+    /// modulo a tile of that level: the number of distinct positions per axis.
+    const RESIDUES: i32 = 1 << RESIDUE_LEVEL;
     /// How far, in chunks, a level-0 leaf may lie beyond the view radius (centre of the
     /// column to centre of the camera column). Measured over every position in the root
     /// tile grid and radii 0 to 16: see the test.
@@ -399,13 +431,20 @@ mod tests {
         cameras
     }
 
-    /// One camera for every position in the root tile grid, in negative columns far from
-    /// the origin.
+    /// One camera for every position in the grid of tiles of [`RESIDUE_LEVEL`], in negative
+    /// columns far from the origin. Valid for horizons up to [`EXHAUSTIVE_HORIZON`]
+    /// ([`assert_residue_levels`]).
     fn all_residues() -> Vec<ChunkPos> {
         let base = -RESIDUES * 40;
         (0..RESIDUES)
             .flat_map(|dz| (0..RESIDUES).map(move |dx| ChunkPos::new(base + dx, 0, base + dz)))
             .collect()
+    }
+
+    /// Panics if `tiles` has a leaf coarser than [`RESIDUE_LEVEL`], which would make
+    /// [`all_residues`] miss positions.
+    fn assert_residue_levels(tiles: &[TilePos]) {
+        assert!(tiles.iter().all(|t| t.level() <= RESIDUE_LEVEL));
     }
 
     /// Whether any two touching leaves differ by more than one level.
@@ -494,6 +533,7 @@ mod tests {
         for camera in all_residues() {
             for radius in MIN_BALANCED_RADIUS..=3 {
                 let tiles = select_tiles(camera, radius, 1536);
+                assert_residue_levels(&tiles);
                 assert!(!has_two_level_step(&tiles), "{camera:?} r{radius}");
             }
         }
@@ -507,19 +547,12 @@ mod tests {
     }
 
     #[test]
-    fn radius_zero_would_break_the_balance_which_is_why_it_is_clamped() {
-        let broken = all_residues().into_iter().any(|camera| {
-            has_two_level_step(&select_with_radius(camera, MIN_BALANCED_RADIUS - 1, 1536))
-        });
-        assert!(broken, "the minimum radius could be lowered");
-    }
-
-    #[test]
     fn every_wanted_column_is_a_level_0_leaf_and_the_margin_is_bounded() {
         let mut widest: f64 = 0.0;
         for camera in all_residues() {
             for radius in 0..=MAX_RADIUS {
-                let tiles = select_tiles(camera, radius, MAX_HORIZON_BLOCKS);
+                let tiles = select_tiles(camera, radius, EXHAUSTIVE_HORIZON);
+                assert_residue_levels(&tiles);
                 let level0: HashSet<ChunkPos> = tiles
                     .iter()
                     .filter(|t| t.level() == 0)
@@ -590,7 +623,7 @@ mod tests {
 
     #[test]
     fn moving_inside_a_level_k_tile_keeps_the_leaves_of_level_k_and_up() {
-        // The largest horizon, so that level-4 leaves lie wholly inside it too.
+        // The largest horizon, so that leaves of every level lie wholly inside it too.
         let horizon = MAX_HORIZON_BLOCKS;
         for level in 1..=MAX_LOD_LEVEL {
             let size = 1_i32 << level;
@@ -598,10 +631,12 @@ mod tests {
                 ChunkPos::new(-3 * size, 0, 2 * size),
                 ChunkPos::new(5 * size, 0, -7 * size),
             ] {
-                // Every column of the level-k tile that starts at `base`.
+                // The corners, the middle and the inner neighbours of the corner of the level-k
+                // tile that starts at `base` (every column would be 16,384 at level 7).
                 assert!(!inner_leaves(base, base, level, RADIUS, horizon).is_empty());
-                for dz in 0..size {
-                    for dx in 0..size {
+                let offsets = [0, 1, size / 2, size - 1];
+                for dz in offsets {
+                    for dx in offsets {
                         let moved = ChunkPos::new(base.x + dx, 0, base.z + dz);
                         assert_eq!(
                             inner_leaves(base, moved, level, RADIUS, horizon),
@@ -637,8 +672,8 @@ mod tests {
     }
 
     /// Leaf counts of one selection: the total and the count per level.
-    fn counts(camera: ChunkPos, radius: i32, horizon: i32) -> (usize, [usize; 5]) {
-        let mut per_level = [0_usize; MAX_LOD_LEVEL as usize + 1];
+    fn counts(camera: ChunkPos, radius: i32, horizon: i32) -> (usize, [usize; LEVEL_COUNT]) {
+        let mut per_level = [0_usize; LEVEL_COUNT];
         for tile in select_tiles(camera, radius, horizon) {
             per_level[usize::from(tile.level())] += 1;
         }
@@ -646,7 +681,11 @@ mod tests {
     }
 
     /// The worst total over `cameras`, with its per-level counts.
-    fn worst_counts(cameras: &[ChunkPos], radius: i32, horizon: i32) -> (usize, [usize; 5]) {
+    fn worst_counts(
+        cameras: &[ChunkPos],
+        radius: i32,
+        horizon: i32,
+    ) -> (usize, [usize; LEVEL_COUNT]) {
         cameras
             .iter()
             .map(|camera| counts(*camera, radius, horizon))
@@ -654,15 +693,17 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// The worst leaf counts over every position in the root tile grid, radius by horizon
-    /// (radius 8, 12, 16 by horizon 2048, 4096): the numbers of the table in decision 0015.
+    /// The worst leaf counts over every position in the grid of [`RESIDUE_LEVEL`] tiles,
+    /// radius by horizon (radius 8, 12, 16 by horizon 2048, 4096). Radius 8 has the numbers of
+    /// decision 0015; at 12 and 16 the fixed split ratio past level 1 (decision 0019) keeps
+    /// every ring from level 2 at about 231 tiles (decision 0015: 2,029 and 3,116 at 4096).
     const WORST_COUNTS: [(i32, i32, usize); 6] = [
         (8, 2048, 934),
         (8, 4096, 1165),
-        (12, 2048, 1582),
-        (12, 4096, 2029),
-        (16, 2048, 2367),
-        (16, 4096, 3116),
+        (12, 2048, 1150),
+        (12, 4096, 1381),
+        (16, 2048, 1546),
+        (16, 4096, 1777),
     ];
 
     #[test]
@@ -687,29 +728,41 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "every position in the root tile grid, slow in debug"]
+    #[ignore = "every position in the grid of RESIDUE_LEVEL tiles, slow in debug"]
     fn counts_are_exact_over_every_position() {
         let cameras = all_residues();
-        for (radius, horizon, worst) in WORST_COUNTS {
+        let mut measured = Vec::new();
+        for (radius, horizon, _) in WORST_COUNTS {
             let (total, per_level) = worst_counts(&cameras, radius, horizon);
             println!("radius {radius} horizon {horizon}: {per_level:?} total {total}");
-            assert_eq!(total, worst, "r{radius} h{horizon}");
+            measured.push((radius, horizon, total));
         }
+        assert_eq!(measured, WORST_COUNTS);
     }
 
     #[test]
     fn the_counts_stay_near_the_decisions_estimates_at_radius_8() {
-        // The estimates (650 at 2048, 800 at 4096) were too low by about 45 percent; the real
-        // numbers are in WORST_COUNTS, the estimate remains a bound at 1.5 times.
-        for (horizon, estimate) in [(2048, 650_usize), (4096, 800)] {
-            let (total, _) = worst_counts(&cameras(), RADIUS, horizon);
+        // The estimates of decision 0015 (650 at 2048, 800 at 4096) were too low by about 45
+        // percent; the real numbers are in WORST_COUNTS, the estimate remains a bound at 1.5
+        // times. Decision 0019 estimated the farther horizons from the measured 4096.
+        for (horizon, estimate) in [
+            (2048, 650_usize),
+            (4096, 800),
+            (8192, 1410),
+            (16384, 1640),
+            (32768, 1870),
+        ] {
+            let (total, per_level) = worst_counts(&cameras(), RADIUS, horizon);
+            println!("radius 8 horizon {horizon}: {per_level:?} total {total}");
             assert!(total * 2 <= estimate * 3, "{total} vs {estimate}");
         }
     }
 
     #[test]
     fn max_horizon_keeps_every_position_inside_the_mesh_budget() {
-        let cameras = all_residues();
+        // The answers reach levels above `RESIDUE_LEVEL`, so many cameras instead of every
+        // position (the count varies by under 1 percent, the margin is 5).
+        let cameras = cameras();
         for radius in [MIN_BALANCED_RADIUS, 4, 8, 12, 16] {
             let horizon = max_horizon_for(radius);
             assert_eq!(horizon % HORIZON_STEP_BLOCKS, 0);
@@ -734,14 +787,16 @@ mod tests {
 
     #[test]
     fn max_horizon_values_for_the_known_radii() {
-        // Radius 8 (and below) keeps the full horizon; radius 16 is cut below 4096 by the
-        // budget (3116 > 3000); the horizon never grows with the radius.
-        assert_eq!(max_horizon_for(RADIUS), MAX_HORIZON_BLOCKS);
-        assert!(max_horizon_for(MAX_RADIUS) < MAX_HORIZON_BLOCKS);
+        // The horizon never grows with the radius.
         let horizons: Vec<i32> = (MIN_BALANCED_RADIUS..=MAX_VIEW_RADIUS_CHUNKS)
             .map(max_horizon_for)
             .collect();
         println!("max horizon by radius: {horizons:?}");
+        // Every radius the game allows keeps the full horizon (radius 16 measured 3,860 meshes
+        // at the fill); only the selection's own larger radii are cut by the budget.
+        assert_eq!(max_horizon_for(RADIUS), MAX_HORIZON_BLOCKS);
+        assert_eq!(max_horizon_for(MAX_RADIUS), MAX_HORIZON_BLOCKS);
+        assert!(max_horizon_for(MAX_VIEW_RADIUS_CHUNKS) < MAX_HORIZON_BLOCKS);
         assert!(horizons.windows(2).all(|pair| pair[0] >= pair[1]));
         // The largest radius is cut to the same horizon as itself, however large the request.
         assert_eq!(
@@ -876,10 +931,11 @@ mod tests {
         assert_eq!(counts_by_level(&added, 0) % 4, 0);
     }
 
-    /// The highest level whose tile border a step from column `x` to `x + 1` crosses: the
-    /// camera's tile of level `k` changes when `x + 1` is a multiple of `2^k`.
+    /// The highest level whose tile border a step from column `x` to `x + 1` crosses, at most
+    /// [`RESIDUE_LEVEL`] (the coarsest leaf level at the tested horizon): the camera's tile of
+    /// level `k` changes when `x + 1` is a multiple of `2^k`.
     fn crossed_level(x: i32) -> u8 {
-        (0..=MAX_LOD_LEVEL)
+        (0..=RESIDUE_LEVEL)
             .rev()
             .find(|level| i64::from(x + 1).rem_euclid(tile_chunks(*level)) == 0)
             .unwrap_or(0)
@@ -887,16 +943,17 @@ mod tests {
 
     #[test]
     fn a_step_of_one_chunk_changes_only_leaves_up_to_the_crossed_level_or_at_the_edge() {
-        // What S7 will load or drop per chunk crossed, over every position in the root tile
-        // grid, one step along x at radius 8 and horizon 2048. A split of a level-k tile
+        // What S7 will load or drop per chunk crossed, over every position in the grid of
+        // `RESIDUE_LEVEL` tiles, one step along x at radius 8 and horizon 2048. A split of a level-k tile
         // changes with the camera tile of level k, so the changed leaves have a level up to
         // the crossed one; the horizon cut changes tiles within one column of the edge.
-        let horizon = i64::from(DEFAULT_HORIZON_BLOCKS);
-        let mut most = [0_usize; MAX_LOD_LEVEL as usize + 1];
+        let horizon = i64::from(EXHAUSTIVE_HORIZON);
+        let mut most = [0_usize; LEVEL_COUNT];
         for camera in all_residues() {
             let next = ChunkPos::new(camera.x + 1, 0, camera.z);
-            let from = select_tiles(camera, RADIUS, DEFAULT_HORIZON_BLOCKS);
-            let to = select_tiles(next, RADIUS, DEFAULT_HORIZON_BLOCKS);
+            let from = select_tiles(camera, RADIUS, EXHAUSTIVE_HORIZON);
+            let to = select_tiles(next, RADIUS, EXHAUSTIVE_HORIZON);
+            assert_residue_levels(&from);
             let (added, removed) = diff(&from, &to);
             let crossed = crossed_level(camera.x);
             let centre = CameraColumn::new(camera).centre;
@@ -919,8 +976,7 @@ mod tests {
     /// The most leaves added or removed by a one-chunk step, by the highest level border
     /// crossed (measured, see the test). A step inside one level-1 tile moves only the
     /// horizon edge (at most 6 leaves); each level up adds the tiles that split or merge there.
-    const STEP_CHANGES_BY_CROSSED_LEVEL: [usize; MAX_LOD_LEVEL as usize + 1] =
-        [6, 48, 93, 141, 141];
+    const STEP_CHANGES_BY_CROSSED_LEVEL: [usize; LEVEL_COUNT] = [6, 48, 93, 141, 141, 0, 0, 0];
 
     /// Cost of one selection. Release only: `cargo test -p vox-game --release lod -- --ignored
     /// --nocapture`.

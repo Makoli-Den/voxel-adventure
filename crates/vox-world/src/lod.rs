@@ -27,11 +27,12 @@ use crate::registry::FaceTextures;
 use crate::terrain::{Layers, TerrainBlocks, block_at_depth};
 use crate::world::Neighbours;
 
-/// The coarsest level. Its cells are `2^4 = 16` blocks and its tile covers
-/// `32 * 16 = 512` blocks per axis, so a quadtree of such tiles reaches the 2048 to 4096
-/// block horizon of decision 0015 with a handful of root tiles. Levels above it would make
-/// cells larger than the terrain's smallest hills.
-pub const MAX_LOD_LEVEL: u8 = 4;
+/// The coarsest level. Its cells are `2^7 = 128` blocks wide and its tile covers
+/// `32 * 128 = 4096` blocks per axis, so a quadtree of such tiles reaches a horizon of 32 km
+/// (decision 0019) with a handful of root tiles. Cells this wide are coarser than the hills, but
+/// a level is used only where a cell covers a few pixels on the screen; levels above the
+/// horizon's need are never selected.
+pub const MAX_LOD_LEVEL: u8 = 7;
 
 /// `CHUNK_SIZE` in `i64`, the type cell indices are computed in: the cell index of a tile
 /// at the end of the `i32` range does not fit `i32`.
@@ -373,7 +374,7 @@ impl CornerRows {
     /// Samples the row of corners at world `z` into `upper`.
     fn sample(&mut self, landscape: &Landscape, origin_x: i32, z: i32, cell: i32) {
         for (i, slot) in self.upper.iter_mut().enumerate() {
-            // `i <= 32` and `cell <= 16`: far inside `i32`.
+            // `i <= 32` and `cell <= 128`: far inside `i32`.
             let x = origin_x.saturating_add(i as i32 * cell);
             *slot = landscape.column(x, z);
         }
@@ -601,9 +602,9 @@ mod tests {
     fn cell_size_is_a_power_of_two_and_clamped() {
         assert_eq!(cell_size(0), 1);
         assert_eq!(cell_size(1), 2);
-        assert_eq!(cell_size(MAX_LOD_LEVEL), 16);
-        assert_eq!(cell_size(MAX_LOD_LEVEL + 1), 16);
-        assert_eq!(cell_size(u8::MAX), 16);
+        assert_eq!(cell_size(MAX_LOD_LEVEL), 128);
+        assert_eq!(cell_size(MAX_LOD_LEVEL + 1), 128);
+        assert_eq!(cell_size(u8::MAX), 128);
     }
 
     #[test]
@@ -1186,13 +1187,17 @@ mod tests {
     /// for 50; no cell height reaches it (see above).
     const LEDGE_MAX_SHARE: f64 = 0.6;
 
+    /// The finer level of the coarsest border [`mean_ledge`] measures: the borders 0|1 to 3|4 that
+    /// [`LEDGE_MEAN_CENTRE`] was measured on (the levels above 4 came later, decision 0019).
+    const LEDGE_LAST_FINE_LEVEL: u8 = 3;
+
     /// The mean top height difference in blocks across level borders: for each border between
     /// a level `k` tile (west) and a level `k + 1` tile (east), every fine column along it is
     /// compared with the coarse column it touches.
     fn mean_ledge() -> f64 {
         let (mut sum, mut count) = (0_i64, 0_i64);
         for seed in SHARE_SEEDS {
-            for level in 0..MAX_LOD_LEVEL {
+            for level in 0..=LEDGE_LAST_FINE_LEVEL {
                 for (cx, cz) in [(0, 0), (5, -2), (-3, 4)] {
                     for half in 0..2 {
                         // The coarse tile `(cx, cz)` of `level + 1`; the fine tile (west of it)
