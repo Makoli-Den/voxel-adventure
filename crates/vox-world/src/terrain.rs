@@ -455,7 +455,7 @@ fn column_span_with(
         for dx in -TREE_MARGIN..CHUNK_SIZE_I32 + TREE_MARGIN {
             let info = column(origin_x.saturating_add(dx), origin_z.saturating_add(dz));
             if ring.contains(&dx) && ring.contains(&dz) {
-                lowest = lowest.min(info.top());
+                lowest = lowest.min(lowest_seen(&info));
             }
             if inner.contains(&dx) && inner.contains(&dz) {
                 highest = highest.max(top_with_tree(&info));
@@ -466,6 +466,23 @@ fn column_span_with(
         }
     }
     span_of(lowest, highest)
+}
+
+/// How far below the water surface a column's span reaches: one chunk. Water turns opaque within
+/// a few blocks (decision 0020), so a bed deeper than this is never seen; the layer below the
+/// span is the solid stand-in, which stops the depth count there.
+const WATER_SPAN_DEPTH: i32 = CHUNK_SIZE_I32;
+
+/// The lowest height of a column that has a face to see: the ground, but under water no lower than
+/// [`WATER_SPAN_DEPTH`] below the surface. A sea column therefore reaches down to its bed (or
+/// the chunk under the surface), so the bed and the water depth are meshed.
+fn lowest_seen(info: &ColumnInfo) -> i32 {
+    if info.has_water() {
+        info.ground
+            .max(info.water_level.saturating_sub(WATER_SPAN_DEPTH))
+    } else {
+        info.ground
+    }
 }
 
 /// The chunk layers of the heights `lowest..=highest`, clamped to the world.
@@ -1134,14 +1151,23 @@ mod tests {
     }
 
     #[test]
-    fn water_counts_as_the_top_of_a_column() {
-        // A lake bed at 20 under water up to 40: the visible top is 40 (layer 1), not 20.
-        let sea = |_: i32, _: i32| ColumnInfo {
+    fn a_span_under_water_reaches_the_bed_but_at_most_one_chunk_under_the_surface() {
+        // A lake bed at 20 under water up to 40: the span reaches the bed (layer 0) so the bed
+        // and the water depth are meshed.
+        let lake = |_: i32, _: i32| ColumnInfo {
             ground: 20,
             water_level: 40,
             biome: Biome::Ocean,
         };
-        assert_eq!(column_span_with(sea, 0, 0), 1..=1);
+        assert_eq!(column_span_with(lake, 0, 0), 0..=1);
+        // A bed at 5 under water up to 70 is hidden by the water: the span stops 32 under the
+        // surface, at 38 (layer 1).
+        let deep = |_: i32, _: i32| ColumnInfo {
+            ground: 5,
+            water_level: 70,
+            biome: Biome::Ocean,
+        };
+        assert_eq!(column_span_with(deep, 0, 0), 1..=2);
     }
 
     #[test]
@@ -1226,7 +1252,13 @@ mod tests {
                             info.top()
                         };
                         if ring {
-                            lowest = lowest.min(info.top());
+                            // The ground, but under water at most 32 below the surface.
+                            let seen = if info.has_water() {
+                                info.ground.max(info.water_level - 32)
+                            } else {
+                                info.ground
+                            };
+                            lowest = lowest.min(seen);
                         }
                         if inner || info.biome.has_trees() {
                             highest = highest.max(tree);

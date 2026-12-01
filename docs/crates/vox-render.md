@@ -168,7 +168,7 @@ cells means "deep"). The built-in `water.frag`:
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `SURFACE_ALPHA` | 0.3 | least alpha from above, so the shallowest water shows |
+| `SURFACE_ALPHA` | 0.45 | least alpha from above, so the shallowest water shows |
 | `WATER_HALF_PATH` | 4 blocks | path that hides half of what lies behind |
 | `MIN_SINE` | 0.05 | least sine of the view angle, a finite path at grazing views |
 | `UNDERSIDE_ALPHA` | 0.5 | alpha seen from below |

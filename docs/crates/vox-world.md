@@ -81,7 +81,9 @@ pub fn biome_at(seed: u32, x: i32, z: i32) -> Biome;
 - `generate_column`: the same chunks as `generate_chunk` per layer, lowest first, but the
   landscape and trees are computed once for the whole column.
 - `column_span`: chunk layers of the column that can hold a visible face. Below it everything is
-  non-air, above it air. Valid only while terrain is a heightmap (no caves).
+  non-air, above it air. Under water the span reaches the bed, but at most one chunk
+  (`WATER_SPAN_DEPTH`, 32 blocks) under the surface, since deeper beds are hidden by the water
+  (decision 0020); so a sea column has the layer under the surface. Valid only while terrain is a heightmap (no caves).
 - `generate_terrain`: the chunk that holds `spawn_point(seed)`; for tests, examples and benchmarks.
 - `spawn_point`: the block just above the nearest grassy column (no trunk), at least
   `SPAWN_MIN_ABOVE_SEA` (6) over the sea, searched on square rings; falls back to the origin column.
