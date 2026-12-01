@@ -40,16 +40,20 @@ pub enum Biome {
     River,
     /// The bed of a lake (water above the ground, at the lake's own level).
     Lake,
-    /// A strip of sand just above the sea level, also on low river banks.
+    /// A strip of sand just above the sea level on part of the coasts.
     Beach,
+    /// A coastal bank of gravel: the part of the coasts that is not sand (the rest is grass).
+    Shingle,
     /// Grassland with a few trees.
     Plains,
     /// Grassland with many trees.
     Forest,
     /// Hot and dry: sand and no trees.
     Desert,
-    /// High ground: bare stone, snow on the peaks.
+    /// High or steep ground: bare stone. Where the rock starts varies with noise and slope.
     Mountains,
+    /// Rock high enough to carry snow. Where the snow starts varies with noise and slope.
+    SnowPeaks,
 }
 
 impl Biome {
@@ -100,10 +104,16 @@ const TEMPERATURE_STREAM: u32 = 6;
 const HUMIDITY_STREAM: u32 = 7;
 /// Stream of the lake hash and of the lake shape noise.
 const LAKE_STREAM: u32 = 8;
+/// Stream of the noise that moves the line where grass turns to rock.
+const ROCK_LINE_STREAM: u32 = 10;
+/// Stream of the noise that moves the snow line.
+const SNOW_LINE_STREAM: u32 = 11;
+/// Stream of the noise that picks sand, gravel or grass for the coastal banks.
+const BANK_STREAM: u32 = 12;
 
-/// Land against sea. The biggest cell is 512 blocks, so seas and continents are about a
+/// Land against sea. The biggest cell is 1024 blocks, so seas and continents are about two
 /// thousand blocks wide; the finer octaves make bays and islands.
-const CONTINENT: Fractal = Fractal::new(CONTINENT_STREAM, &[(512, 8.0), (128, 3.0), (32, 1.0)]);
+const CONTINENT: Fractal = Fractal::new(CONTINENT_STREAM, &[(1024, 8.0), (256, 3.0), (32, 1.0)]);
 /// Rolling hills, from broad swells to small bumps.
 const HILLS: Fractal = Fractal::new(HILLS_STREAM, &[(64, 4.0), (16, 2.0), (8, 1.0)]);
 /// Where mountains rise: ranges a few hundred blocks wide.
@@ -119,18 +129,21 @@ const HUMIDITY: Fractal = Fractal::new(HUMIDITY_STREAM, &[(256, 1.0), (128, 1.0)
 
 /// Value of [`CONTINENT`] where the land meets the sea. Below it is ocean, so about a third
 /// of the world is sea (measured, see the tests).
-const COAST: f32 = 0.45;
+const COAST: f32 = 0.36;
 /// How far above the sea level the land rises from the coast to the highest continent value.
 const LAND_RISE: f32 = 14.0;
-/// How far below the sea level the ocean floor drops from the coast to the lowest continent value.
-const OCEAN_DEPTH: f32 = 44.0;
+/// How far below the sea level the ocean floor drops at its deepest: down to [`MIN_SURFACE`].
+const OCEAN_DEPTH: f32 = (SEA_LEVEL - MIN_SURFACE) as f32;
+/// Range of [`CONTINENT`] below the coast over which the sea floor falls from the sea level to
+/// [`OCEAN_DEPTH`] (smoothly: a gentle shelf at the coast, then a steep drop, then a flat floor).
+const OCEAN_SHELF_RANGE: f32 = 0.1;
 /// Range of [`CONTINENT`] above the coast over which the land counts as inland (hills at full
 /// height, mountains and rivers allowed). A flat coast makes room for beaches.
 const INLAND_RANGE: f32 = 0.12;
 /// Height range of the hills on land, in blocks (peak to peak).
 const LAND_HILL_AMPLITUDE: f32 = 12.0;
 /// Height range of the swells of the sea floor, in blocks.
-const OCEAN_HILL_AMPLITUDE: f32 = 3.0;
+const OCEAN_HILL_AMPLITUDE: f32 = 6.0;
 /// Mountains start where [`MOUNTAIN_MASK`] passes this value and are full at [`MOUNTAIN_FULL`].
 const MOUNTAIN_START: f32 = 0.52;
 /// Value of [`MOUNTAIN_MASK`] from which a range has its full height.
@@ -149,22 +162,46 @@ const MOUNTAIN_PEAK_RISE: f32 = 66.0;
 /// A river valley is where the distance of [`RIVER`] from the middle of its range
 /// (`0.0` there, `1.0` at the ends) is below this: the valley's width.
 const RIVER_WIDTH: f32 = 0.05;
-/// How far below the sea level the river bed lies, in blocks.
-const RIVER_DEPTH: i32 = 3;
+/// How far below the sea level the river bed lies in the middle of the valley, in blocks.
+const RIVER_DEPTH: i32 = 7;
 
 // ---- Biomes ----
 
-/// The ground height from which a column is mountain, in blocks.
-pub(crate) const MOUNTAIN_LINE: i32 = 96;
-/// The ground height from which mountains are covered with snow, in blocks.
-pub(crate) const SNOW_LINE: i32 = 128;
-/// Coastal land up to this many blocks above the sea level is beach.
+/// Mean ground height from which grass gives way to rock, in blocks.
+const ROCK_LINE_BASE: i32 = 96;
+/// Width of the band the rock line moves in with its noise, in blocks (peak to peak).
+const ROCK_LINE_SPREAD: i32 = 24;
+/// How much lower the rock line lies where the mountain field is at full strength (steep
+/// ground is bare sooner), in blocks.
+const ROCK_SLOPE_DROP: f32 = 14.0;
+/// Cell size of the rock line noise, in blocks.
+const ROCK_LINE_CELL: i32 = 64;
+/// Highest ground that can be grass: the rock line at its highest. Trees stand on grass only.
+pub(crate) const GRASS_MAX_GROUND: i32 = ROCK_LINE_BASE + ROCK_LINE_SPREAD / 2 - 1;
+/// Mean ground height from which rock is covered with snow, in blocks.
+const SNOW_LINE_BASE: i32 = 128;
+/// Width of the band the snow line moves in with its noise, in blocks (peak to peak).
+const SNOW_LINE_SPREAD: i32 = 28;
+/// How much higher the snow line lies on sharp ridges (snow slides off steep rock), in blocks,
+/// at the full strength of the ridge field.
+const SNOW_RIDGE_RISE: f32 = 10.0;
+/// Cell size of the snow line noise, in blocks.
+const SNOW_LINE_CELL: i32 = 32;
+/// Coastal land up to this many blocks above the sea level is a bank (sand, gravel or grass).
 const BEACH_HEIGHT: i32 = 2;
+/// Cell size of the bank noise, in blocks: a stretch of coast keeps one kind of bank this long.
+const BANK_CELL: i32 = 64;
+/// Banks with a noise value below this are sand (the share of the coasts is measured, see the
+/// tests).
+const BANK_SAND_BELOW: f32 = 0.4;
+/// Banks with a noise value from [`BANK_SAND_BELOW`] up to this are gravel; above it they are
+/// grass (the climate decides).
+const BANK_GRAVEL_BELOW: f32 = 0.55;
 /// How far above the coast value of the continent field land still counts as coastal, so
 /// beaches lie along coasts only.
 const BEACH_COAST_RANGE: f32 = 0.03;
-/// Sea floor up to this many blocks below the sea level is sand, deeper it is gravel.
-pub(crate) const SAND_DEPTH: i32 = 10;
+/// A floor under water up to this many blocks deep is sand, deeper it is gravel.
+pub(crate) const SAND_DEPTH: i32 = 3;
 /// Temperature from which dry land is desert.
 const DESERT_TEMPERATURE: f32 = 0.55;
 /// Humidity below which hot land is desert.
@@ -181,11 +218,11 @@ pub(crate) const LAKE_CELL: i32 = 256;
 /// `log2(LAKE_CELL)`: the shift that turns a block coordinate into a lake cell.
 const LAKE_CELL_SHIFT: u32 = LAKE_CELL.trailing_zeros();
 /// Chance out of 256 that a lake cell holds a lake (before the land check).
-const LAKE_CHANCE_PER_256: u32 = 110;
+const LAKE_CHANCE_PER_256: u32 = 70;
 /// Radius of the smallest lake bowl in blocks, and how much bigger the biggest may be.
-const LAKE_MIN_RADIUS: i32 = 10;
+const LAKE_MIN_RADIUS: i32 = 14;
 /// See [`LAKE_MIN_RADIUS`].
-const LAKE_EXTRA_RADIUS: i32 = 14;
+const LAKE_EXTRA_RADIUS: i32 = 18;
 /// Width of the raised rim that holds the water in, in blocks.
 const LAKE_RIM: f32 = 5.0;
 /// The most a lake's shape noise changes its radius: the radius is scaled by
@@ -194,12 +231,12 @@ const LAKE_WARP: f32 = 0.5;
 /// Cell size of the lake shape noise, in blocks.
 const LAKE_SHAPE_CELL: i32 = 16;
 /// How much deeper than its shore the middle of a lake is, in blocks.
-const LAKE_DEPTH: f32 = 4.0;
+const LAKE_DEPTH: f32 = 10.0;
 /// A lake needs this much ground above the sea level around it, so its level lies above the
 /// sea and rivers cannot drain it.
 const LAKE_MIN_GROUND_ABOVE_SEA: i32 = 4;
 /// A lake needs the ground around it below this height (no lakes in the mountains).
-const LAKE_MAX_GROUND: i32 = MOUNTAIN_LINE - 8;
+const LAKE_MAX_GROUND: i32 = ROCK_LINE_BASE - 8;
 /// Number of lake cells along one axis that a scanned area may touch. Areas are a chunk plus
 /// the tree margin (36 blocks) or a level-of-detail tile (up to 512 blocks, aligned to its own
 /// size), which touch two cells at most (checked in `lod.rs`, where the widest area is made).
@@ -269,6 +306,10 @@ struct Natural {
     ground: i32,
     /// Whether the column lies in a river valley on land.
     in_river: bool,
+    /// How strongly the column lies in a mountain range, 0 to 1.
+    mountain: f32,
+    /// Sharpness of the ridge field in the mountains, 0 to 1 (0 outside them).
+    ridge: f32,
     /// Whether the column is within [`BEACH_COAST_RANGE`] of the coast: only there is low land a
     /// beach (and not a grassy riverbank or inland flat).
     coastal: bool,
@@ -311,7 +352,7 @@ impl Landscape {
                 (None, false) => Biome::Ocean,
             }
         } else {
-            land_biome(self.seed, x, z, ground, natural.coastal)
+            land_biome(self.seed, x, z, ground, &natural)
         };
         ColumnInfo {
             ground,
@@ -413,7 +454,8 @@ fn natural(seed: u32, x: i32, z: i32) -> Natural {
     let base = if continent >= COAST {
         SEA_LEVEL as f32 + (continent - COAST) / (1.0 - COAST) * LAND_RISE
     } else {
-        SEA_LEVEL as f32 - (COAST - continent) / COAST * OCEAN_DEPTH
+        let shelf = smoothstep(ramp(COAST - continent, 0.0, OCEAN_SHELF_RANGE));
+        SEA_LEVEL as f32 - shelf * OCEAN_DEPTH
     };
     let amplitude = lerp(OCEAN_HILL_AMPLITUDE, LAND_HILL_AMPLITUDE, inland);
     let hills = (HILLS.sample(seed, x, z) - 0.5) * amplitude;
@@ -427,6 +469,7 @@ fn natural(seed: u32, x: i32, z: i32) -> Natural {
         COAST + MOUNTAIN_INLAND_START + MOUNTAIN_INLAND_RANGE,
     );
     let mut mountain = 0.0;
+    let mut ridge = 0.0;
     if inland_mountain > 0.0 {
         let range = smoothstep(ramp(
             MOUNTAIN_MASK.sample(seed, x, z),
@@ -437,7 +480,7 @@ fn natural(seed: u32, x: i32, z: i32) -> Natural {
     }
     if mountain > 0.0 {
         // Folding the noise at its middle makes sharp ridges instead of round bumps.
-        let ridge = 1.0 - (2.0 * RIDGE.sample(seed, x, z) - 1.0).abs();
+        ridge = 1.0 - (2.0 * RIDGE.sample(seed, x, z) - 1.0).abs();
         height += mountain * (MOUNTAIN_BASE_RISE + ridge * MOUNTAIN_PEAK_RISE);
     }
 
@@ -459,27 +502,60 @@ fn natural(seed: u32, x: i32, z: i32) -> Natural {
     Natural {
         ground: ground.min(MAX_SURFACE),
         in_river,
+        mountain,
+        ridge,
         coastal: continent < COAST + BEACH_COAST_RANGE,
     }
 }
 
-/// The biome of a dry column at `ground` (not under water).
-fn land_biome(seed: u32, x: i32, z: i32, ground: i32, coastal: bool) -> Biome {
-    if ground >= MOUNTAIN_LINE {
-        Biome::Mountains
-    } else if coastal && ground <= SEA_LEVEL + BEACH_HEIGHT {
-        Biome::Beach
+/// The rock or snow biome of a dry column, if it lies above the rock line. Both lines move with
+/// noise; the rock line drops with the strength of the mountain field and the snow line rises on
+/// sharp ridges, so the lines follow the slope and are not one height.
+fn rock_biome(seed: u32, x: i32, z: i32, ground: i32, natural: &Natural) -> Option<Biome> {
+    let drop = ROCK_SLOPE_DROP * natural.mountain;
+    let lowest_line = (ROCK_LINE_BASE - ROCK_LINE_SPREAD / 2) as f32 - drop;
+    let height = ground as f32;
+    // Most land is below every possible line and skips the noise.
+    if height < lowest_line {
+        return None;
+    }
+    let shift = smooth_noise(seed ^ ROCK_LINE_STREAM, x, z, ROCK_LINE_CELL) - 0.5;
+    if height < ROCK_LINE_BASE as f32 + shift * ROCK_LINE_SPREAD as f32 - drop {
+        return None;
+    }
+    let shift = smooth_noise(seed ^ SNOW_LINE_STREAM, x, z, SNOW_LINE_CELL) - 0.5;
+    let snow_line =
+        SNOW_LINE_BASE as f32 + shift * SNOW_LINE_SPREAD as f32 + natural.ridge * SNOW_RIDGE_RISE;
+    Some(if height >= snow_line {
+        Biome::SnowPeaks
     } else {
-        // Each climate field once per column.
-        let temperature = TEMPERATURE.sample(seed, x, z);
-        let humidity = HUMIDITY.sample(seed, x, z);
-        if temperature >= DESERT_TEMPERATURE && humidity < DESERT_HUMIDITY {
-            Biome::Desert
-        } else if humidity >= FOREST_HUMIDITY {
-            Biome::Forest
-        } else {
-            Biome::Plains
+        Biome::Mountains
+    })
+}
+
+/// The biome of a dry column at `ground` (not under water).
+fn land_biome(seed: u32, x: i32, z: i32, ground: i32, natural: &Natural) -> Biome {
+    if let Some(rock) = rock_biome(seed, x, z, ground, natural) {
+        return rock;
+    }
+    if natural.coastal && ground <= SEA_LEVEL + BEACH_HEIGHT {
+        // Part of the coast is sand, part gravel, the rest is grass like the land behind it.
+        let bank = smooth_noise(seed ^ BANK_STREAM, x, z, BANK_CELL);
+        if bank < BANK_SAND_BELOW {
+            return Biome::Beach;
+        } else if bank < BANK_GRAVEL_BELOW {
+            return Biome::Shingle;
         }
+    }
+    // Each climate field once per column.
+    let temperature = TEMPERATURE.sample(seed, x, z);
+    let humidity = HUMIDITY.sample(seed, x, z);
+    if temperature >= DESERT_TEMPERATURE && humidity < DESERT_HUMIDITY {
+        Biome::Desert
+    } else if humidity >= FOREST_HUMIDITY {
+        Biome::Forest
+    } else {
+        Biome::Plains
     }
 }
 
@@ -764,12 +840,16 @@ mod tests {
         }
         let land_biomes = [
             Biome::Beach,
+            Biome::Shingle,
             Biome::Plains,
             Biome::Forest,
             Biome::Desert,
             Biome::Mountains,
+            Biome::SnowPeaks,
         ];
         let land: usize = land_biomes.iter().map(|b| counts[b]).sum();
+        let snow = counts[&Biome::SnowPeaks];
+        *counts.entry(Biome::Mountains).or_default() += snow;
         let share = |biome: Biome| counts[&biome] * 100 / land;
         assert!(
             (8..=16).contains(&share(Biome::Desert)),
@@ -792,5 +872,143 @@ mod tests {
             share(Biome::Mountains)
         );
         assert!(share(Biome::Beach) <= 15, "beach {}", share(Biome::Beach));
+    }
+
+    /// Calls `visit` with the column and its pre-lake terrain of every column on a grid of
+    /// `step` blocks over four seeds (`half` blocks either way).
+    fn scan(half: i32, step: usize, mut visit: impl FnMut(ColumnInfo, &Natural)) {
+        for seed in 0..4 {
+            for z in (-half..half).step_by(step) {
+                for x in (-half..half).step_by(step) {
+                    let info = Landscape::for_area(seed, [x, z], [x, z]).column(x, z);
+                    visit(info, &natural(seed, x, z));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_terrain_is_deterministic() {
+        for (x, z) in [(0, 0), (-731, 1290), (5000, -3000)] {
+            assert_eq!(
+                Landscape::for_area(7, [x, z], [x, z]).column(x, z),
+                Landscape::for_area(7, [x, z], [x, z]).column(x, z)
+            );
+        }
+    }
+
+    #[test]
+    fn water_and_sand_are_a_modest_share_of_the_world() {
+        let (mut total, mut water, mut sand) = (0, 0, 0);
+        scan(6000, 30, |info, _| {
+            total += 1;
+            water += usize::from(info.has_water());
+            sand += usize::from(matches!(info.biome, Biome::Beach | Biome::Desert));
+        });
+        assert!(
+            water * 100 / total <= MAX_WATER_PERCENT,
+            "water {water} of {total}"
+        );
+        assert!(
+            sand * 100 / total <= MAX_SAND_PERCENT,
+            "sand {sand} of {total}"
+        );
+    }
+
+    /// Water, as a share of all columns, that the world must stay under (measured: 27).
+    const MAX_WATER_PERCENT: usize = 32;
+    /// Sand (beaches and deserts), as a share of all columns, that the world must stay under
+    /// (measured: 9).
+    const MAX_SAND_PERCENT: usize = 12;
+    /// Water at least this deep must exist in each kind of water body (measured: ocean 48, lake
+    /// 10 to 11, river 7); a puddle is a block or two.
+    const MIN_OCEAN_DEPTH: i32 = 30;
+    /// See [`MIN_OCEAN_DEPTH`].
+    const MIN_LAKE_DEPTH: i32 = 8;
+    /// See [`MIN_OCEAN_DEPTH`].
+    const MIN_RIVER_DEPTH: i32 = 5;
+
+    #[test]
+    fn oceans_lakes_and_rivers_are_deep() {
+        let (mut ocean, mut lake, mut river) = (0, 0, 0);
+        scan(6000, 30, |info, _| {
+            let depth = info.water_level - info.ground;
+            match info.biome {
+                Biome::Ocean => ocean = ocean.max(depth),
+                Biome::Lake => lake = lake.max(depth),
+                Biome::River => river = river.max(depth),
+                _ => {}
+            }
+        });
+        assert!(ocean >= MIN_OCEAN_DEPTH, "ocean {ocean}");
+        assert!(lake >= MIN_LAKE_DEPTH, "lake {lake}");
+        assert!(river >= MIN_RIVER_DEPTH, "river {river}");
+    }
+
+    #[test]
+    fn beaches_cover_only_part_of_the_coastal_banks() {
+        // Low dry coastal ground: sand, gravel or grass. Measured: 35, 24 and 41 percent.
+        let (mut sand, mut gravel, mut other) = (0, 0, 0);
+        scan(6000, 30, |info, natural| {
+            let bank = natural.coastal
+                && !info.has_water()
+                && info.ground > SEA_LEVEL
+                && info.ground <= SEA_LEVEL + BEACH_HEIGHT;
+            if bank {
+                match info.biome {
+                    Biome::Beach => sand += 1,
+                    Biome::Shingle => gravel += 1,
+                    _ => other += 1,
+                }
+            }
+        });
+        let total = sand + gravel + other;
+        assert!(total > 1000, "only {total} bank columns");
+        let share = |n: usize| n * 100 / total;
+        assert!((15..=60).contains(&share(sand)), "sand {}", share(sand));
+        assert!(
+            (10..=40).contains(&share(gravel)),
+            "gravel {}",
+            share(gravel)
+        );
+        assert!((20..=70).contains(&share(other)), "grass {}", share(other));
+    }
+
+    #[test]
+    fn the_rock_and_snow_lines_are_not_one_height() {
+        // With one fixed line every grass column would lie below every rock column and every
+        // rock column below every snow column; the lines move, so the heights overlap.
+        let (mut grass_max, mut rock_min, mut rock_max, mut snow_min) = (0, i32::MAX, 0, i32::MAX);
+        scan(6000, 30, |info, _| match info.biome {
+            Biome::Plains | Biome::Forest | Biome::Desert => grass_max = grass_max.max(info.ground),
+            Biome::Mountains => {
+                rock_min = rock_min.min(info.ground);
+                rock_max = rock_max.max(info.ground);
+            }
+            Biome::SnowPeaks => snow_min = snow_min.min(info.ground),
+            _ => {}
+        });
+        assert!(
+            grass_max > rock_min + 4,
+            "grass {grass_max}, rock from {rock_min}"
+        );
+        assert!(
+            rock_max > snow_min + 4,
+            "rock {rock_max}, snow from {snow_min}"
+        );
+        assert!(grass_max <= GRASS_MAX_GROUND);
+    }
+
+    #[test]
+    fn far_cells_get_the_same_rules_as_near_columns() {
+        // The tile generator reads `Landscape::column` too, so any column in a lake, bank or
+        // rock band has the same biome whatever the area it was asked for.
+        let (min, max) = ([-300, 900], [300, 1300]);
+        let area = Landscape::for_area(3, min, max);
+        for z in (min[1]..max[1]).step_by(7) {
+            for x in (min[0]..max[0]).step_by(7) {
+                assert_eq!(area.column(x, z).biome, biome_at(3, x, z));
+            }
+        }
     }
 }
