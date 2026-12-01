@@ -193,8 +193,8 @@ const PERCENT: f64 = 100.0;
 /// The tile position of the LOD cases: the origin tile column of its level, in the layer that
 /// holds the sea level, where the land and the water surface lie.
 fn lod_tile(level: u8) -> TilePos {
-    let extent = TilePos::new(level, ChunkPos::ORIGIN).extent();
-    TilePos::new(level, ChunkPos::new(0, SEA_LEVEL.div_euclid(extent), 0))
+    let height = TilePos::new(level, ChunkPos::ORIGIN).height();
+    TilePos::new(level, ChunkPos::new(0, SEA_LEVEL.div_euclid(height), 0))
 }
 
 /// Times a LOD tile meshed alone (skirts on every side, solid bedrock below), on one reused

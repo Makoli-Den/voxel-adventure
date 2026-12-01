@@ -106,6 +106,8 @@ Status: proposed (roadmap phase 4, steps 4c to 4f). Builds on decisions 0015 (LO
   - pool use of at most 50 percent;
   - meshes at most `MAX_LEAVES`.
 
+Corrected: step 4c1's premise was wrong. Corner sampling does not lower the ledges (1.2945 on `main`, 1.3805 corner-sampled): they come from rounding heights to cells of `2^k` blocks. With cells at most 2 tall (4c3) the mean is 0.7565, 58 percent of today's, not 50 (a cap of 1 gives 0.6635, a cap of 4 gives 0.8628); the rest is the real difference between the box-filtered levels.
+
 ## Steps
 One PR per step, each with the roadmap rules. The 3 alternating `--route` runs are at 2048 and 4096 unless stated. Every changed constant updates `docs/crates/*`.
 

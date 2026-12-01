@@ -134,7 +134,7 @@ Measured numbers live in [docs/benchmarks.md](../benchmarks.md).
 | layer | a chunk `y` coordinate (chunk layer); for tiles, the tile `y` coordinate (tile layer) |
 | column | every chunk with one `(x, z)`, from `LOWEST_CHUNK_LAYER` to `HIGHEST_CHUNK_LAYER`; the unit streaming loads |
 | span | the chunk layers of a column that can show a face; below is solid, above is air |
-| cell | one voxel of a tile: one block at level 0, `2^level` blocks at level `level` |
+| cell | one voxel of a tile: one block at level 0; `2^level` blocks wide and at most 2 tall at level `level` |
 | tile | a chunk-shaped grid of 32^3 cells, addressed by `TilePos` (level and position); level 0 is a chunk |
 | level | the LOD level of a tile, 0 to `MAX_LOD_LEVEL` (4) |
 | horizon | how far tiles reach, in blocks, from the centre of the camera's column |

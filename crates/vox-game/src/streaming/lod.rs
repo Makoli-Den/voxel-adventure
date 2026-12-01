@@ -265,7 +265,7 @@ pub fn mesh_cost(leaves: &[TilePos]) -> usize {
 ///
 /// The game clamps its horizon option to this, so the mesh budget is enforced by code. If even
 /// one step does not fit, one step is returned (the horizon also cuts the full-detail disc, so
-/// a very large radius still has few leaves; at the largest radius the answer is 768). More
+/// a very large radius still has few leaves; at the largest radius the answer is 1280). More
 /// horizon never has fewer
 /// leaves, so the answer is found by bisection; the cost is a few selections (well under a
 /// millisecond), meant to run when an option changes, not every frame.

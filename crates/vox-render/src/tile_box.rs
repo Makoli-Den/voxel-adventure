@@ -149,36 +149,43 @@ mod tests {
             let tile = TilePos::new(level, ChunkPos::new(-3, -1, 2));
             let (min, max) = tile_box([0.0; 3], tile, FULL_HEIGHT);
             let extent = tile.extent() as f32;
+            let height = tile.height() as f32;
             assert_eq!(min, [0.0; 3], "level {level}");
-            assert_eq!(max, [extent; 3], "level {level}");
-            assert_eq!(cell_extent_f32(tile), [(1 << level) as f32; 3]);
+            assert_eq!(max, [extent, height, extent], "level {level}");
+            let wide = (1 << level) as f32;
+            assert_eq!(cell_extent_f32(tile)[0], wide);
+            assert_eq!(cell_extent_f32(tile)[2], wide);
         }
-        // Hand-computed: level 4 is 32 cells of 16 blocks.
+        // Hand-computed: level 4 is 32 cells of 16 blocks on X and Z and of 2 blocks on Y.
         let coarsest = TilePos::new(MAX_LOD_LEVEL, ChunkPos::ORIGIN);
-        assert_eq!(tile_box([0.0; 3], coarsest, FULL_HEIGHT).1, [512.0; 3]);
+        assert_eq!(
+            tile_box([0.0; 3], coarsest, FULL_HEIGHT).1,
+            [512.0, 64.0, 512.0]
+        );
     }
 
     #[test]
     fn a_level_2_tile_at_negative_coordinates_lies_where_its_cells_are() {
-        // Level 2: cells of 4 blocks, tiles of 128. Tile (-1, -1, -2) starts at block
-        // (-128, -128, -256); a mesh from cell row 30 to 32 spans blocks -8..0 in y.
+        // Level 2: cells of 4 x 2 x 4 blocks, tiles of 128 x 64 x 128. Tile (-1, -1, -2)
+        // starts at block (-128, -64, -256); a mesh from cell row 30 to 32 spans blocks
+        // -4..0 in y.
         let tile = TilePos::new(2, ChunkPos::new(-1, -1, -2));
-        assert_eq!(tile.origin(), [-128, -128, -256]);
+        assert_eq!(tile.origin(), [-128, -64, -256]);
         let camera = CameraView {
             position: [10.0, 20.0, -30.0],
             ..CameraView::IDENTITY
         };
         let origin = camera.relative(tile.origin());
         let (min, max) = tile_box(origin, tile, MeshHeight { low: 30, high: 32 });
-        assert_eq!(min, [-138.0, -28.0, -226.0]);
+        assert_eq!(min, [-138.0, -24.0, -226.0]);
         assert_eq!(max, [-10.0, -20.0, -98.0]);
     }
 
     #[test]
     fn a_level_2_placement_wires_origin_cell_height_and_box_together() {
-        // Level 2: cells of 4 blocks, tiles of 128. Tile (-1, -1, -2) starts at block
-        // (-128, -128, -256); the camera at (10.5, 20, -30) sees it at (-138.5, -148, -226).
-        // Mesh rows 30 to 32 are blocks 120 to 128 up from the tile's origin.
+        // Level 2: cells of 4 x 2 x 4 blocks, tiles of 128 x 64 x 128. Tile (-1, -1, -2)
+        // starts at block (-128, -64, -256); the camera at (10.5, 20, -30) sees it at
+        // (-138.5, -84, -226). Mesh rows 30 to 32 are blocks 60 to 64 up from the origin.
         let tile = TilePos::new(2, ChunkPos::new(-1, -1, -2));
         let camera = CameraView {
             position: [10.5, 20.0, -30.0],
@@ -188,10 +195,10 @@ mod tests {
         assert_eq!(
             placed,
             Placement {
-                min: [-138.5, -28.0, -226.0],
+                min: [-138.5, -24.0, -226.0],
                 max: [-10.5, -20.0, -98.0],
-                origin: [-138.5, -148.0, -226.0],
-                cell: [4.0; 3],
+                origin: [-138.5, -84.0, -226.0],
+                cell: [4.0, 2.0, 4.0],
             }
         );
     }

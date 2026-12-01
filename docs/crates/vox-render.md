@@ -85,7 +85,7 @@ sorting):
 - **Camera-relative placement** (`tile_box::placement`): the tile origin minus the camera
   position, computed in `f64` and rounded once to `f32` (`CameraView::relative`). The box
   spans the whole tile on X and Z (`CHUNK_SIZE` cells times the cell size of that axis,
-  `cell_extent`) and on Y only the
+  `cell_extent`; a far tile has cells of `[2^k, 2, 2^k]`) and on Y only the
   mesh's lowest to highest corner (`MeshHeight`, taken at upload from `ChunkQuad::corners`).
 - **Frustum test** (`Frustum::may_see_box`): six planes extracted from the matrix
   (Gribb-Hartmann), the far plane included; a non-finite plane never culls.
