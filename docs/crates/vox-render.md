@@ -348,7 +348,8 @@ Limits:
   [tiles and reversed Z](../benchmarks.md#tiles-and-reversed-z-in-the-renderer-2026-11-24-step-s5-of-decision-0015),
   [LOD streaming](../benchmarks.md#lod-streaming-2026-11-25-step-s7-of-decision-0015),
   [frame budget on the route](../benchmarks.md#frame-budget-on-the-benchmark-route-2026-12-01-roadmap-phase-0),
-  [draw model](../benchmarks.md#draw-model-mesh-pool-and-indirect-draws-2026-12-01-steps-3d-and-3e-of-decision-0018).
+  [draw model](../benchmarks.md#draw-model-mesh-pool-and-indirect-draws-2026-12-01-steps-3d-and-3e-of-decision-0018),
+  [shader-pack passes without a pack](../benchmarks.md#shader-pack-passes-without-a-pack-2026-12-02-step-6b-of-decision-0021).
 
 ## 7. Shader packs
 

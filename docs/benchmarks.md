@@ -1181,3 +1181,27 @@ the banks and darker in the middle. No z-fighting, no seams between chunks, no w
 terrain. Known: a one-pixel dark line along the border of the full-detail disc, and a colour
 step where the blended near water meets the opaque tile water; both are for step 5d.
 `SURFACE_ALPHA` was raised from 0.3 to 0.45: at 0.3 the shallows read as dry gravel.
+
+## Shader-pack passes without a pack (2026-12-02, step 6b of decision 0021)
+
+The baseline for decision 0021, point 7: no pack is active, so the frame runs the built-in
+passes plus four timestamps written back to back (the shadow, sky, additive and post ends) and
+the main pass's new end dependency. Release build, RTX 4070 SUPER, `vox-game --background
+--route --view-radius 8 --horizon H`, hidden console, no other build meanwhile, three rounds
+alternating `main` and this step. Mean over flying route seconds 5 to 24:
+
+| Case | Build | Chunk pass | GPU frame | Worst flying frame | FPS |
+|---|---|---|---|---|---|
+| r8, 2048 | `main` | 0.077, 0.076, 0.076 ms | 0.080, 0.080, 0.079 ms | 6.3, 3.6, 3.3 ms | 4743-4893 |
+| r8, 2048 | 6b | 0.076, 0.076, 0.076 ms | 0.080, 0.081, 0.080 ms | 3.3, 3.2, 3.2 ms | 4757-4822 |
+| r8, 4096 | `main` | 0.100, 0.100, 0.100 ms | 0.105, 0.102, 0.102 ms | 3.9, 3.5, 3.2 ms | 4313-4396 |
+| r8, 4096 | 6b | 0.101, 0.100, 0.100 ms | 0.106, 0.104, 0.105 ms | 3.0, 11.2, 3.6 ms | 4335-4348 |
+
+The chunk pass is unchanged; the whole GPU frame is within 0.003 ms (the extra timestamps are
+the likely part; not isolated). The 11.2 ms frame is a single stall of the kind `main` showed
+before (14.5 ms in the 5c rounds). Quiet shots without the HUD: the start view is
+pixel-identical to `main`; from 300 blocks up 25 to 42 pixels differ, less than two runs of
+`main` differ from each other (50), so streaming order, not the frame. With the test pack
+(`crates/vox-render/test-pack`, a temporary hook in the game, reverted) the start view shows
+terraces and trees casting shadows away from a low sun, the gradient sky, the sparks, and with
+the two post effects the depth tint and the grey picture under an untouched crosshair.
