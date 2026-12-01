@@ -12,7 +12,7 @@
 use crate::block::BlockId;
 use crate::bounds::CHUNK_SIZE_I32;
 use crate::chunk::{CHUNK_SIZE, Chunk, LocalPos};
-use crate::landscape::{Biome, ColumnInfo, Landscape, MOUNTAIN_LINE, SEA_LEVEL};
+use crate::landscape::{Biome, ColumnInfo, GRASS_MAX_GROUND, Landscape, SEA_LEVEL};
 use crate::noise::cell_hash;
 
 /// Edge of a tree cell in blocks, a power of two: at most one tree per cell, so trees never
@@ -74,8 +74,8 @@ const MAX_TREES: usize = CELLS_PER_AXIS * CELLS_PER_AXIS;
 
 /// Lowest height a tree's block can have: nothing grows below the sea.
 const LOWEST_TREE_Y: i32 = SEA_LEVEL;
-/// Highest height a tree's block can have: the highest grassy ground, mountains start above it.
-const HIGHEST_TREE_Y: i32 = MOUNTAIN_LINE - 1 + TREE_MAX_HEIGHT;
+/// Highest height a tree's block can have: the highest grassy ground, rock starts above it.
+const HIGHEST_TREE_Y: i32 = GRASS_MAX_GROUND + TREE_MAX_HEIGHT;
 
 /// One tree: where it stands and how tall its trunk is.
 #[derive(Clone, Copy, Default)]

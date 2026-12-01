@@ -25,7 +25,7 @@ from the caller (`TerrainBlocks`). Other crates depend on it, never the other wa
 | `ChunkVertex` | `position: [u8; 3]`, `face: u8`, `texture: TextureLayer`. | `#[repr(C)]`, 6 bytes. Positions are 0..=32 (blocks, or cells for a tile). |
 | `ChunkMesh` | `vertices`, `indices: Vec<u32>`, `face_quads: [u32; 6]`. | Quads are grouped by direction in `Face::ALL` order; `face_quads` sums to `quad_count()`. |
 | `TerrainBlocks` | The ten ids the generator writes: grass, dirt, stone, sand, gravel, snow, water, log, leaves, bedrock. | Resolved by name by the caller. |
-| `Biome` | `Ocean`, `River`, `Lake`, `Beach`, `Plains`, `Forest`, `Desert`, `Mountains`. | `has_trees()` only for `Plains` and `Forest`. |
+| `Biome` | `Ocean`, `River`, `Lake`, `Beach`, `Shingle`, `Plains`, `Forest`, `Desert`, `Mountains`, `SnowPeaks`. | `has_trees()` only for `Plains` and `Forest`. |
 | `TilePos` | A level (0..=`MAX_LOD_LEVEL`) and a `ChunkPos` in that level's grid. | Private fields; `new` clamps the level, so equal tiles are equal map keys. |
 | `BlockRegistry` | Names, ids and face textures of all blocks. | Always holds `core:air` (`AIR_NAME`) at id 0; ids follow registration order. |
 | `FaceTextures` | `[TextureLayer; 6]` per block id, in `Face::ALL` order. | Unknown id reads as `TextureLayer::MISSING` (0). |
@@ -138,27 +138,37 @@ platform.
 
 **Landscape** (`landscape.rs`). `Landscape::column(x, z)` returns the ground height, the water
 level and the biome of one world column; every generator, tile and span scan uses it.
-- Height: a continent field (cells 512/128/32) against `COAST` (0.45): land rises up to
-  `LAND_RISE` (14) over `SEA_LEVEL` (64), the sea floor drops up to `OCEAN_DEPTH` (44). Hills add
-  `LAND_HILL_AMPLITUDE` (12) on land. Mountains (mask between `MOUNTAIN_START` 0.52 and
+- Height: a continent field (cells 1024/256/32) against `COAST` (0.36): land rises up to
+  `LAND_RISE` (14) over `SEA_LEVEL` (64). Below the coast the sea floor falls over
+  `OCEAN_SHELF_RANGE` (0.1) of the field, smoothly (gentle shelf, steep drop, flat floor), to
+  `OCEAN_DEPTH` (48, down to `MIN_SURFACE`). Hills add `LAND_HILL_AMPLITUDE` (12) on land and
+  `OCEAN_HILL_AMPLITUDE` (6) at sea. Mountains (mask between `MOUNTAIN_START` 0.52 and
   `MOUNTAIN_FULL` 0.68) add `MOUNTAIN_BASE_RISE` (18) plus ridges up to `MOUNTAIN_PEAK_RISE` (66).
-  Rivers cut to `RIVER_DEPTH` (3) under the sea where a field is within `RIVER_WIDTH` (0.05) of its
-  middle. The ground is clamped to `MIN_SURFACE` (16) ..= `MAX_SURFACE` (160).
-- Lakes: one candidate per `LAKE_CELL` (256) square, chance `LAKE_CHANCE_PER_256` (110), radius
-  `LAKE_MIN_RADIUS` (10) plus up to `LAKE_EXTRA_RADIUS` (14), warped by noise, with a `LAKE_RIM`
-  (5) rim. The level is one under the lowest of five ground samples and must lie in
-  `SEA_LEVEL + LAKE_MIN_GROUND_ABOVE_SEA` (68) ..= `LAKE_MAX_GROUND` (88). A lake stays inside its
-  cell, so a column needs one lake lookup.
-- Biomes: under water `Ocean`/`River`/`Lake`; ground at or above `MOUNTAIN_LINE` (96) `Mountains`;
-  coastal land up to `BEACH_HEIGHT` (2) over the sea `Beach`; else the climate: `Desert` when
-  temperature >= `DESERT_TEMPERATURE` (0.55) and humidity < `DESERT_HUMIDITY` (0.47), `Forest`
-  when humidity >= `FOREST_HUMIDITY` (0.535), else `Plains`.
+  Rivers cut to `RIVER_DEPTH` (7) under the sea in the middle of the valley, where a field is within
+  `RIVER_WIDTH` (0.05) of its middle. The ground is clamped to `MIN_SURFACE` (16) ..=
+  `MAX_SURFACE` (160). Water is about 27 percent of the columns (measured, a test bounds it).
+- Lakes: one candidate per `LAKE_CELL` (256) square, chance `LAKE_CHANCE_PER_256` (70), radius
+  `LAKE_MIN_RADIUS` (14) plus up to `LAKE_EXTRA_RADIUS` (18), warped by noise, with a `LAKE_RIM`
+  (5) rim and a bowl `LAKE_DEPTH` (10) deeper in the middle than the shore. The level is one under
+  the lowest of five ground samples and must lie in `SEA_LEVEL + LAKE_MIN_GROUND_ABOVE_SEA` (68) ..=
+  `LAKE_MAX_GROUND` (82: the lowest rock line of flat land, 84, minus a margin of 2). A lake stays inside its cell, so a column needs one lake lookup.
+- Biomes: under water `Ocean`/`River`/`Lake`. Dry ground above the rock line is `Mountains`, and
+  `SnowPeaks` above the snow line. The rock line is `ROCK_LINE_BASE` (96) moved by a noise
+  (`ROCK_LINE_SPREAD` 24 wide, cells of 64) and lowered up to `ROCK_SLOPE_DROP` (14) by the
+  mountain strength, so steep range flanks are bare sooner. The snow line is `SNOW_LINE_BASE`
+  (128) moved by a noise (`SNOW_LINE_SPREAD` 28) and raised up to `SNOW_RIDGE_RISE` (10) on sharp
+  ridges. Grass never grows above `GRASS_MAX_GROUND` (107). Coastal land up to `BEACH_HEIGHT` (2)
+  over the sea is a bank, by a noise of 64-block cells: sand `Beach` (below `BANK_SAND_BELOW`
+  0.4, about a third of the banks), gravel `Shingle` (below `BANK_GRAVEL_BELOW` 0.55, about a
+  quarter), else grass by the climate. The climate: `Desert` when temperature >=
+  `DESERT_TEMPERATURE` (0.55) and humidity < `DESERT_HUMIDITY` (0.47), `Forest` when humidity >=
+  `FOREST_HUMIDITY` (0.535), else `Plains`. Near and far columns come from the same function.
 
 **Terrain** (`terrain.rs`). Per block at height `y` of a column with ground `h` and water level
 `w`: above `max(h, w)` air, up to `w` water, `y == h` the biome surface block, `FILLER_DEPTH` (3)
 filler blocks, then stone; bedrock at `WORLD_FLOOR_Y`. Surfaces: grass over dirt (plains, forest),
-sand (beach, desert, floors down to `SAND_DEPTH` (10) under the sea), gravel deeper, stone on
-mountains with snow from `SNOW_LINE` (128). Shortcuts skip all noise: a chunk entirely above
+sand (beach, desert, floors under up to `SAND_DEPTH` (3) of water), gravel (shingle banks, floors
+under deeper water), stone on mountains, snow over stone on snow peaks. Shortcuts skip all noise: a chunk entirely above
 `MAX_SURFACE + TREE_MAX_HEIGHT` (169) is air, one entirely at or below `MIN_SURFACE - FILLER_DEPTH - 1`
 (12) is stone.
 
@@ -198,8 +208,8 @@ then Z, so exact corners are deterministic.
 - Flat block array with fixed strides; the mesher walks it directly, the mask is a stack array,
   output vectors keep capacity (`build_mesh_into`), so a worker stops allocating.
 - `solid_slices` pre-pass: an all-air chunk returns at once, empty slices are skipped.
-- Greedy merging cuts quads about 6x on terrain (the pinned test: `GREEDY_QUADS` 730 against
-  `NAIVE_QUADS` 3280 for `generate_terrain(1)`).
+- Greedy merging cuts quads about 12x on terrain (the pinned test: `GREEDY_QUADS` 246 against
+  `NAIVE_QUADS` 2908 for `generate_terrain(1)`).
 - Generate less: noise-free shortcuts for air and stone chunks, one landscape per column of chunks
   (`generate_column`), climate fields only sampled on dry land, mountain and river fields only on land.
 

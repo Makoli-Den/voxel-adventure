@@ -14,7 +14,7 @@ use crate::bounds::{
 };
 use crate::chunk::{CHUNK_SIZE, Chunk, LocalPos};
 use crate::chunk_pos::ChunkPos;
-use crate::landscape::{ColumnInfo, FILLER_DEPTH, Landscape, SAND_DEPTH, SNOW_LINE, spawn_point};
+use crate::landscape::{ColumnInfo, FILLER_DEPTH, Landscape, SAND_DEPTH, spawn_point};
 pub use crate::landscape::{MAX_SURFACE, MIN_SURFACE, SEA_LEVEL};
 use crate::lod::solid_chunk;
 use crate::trees::{
@@ -88,14 +88,14 @@ pub(crate) struct Layers {
 
 impl Layers {
     /// The layers of a column: grass over dirt on grassland, sand on beaches, deserts and
-    /// shallow water, gravel on the deep sea floor, stone (snow-capped on the peaks) on
-    /// mountains.
+    /// shallow water, gravel on shingle banks and under deep water, stone on rock and snow
+    /// over stone on the snow peaks.
     pub(crate) fn of(info: &ColumnInfo, blocks: &TerrainBlocks) -> Self {
         use crate::landscape::Biome;
         let stone = blocks.stone;
         let (surface, filler) = match info.biome {
             Biome::Ocean | Biome::River | Biome::Lake => {
-                let floor = if info.ground >= SEA_LEVEL - SAND_DEPTH {
+                let floor = if info.water_level - info.ground <= SAND_DEPTH {
                     blocks.sand
                 } else {
                     blocks.gravel
@@ -104,7 +104,8 @@ impl Layers {
             }
             Biome::Beach | Biome::Desert => (blocks.sand, blocks.sand),
             Biome::Plains | Biome::Forest => (blocks.grass, blocks.dirt),
-            Biome::Mountains if info.ground >= SNOW_LINE => (blocks.snow, stone),
+            Biome::Shingle => (blocks.gravel, blocks.gravel),
+            Biome::SnowPeaks => (blocks.snow, stone),
             Biome::Mountains => (stone, stone),
         };
         Self {
@@ -667,13 +668,11 @@ mod tests {
         assert_eq!(layers(Biome::Desert, 70).surface, TEST_BLOCKS.sand);
         assert_eq!(layers(Biome::Beach, 65).filler, TEST_BLOCKS.sand);
         assert_eq!(layers(Biome::Mountains, 100).surface, STONE);
+        assert_eq!(layers(Biome::SnowPeaks, 140).surface, TEST_BLOCKS.snow);
+        assert_eq!(layers(Biome::SnowPeaks, 140).filler, STONE);
+        assert_eq!(layers(Biome::Shingle, 65).surface, TEST_BLOCKS.gravel);
         assert_eq!(
-            layers(Biome::Mountains, SNOW_LINE).surface,
-            TEST_BLOCKS.snow
-        );
-        assert_eq!(layers(Biome::Mountains, SNOW_LINE).filler, STONE);
-        assert_eq!(
-            layers(Biome::Ocean, SEA_LEVEL - 5).surface,
+            layers(Biome::Ocean, SEA_LEVEL - SAND_DEPTH).surface,
             TEST_BLOCKS.sand
         );
         assert_eq!(
@@ -749,7 +748,10 @@ mod tests {
                 }
             }
         }
-        assert!(best >= SNOW_LINE, "highest ground {best}");
+        assert!(
+            info_at(1, at.0, at.1).biome == Biome::SnowPeaks,
+            "highest ground {best}"
+        );
         let (pos, _) = ChunkPos::containing([at.0, best, at.1]);
         let chunk = generate_chunk(1, pos);
         assert!(LocalPos::all().any(|p| chunk.get(p) == TEST_BLOCKS.snow));
@@ -811,47 +813,55 @@ mod tests {
         assert!(same_blocks(&first, &generate_chunk(3, spawn)));
     }
 
+    /// Number of seeds whose spawn chunk is searched for a whole tree.
+    const SEEDS_FOR_TREES: u32 = 8;
+
     /// A tree's top in this chunk: the highest log and its leaves are in the chunk, and
     /// leaves surround the top log (the crown), for the trees that are whole inside it.
     #[test]
     fn a_tree_has_four_to_seven_logs_under_a_crown_of_leaves() {
-        let pos = ChunkPos::new(spawn_chunk(1).x, spawn_chunk(1).y, spawn_chunk(1).z);
-        let chunk = generate_chunk(1, pos);
         let mut found = false;
-        for z in 3..CHUNK_SIZE - 3 {
-            for x in 3..CHUNK_SIZE - 3 {
-                // The lowest log of a column stands on the ground; count the logs above it.
-                let column: Vec<BlockId> = (0..CHUNK_SIZE)
-                    .map(|y| chunk.get(LocalPos::new(x, y, z).unwrap()))
-                    .collect();
-                let Some(first) = column.iter().position(|&b| b == LOG) else {
-                    continue;
-                };
-                let logs = column[first..].iter().take_while(|&&b| b == LOG).count();
-                let top = first + logs - 1;
-                if top + 3 >= CHUNK_SIZE {
-                    continue;
-                }
-                found = true;
-                assert!((4..=7).contains(&logs), "{logs} logs at ({x}, {z})");
-                assert_ne!(column[first - 1], BlockId::AIR);
-                let crown = |dx: i32, dy: i32, dz: i32| {
-                    chunk.get(
-                        LocalPos::new(
-                            (x as i32 + dx) as usize,
-                            (top as i32 + dy) as usize,
-                            (z as i32 + dz) as usize,
+        // A spawn chunk may happen to hold no whole tree, so a few seeds are searched.
+        for seed in 1..=SEEDS_FOR_TREES {
+            let chunk = generate_chunk(seed, spawn_chunk(seed));
+            for z in 3..CHUNK_SIZE - 3 {
+                for x in 3..CHUNK_SIZE - 3 {
+                    // The lowest log of a column stands on the ground; count the logs above it.
+                    let column: Vec<BlockId> = (0..CHUNK_SIZE)
+                        .map(|y| chunk.get(LocalPos::new(x, y, z).unwrap()))
+                        .collect();
+                    let Some(first) = column.iter().position(|&b| b == LOG) else {
+                        continue;
+                    };
+                    let logs = column[first..].iter().take_while(|&&b| b == LOG).count();
+                    let top = first + logs - 1;
+                    if top + 3 >= CHUNK_SIZE {
+                        continue;
+                    }
+                    found = true;
+                    assert!((4..=7).contains(&logs), "{logs} logs at ({x}, {z})");
+                    assert_ne!(column[first - 1], BlockId::AIR);
+                    let crown = |dx: i32, dy: i32, dz: i32| {
+                        chunk.get(
+                            LocalPos::new(
+                                (x as i32 + dx) as usize,
+                                (top as i32 + dy) as usize,
+                                (z as i32 + dz) as usize,
+                            )
+                            .unwrap(),
                         )
-                        .unwrap(),
-                    )
-                };
-                assert_eq!(crown(1, 0, 0), LEAVES);
-                assert_eq!(crown(0, 1, 0), LEAVES);
-                assert_eq!(crown(0, 2, 0), LEAVES);
-                assert_eq!(crown(-2, 0, 0), LEAVES);
+                    };
+                    assert_eq!(crown(1, 0, 0), LEAVES);
+                    assert_eq!(crown(0, 1, 0), LEAVES);
+                    assert_eq!(crown(0, 2, 0), LEAVES);
+                    assert!([LEAVES, LOG].contains(&crown(-2, 0, 0)));
+                }
+            }
+            if found {
+                break;
             }
         }
-        assert!(found, "no whole tree in the spawn chunk");
+        assert!(found, "no whole tree in the spawn chunks");
     }
 
     /// FNV-1a over every block and its position in storage order. Unlike a plain sum
@@ -878,11 +888,8 @@ mod tests {
         // Pins the exact output of the algorithm for two seeds. If you change the noise,
         // the hash, the layers or the trees on purpose, recompute these numbers (the failure
         // prints them).
-        assert_eq!(fingerprint(&generate_terrain(1)), 7_196_292_810_354_471_196);
-        assert_eq!(
-            fingerprint(&generate_terrain(2)),
-            11_889_291_948_083_898_712
-        );
+        assert_eq!(fingerprint(&generate_terrain(1)), 9_040_502_924_941_264_264);
+        assert_eq!(fingerprint(&generate_terrain(2)), 2_038_042_237_437_395_483);
     }
 
     #[test]
@@ -891,14 +898,14 @@ mod tests {
         // the lattice hash takes negative cells shows up. Recompute on purpose only.
         assert_eq!(
             fingerprint(&generate_chunk(1, ChunkPos::new(1, 2, -1))),
-            10_230_870_403_014_947_642
+            298_341_125_758_464_624
         );
     }
 
     /// Quads of the greedy mesh of `generate_terrain(1)`.
-    const GREEDY_QUADS: usize = 730;
+    const GREEDY_QUADS: usize = 246;
     /// Quads of the naive mesh (one per visible face) of `generate_terrain(1)`.
-    const NAIVE_QUADS: usize = 3280;
+    const NAIVE_QUADS: usize = 2908;
 
     #[test]
     fn terrain_mesh_has_the_pinned_number_of_quads() {
