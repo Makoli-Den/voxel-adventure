@@ -13,9 +13,11 @@
 /// Bytes of one packed quad (`ChunkQuad`: two `u32` words, decision 0018, point 1).
 const QUAD_BYTES: u64 = vox_world::ChunkQuad::BYTES as u64;
 
-/// Size of the mesh pool: 8 M quads, about 5 times the 12.5 MiB the maximum settings need,
-/// and under the 128 MiB `maxStorageBufferRange` every device has (decision 0018).
-pub(crate) const MESH_POOL_BYTES: u64 = 64 * 1024 * 1024;
+/// Size of the mesh pool: 16 M quads, the 128 MiB `maxStorageBufferRange` every device has
+/// (decisions 0018 and 0019). The largest settings (radius 16, horizon 32,768) measured
+/// 32.5 MiB of payload, and the buddy blocks can round a payload up to twice its size, so
+/// 64 MiB was no longer sure to hold it.
+pub(crate) const MESH_POOL_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Quads the mesh pool holds.
 pub(crate) const MESH_POOL_QUADS: u32 = (MESH_POOL_BYTES / QUAD_BYTES) as u32;
@@ -306,7 +308,7 @@ mod tests {
 
     #[test]
     fn constants_match_the_decision() {
-        assert_eq!(MESH_POOL_QUADS, 8 * 1024 * 1024);
+        assert_eq!(MESH_POOL_QUADS, 16 * 1024 * 1024);
         assert_eq!(ORDER_COUNT, 13);
         assert_eq!(MAX_BLOCK_QUADS as u64 * QUAD_BYTES, 1024 * 1024);
     }

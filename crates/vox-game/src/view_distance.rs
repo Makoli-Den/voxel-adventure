@@ -308,28 +308,29 @@ mod tests {
     fn the_effective_horizon_is_the_smallest_limit() {
         let depth = Some(D24_MAX_HORIZON);
         let d24 = D24_MAX_HORIZON as i32;
-        let budget_16 = lod::max_horizon_for(MAX_VIEW_RADIUS);
-        assert!(budget_16 < lod::MAX_HORIZON_BLOCKS && budget_16 > d24);
+        let top = lod::MAX_HORIZON_BLOCKS;
+        // The game's radii keep the full horizon; the selection's largest radius is cut.
+        assert_eq!(lod::max_horizon_for(MAX_VIEW_RADIUS), top);
+        let wide = lod::MAX_VIEW_RADIUS_CHUNKS;
+        let budget = lod::max_horizon_for(wide);
+        assert!(budget < top && budget > d24);
         // No tiles asked for: no tiles, whatever the limits.
         for limit in [None, depth] {
             assert_eq!(effective_horizon(0, 8, limit), horizon(0, None));
-            assert_eq!(effective_horizon(-7, 16, limit), horizon(0, None));
+            assert_eq!(effective_horizon(-7, wide, limit), horizon(0, None));
         }
         // Below every limit: as asked.
         assert_eq!(effective_horizon(2048, 8, None), horizon(2048, None));
-        assert_eq!(effective_horizon(900, 16, depth), horizon(900, None));
+        assert_eq!(effective_horizon(900, wide, depth), horizon(900, None));
         // Exactly at a limit: as asked, nothing was lowered.
         assert_eq!(effective_horizon(d24, 8, depth), horizon(d24, None));
-        assert_eq!(
-            effective_horizon(budget_16, 16, None),
-            horizon(budget_16, None)
-        );
+        assert_eq!(effective_horizon(budget, wide, None), horizon(budget, None));
         // The mesh budget alone.
         assert_eq!(
-            effective_horizon(4096, 16, None),
-            horizon(budget_16, Some(HorizonLimit::MeshBudget))
+            effective_horizon(top, wide, None),
+            horizon(budget, Some(HorizonLimit::MeshBudget))
         );
-        assert_eq!(effective_horizon(4096, 8, None), horizon(4096, None));
+        assert_eq!(effective_horizon(top, 8, None), horizon(top, None));
         // The depth buffer alone.
         assert_eq!(
             effective_horizon(2048, 8, depth),
@@ -337,20 +338,21 @@ mod tests {
         );
         // Both: the lower one is named.
         assert_eq!(
-            effective_horizon(4096, 16, depth),
+            effective_horizon(top, wide, depth),
             horizon(d24, Some(HorizonLimit::DepthBuffer))
         );
+        let above_budget = u32::try_from(budget + lod::HORIZON_STEP_BLOCKS).unwrap();
         assert_eq!(
-            effective_horizon(4096, 16, Some(4000)),
-            horizon(budget_16, Some(HorizonLimit::MeshBudget))
+            effective_horizon(top, wide, Some(above_budget)),
+            horizon(budget, Some(HorizonLimit::MeshBudget))
         );
         // Equal limits below the request: the depth buffer is named.
         assert_eq!(
-            effective_horizon(4096, 16, Some(u32::try_from(budget_16).unwrap())),
-            horizon(budget_16, Some(HorizonLimit::DepthBuffer))
+            effective_horizon(top, wide, Some(u32::try_from(budget).unwrap())),
+            horizon(budget, Some(HorizonLimit::DepthBuffer))
         );
         // A request above the maximum counts as the maximum.
-        assert_eq!(effective_horizon(i32::MAX, 8, None), horizon(4096, None));
+        assert_eq!(effective_horizon(i32::MAX, 8, None), horizon(top, None));
     }
 
     #[test]

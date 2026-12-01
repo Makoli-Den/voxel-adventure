@@ -10,9 +10,10 @@ use crate::streaming::lod::{DEFAULT_HORIZON_BLOCKS, MAX_HORIZON_BLOCKS};
 /// horizon, within the budget of 1500 (decision 0015, "S6 as built").
 pub const DEFAULT_VIEW_RADIUS: i32 = 8;
 
-/// The largest accepted `--view-radius`: at 16 the selection already needs a horizon below 4096
-/// to stay within 3000 meshes (`lod::max_horizon_for`), and at 30 a single LOD ring would hold
-/// about 2,100 tiles (decision 0015, budgets).
+/// The largest accepted `--view-radius`: at 16 the full-detail disc is 996 columns and the
+/// largest horizon costs about 3,900 meshes of the 6,000 of `lod::MAX_LEAVES` (measured,
+/// decision 0019); a larger radius would let the budget cut the horizon
+/// (`lod::max_horizon_for`).
 pub const MAX_VIEW_RADIUS: i32 = 16;
 
 /// The smallest `--view-radius` (and radius setting), in chunks.
@@ -246,11 +247,11 @@ mod tests {
             other => Err(format!("{other:?}")),
         };
         assert_eq!(run(&[]), Ok(DEFAULT_HORIZON_BLOCKS));
-        assert_eq!(run(&[]), Ok(2048));
+        assert_eq!(run(&[]), Ok(4096));
         assert_eq!(run(&["--horizon", "0"]), Ok(0));
-        assert_eq!(run(&["--horizon", "4096"]), Ok(MAX_HORIZON_BLOCKS));
+        assert_eq!(run(&["--horizon", "32768"]), Ok(MAX_HORIZON_BLOCKS));
         assert_eq!(run(&["--horizon", "700", "--background"]), Ok(700));
-        assert!(run(&["--horizon", "4097"]).is_err());
+        assert!(run(&["--horizon", "32769"]).is_err());
         assert!(run(&["--horizon", "-1"]).is_err());
         assert!(run(&["--horizon", "2k"]).is_err());
         let error = parse_all(&["--horizon"]).unwrap_err();

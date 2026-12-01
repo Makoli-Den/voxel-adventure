@@ -8,7 +8,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::column::Column;
 use super::plan::{Key, Plan};
 
 /// Old keys and the new keys that replace them, which change places together.
@@ -29,12 +28,7 @@ pub fn groups(stale: &[Key], plan: &Plan) -> Vec<Group> {
     let mut needs: Vec<Key> = Vec::new();
     for &key in stale {
         needs.clear();
-        let (origin, size) = key.footprint();
-        for z in origin.z..origin.z + size {
-            for x in origin.x..origin.x + size {
-                plan.cover_keys(Column::new(x, z), &mut needs);
-            }
-        }
+        plan.cover_keys_of(key, &mut needs);
         let distinct: HashSet<Key> = needs.iter().copied().collect();
         if distinct.is_empty() {
             continue;
@@ -74,6 +68,7 @@ mod tests {
     use vox_world::{ChunkPos, TilePos};
 
     use super::*;
+    use crate::streaming::column::Column;
     use crate::streaming::lod::DEFAULT_HORIZON_BLOCKS;
 
     const RADIUS: i32 = 8;

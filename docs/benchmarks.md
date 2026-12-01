@@ -1047,3 +1047,85 @@ level borders is 0.7565 blocks against 1.2945 (a cap of 1: 0.6635, a cap of 4: 0
 Worst flying frames were 2.6 to 9.4 ms in all runs except single frames of 337 ms and 470 ms
 (2 of 5 runs of 4c3 at 2048) and 231 ms (1 of 3 runs of `main` at 4096); the 4d section above
 saw the same kind of spike on both builds. *Hypothesis, not isolated:* the machine.
+
+## Route stalls: the console line (2026-12-01, step 4f of decision 0019)
+
+Single frames of 230-474 ms appeared in route runs on `main` and on branches since phase 3 (see
+the sections above). A temporary probe (reverted) timed every part of a frame (camera,
+streaming update, removals, `apply_streamed`, uploads, `render_frame` split into fence wait,
+acquire, recording, submit and present, then the metrics and HUD) and kept the frames over
+6 ms in memory, printed at exit. Release build, RTX 4070 SUPER, `--background --route
+--view-radius 8 --horizon H`, hidden console, 12 runs at 2048 and 4096.
+
+- **Cause: the route's `println!`.** Every frame over 30 ms but one spent its time in the
+  `println!` of the per-second `Route` line: 76, 103, 105, 235, 235 and 242 ms, about every
+  6 s within a run (11.7, 17.7, 31.8 s). Standard output is redirected to a file, and the
+  write blocked the main thread. Streaming, uploads and `render_frame` stayed under 1 ms on
+  those frames. An earlier probe that printed with `eprintln!` itself caused thousands of
+  such frames.
+- **Fix:** the route keeps its lines in memory (`App::route_lines`) and prints them at exit,
+  before the run summary.
+- **After the fix**, 6 runs (3 at 2048, 3 at 4096): worst flying frame 7.3-8.2 ms, worst
+  frame of the whole run 8.7-9.8 ms, against 3 of 6 probed runs with a 76-242 ms frame
+  before.
+- **Not ours:** the remaining frames of 6-8 ms (170 in 6 runs) wait in
+  `vkAcquireNextImageKHR` (7.8-8.0 ms), the driver or the compositor handing out the next
+  swapchain image to an uncapped background window. One frame of 35 ms was spent outside
+  `redraw` (31 ms between two frames, in the event loop or the OS). The 9-12 ms frame at
+  about 0.45 s is the first `render_frame` calls of the hold.
+
+## Far horizon caps (2026-12-01, step 4f of decision 0019)
+
+`MAX_LOD_LEVEL` 7, the fixed split ratio from level 2 (`LOD_SPLIT_TILES` 4.375),
+`MAX_LEAVES` 6000, `MAX_UPLOADS_PER_FRAME` 16, the mesh pool at 128 MiB. Release build, RTX 4070
+SUPER, `vox-game --background --route --view-radius R --horizon H`, hidden console, no other
+build meanwhile, three rounds alternating the five cases. "Flying" is route seconds 5 to 24; the
+payload and the fill come from the fill line, the meshes and MiB at the end from the summary.
+None of the runs wrote a warning (a full mesh pool would).
+
+| Case | Worst flying frame | Worst frame, whole run | Chunk pass, flying | Fill | Meshes at the fill | Payload at the fill / end | FPS |
+|---|---|---|---|---|---|---|---|
+| r8, 4096 | 7.7, 3.2, 8.1 ms | 9.2, 10.1, 8.9 ms | 0.096-0.097 ms | 116-127 ms | 1,600 | 10.4 / 11.1 MiB | 4257-4305 |
+| r8, 8192 | 8.1, 8.2, 7.4 ms | 8.9, 9.7, 9.8 ms | 0.127-0.130 ms | 137-147 ms | 2,016 | 14.0 / 14.5 MiB | 3701-3754 |
+| r8, 16384 | 8.4, 8.2, 8.9 ms | 8.9, 9.0, 9.7 ms | 0.193-0.194 ms | 153-159 ms | 2,466 | 18.1 / 18.8 MiB | 3172-3225 |
+| r8, 32768 | 7.6, 3.1, 8.2 ms | 8.9, 9.7, 8.5 ms | 0.245-0.246 ms | 178-189 ms | 2,923 | 23.2 / 23.9 MiB | 2722-2744 |
+| r16, 32768 | 8.4, 8.2, 7.9 ms | 9.3, 10.0, 10.0 ms | 0.324-0.327 ms | 281-292 ms | 3,860 | 30.9 / 32.5 MiB | 2281-2332 |
+
+- **Peak: 32,768**, the decision's largest case. Every run passed: worst flying frame at most
+  8.9 ms (the limit is 11.1), fill under 0.3 s, meshes at most 3,860 against `MAX_LEAVES` 6000
+  and `MAX_MESHES` 8,192. The worst frames sit in the first second (the first `render_frame`
+  calls) and in `vkAcquireNextImageKHR` (see "Route stalls" above).
+- **Pool:** at radius 16 the payload reached 32.5 MiB, above the 32 MiB at which the buddy blocks
+  (up to twice the payload) could fill the 64 MiB pool, so `MESH_POOL_BYTES` became 128 MiB (the
+  guaranteed `maxStorageBufferRange`), as decision 0019 (e) allowed.
+- **Uncovered frames** are not counted by the route (no such figure yet); the atomic swap keeps
+  them at 0 by construction, checked by the `scheduler` walk tests.
+- **Triangles by level at the end** (r8, 32768): 214,794 / 37,754 / 63,290 / 125,902 /
+  154,266 / 126,914 / 153,830 / 162,184. A second draws at most 1.18 M triangles against
+  0.57 M at 4096, and the chunk pass grows by 0.15 ms.
+- **Leaves** (worst over many cameras, radius 8): 934 at 2048, 1,165 at 4096, 1,396 at 8192,
+  1,627 at 16384, 1,856 at 32768, within 1 percent of the decision's estimates. From level 2
+  each ring holds 231 tiles at every radius, so radius 16 at 4096 has 1,777 leaves instead of
+  3,116.
+- **Quads of a far tile's crown layer** (5 seeds, 9 tiles per level): mean 409, 180 and 56 at
+  levels 5, 6 and 7 (at most 2,075), cheaper than levels 3 and 4 (613 and 622): far cells cover
+  mostly sea and flat ground. A tile job (generation and mesh) averaged 0.44-0.50 ms in every
+  case, 4096 to 32768, so the coarser levels cost no more per job; the 17 x 17 lake cells a
+  level-7 tile scans (`LAKE_CELLS_PER_AXIS`) are not visible in it.
+
+**A spike that was ours.** Before the fix below, every run at 16384 and 32768 had one frame of
+16.8-19.3 ms at route second 17. A temporary probe (reverted) put 17.9 ms of it in
+`ChunkStreamer::update`: `swap::groups` asked `Plan::cover_keys` for every column of every stale
+key's footprint, 4,096 columns for a level-6 tile and 16,384 for level 7. `Plan::cover_keys_of`
+now walks the plan's quadtree down only through nodes that hold keys (`Plan::branches`); a test
+checks it against the column walk for every key of two other plans. After the fix the frame is
+gone (second 17: 2.0-2.3 ms worst) and no streaming frame took over 3 ms.
+
+**The look** (quiet window shots, no HUD, radius 8, from 300 blocks up): at 32,768 the land runs
+on into the haze to the horizon line, with no ring lines and no holes; at 4096 the edge fade
+shows sky below the horizon line. Far snow is speckled (point-sampled biomes, a known risk of
+the decision). The start view is the same at both horizons (the near mountain fills it).
+
+**Default horizon: 4096** (was 2048). On this machine it costs 0.1 ms of chunk pass, fills in
+0.12 s and keeps every flying frame under 8.2 ms; far mountains then stand at the horizon
+instead of the edge fade.

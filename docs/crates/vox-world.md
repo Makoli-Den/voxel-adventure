@@ -203,10 +203,13 @@ mean of its 4 corners' ground and water level, rounded to the nearest block, and
 its lowest corner; the height then rounds to the nearest 2-block cell, so the terraces of a far
 tile are 2 blocks at every level. Corners of level `k + 1` are corners of level `k`, so neighbouring levels
 share samples. Level 0 is the block itself. Cells are solid up to the top cell (nearest rounding, ties up), water between ground and top, the
-ground cell is the surface block, cells below follow the same layer rule. `MAX_LOD_LEVEL` = 4
-(cells of 16 x 2 x 16, tiles of 512 x 64 x 512 blocks). Every level from 1 up needs
-`tile_layers` 0..=2 (`tile_layers_in` 1..=2, two meshes per tile). Measured quads of a crown
-layer: mean 269 (level 1), 456, 613, 622 (levels 2 to 4), at most 2,290. A tile is meshed alone over a solid stand-in, so its sides become walls (skirts)
+ground cell is the surface block, cells below follow the same layer rule. `MAX_LOD_LEVEL` = 7
+(cells of 128 x 2 x 128, tiles of 4,096 x 64 x 4,096 blocks). A tile and the corner just past it
+are scanned for lakes as one area, so the landscape keeps `LAKE_CELLS_PER_AXIS` lake cells per
+axis, derived from the widest tile: `32 * cell_size(MAX_LOD_LEVEL) / LAKE_CELL + 1` = 17. Every
+level from 1 up needs `tile_layers` 0..=2 (`tile_layers_in` 1..=2, two meshes per tile). Measured
+quads of a crown layer (5 seeds, 9 tiles per level): mean 270 (level 1), 456, 613, 622, 409, 180,
+56 (levels 2 to 7), at most 2,290. A tile is meshed alone over a solid stand-in, so its sides become walls (skirts)
 that close cracks between levels.
 
 **Mesher** (`mesh.rs`). For each face in `Face::ALL` order, for each of 32 slices, the visible

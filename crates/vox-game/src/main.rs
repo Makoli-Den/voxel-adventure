@@ -265,6 +265,10 @@ struct App {
     run_started: Instant,
     /// The benchmark route of `--route`, which steers the camera; `None` without it.
     route: Option<Route>,
+    /// The route's per-second lines, printed when the game ends. Writing to a redirected
+    /// standard output blocked the frame for 76-242 ms every few seconds on the development
+    /// machine (`docs/benchmarks.md`), which the route then measured as its own stalls.
+    route_lines: Vec<String>,
     window: Option<Arc<Window>>,
     renderer: Option<Box<dyn Renderer>>,
     /// The terrain every streaming job and every remesh generates from.
@@ -380,6 +384,7 @@ impl App {
             block_textures: Some(content.textures),
             run_started: Instant::now(),
             route,
+            route_lines: Vec::new(),
             window: None,
             renderer: None,
             streamer: None,
@@ -800,7 +805,7 @@ impl App {
             .as_mut()
             .and_then(|route| route.record(interval, work, &self.render_stats))
         {
-            println!("{line}");
+            self.route_lines.push(line);
         }
 
         if self.last_frame.duration_since(self.last_report) >= metrics::REFRESH_INTERVAL {
@@ -1437,6 +1442,9 @@ fn main() -> ExitCode {
     app.save_settings();
     // The summary is printed however the loop ended. A closed standard output is not a
     // reason to fail (`println!` would panic), so a write error is ignored.
+    for line in &app.route_lines {
+        let _ = writeln!(io::stdout(), "{line}");
+    }
     if let Some(summary) = app.run_summary() {
         let _ = writeln!(io::stdout(), "{summary}");
     }

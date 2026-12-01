@@ -29,6 +29,13 @@ const HORIZON_KEY: &str = "horizon";
 const KEY_VALUE_SEPARATOR: char = '=';
 /// A radius slider step, in chunks.
 const VIEW_RADIUS_STEP: i32 = 1;
+/// The horizon from which the horizon slider moves in [`HORIZON_COARSE_STEP_BLOCKS`]: up to
+/// here a step of [`HORIZON_STEP_BLOCKS`] is a visible change, above it the haze hides most of
+/// one (decision 0019).
+const HORIZON_COARSE_FROM_BLOCKS: i32 = 4096;
+/// The horizon slider's step above [`HORIZON_COARSE_FROM_BLOCKS`], in blocks: 32,768 in steps of
+/// 256 would be 128 steps (decision 0019).
+const HORIZON_COARSE_STEP_BLOCKS: i32 = 1024;
 
 /// Where the settings file is: next to the executable, or in the working directory when the
 /// executable's place is unknown.
@@ -48,6 +55,8 @@ pub struct Slider {
     pub max: i32,
     /// The distance between two values on the slider, more than 0.
     pub step: i32,
+    /// `(from, step)`: from the value `from` up, the slider moves in this larger step instead.
+    pub coarse: Option<(i32, i32)>,
 }
 
 impl Slider {
@@ -56,33 +65,64 @@ impl Slider {
         value.clamp(self.min, self.max)
     }
 
-    /// The value at `fraction` of the track (0 left, 1 right; anything else is clamped), on the
-    /// nearest step. The top of the range is always reachable, also when it is not a whole
-    /// number of steps from `min`.
-    pub fn value_at(&self, fraction: f32) -> i32 {
-        let along = fraction.clamp(0.0, 1.0) * (self.max - self.min) as f32;
-        let steps = (along / self.step as f32).round() as i32;
-        let stepped = self.clamp(self.min + steps * self.step);
-        // The last step may be shorter than the others: the top competes with the grid.
-        let to_value = |value: i32| ((value - self.min) as f32 - along).abs();
-        if to_value(self.max) < to_value(stepped) {
-            self.max
-        } else {
-            stepped
+    /// The values the slider stops at, lowest first: `min`, then a step at a time, and `max`
+    /// (the last step may be shorter). Every stop has the same width on the track. A few dozen
+    /// at most, built only when the slider is used.
+    fn stops(&self) -> Vec<i32> {
+        let mut stops = Vec::new();
+        let mut value = self.min;
+        while value < self.max {
+            stops.push(value);
+            let step = match self.coarse {
+                Some((from, coarse)) if value >= from => coarse,
+                _ => self.step,
+            };
+            value = value.saturating_add(step.max(1));
         }
+        stops.push(self.max);
+        stops
     }
 
-    /// Where `value` sits on the track, 0 to 1. A range of one value gives 0.
+    /// The index of the stop nearest to `value`, the lower one on a tie.
+    fn nearest_stop(stops: &[i32], value: i32) -> usize {
+        let distance = |stop: i32| (i64::from(stop) - i64::from(value)).abs();
+        let mut nearest = 0;
+        for (index, stop) in stops.iter().enumerate() {
+            if distance(*stop) < distance(stops[nearest]) {
+                nearest = index;
+            }
+        }
+        nearest
+    }
+
+    /// The value at `fraction` of the track (0 left, 1 right; anything else is clamped): the
+    /// nearest stop. The top of the range is always reachable.
+    pub fn value_at(&self, fraction: f32) -> i32 {
+        let stops = self.stops();
+        let last = stops.len() - 1;
+        let index = (fraction.clamp(0.0, 1.0) * last as f32).round() as usize;
+        stops[index.min(last)]
+    }
+
+    /// Where `value` sits on the track, 0 to 1: the place of its nearest stop. A range of one
+    /// value gives 0.
     pub fn fraction(&self, value: i32) -> f32 {
-        if self.max == self.min {
+        let stops = self.stops();
+        let last = stops.len() - 1;
+        if last == 0 {
             return 0.0;
         }
-        (self.clamp(value) - self.min) as f32 / (self.max - self.min) as f32
+        Self::nearest_stop(&stops, value) as f32 / last as f32
     }
 
-    /// The value `steps` steps from `value` (negative is lower), kept in the range.
+    /// The stop `steps` stops from the one nearest to `value` (negative is lower), kept in the
+    /// range.
     pub fn stepped(&self, value: i32, steps: i32) -> i32 {
-        self.clamp(value.saturating_add(steps.saturating_mul(self.step)))
+        let stops = self.stops();
+        let last = stops.len() - 1;
+        let from = Self::nearest_stop(&stops, value) as i64;
+        let to = (from + i64::from(steps)).clamp(0, last as i64) as usize;
+        stops[to]
     }
 }
 
@@ -111,18 +151,21 @@ impl Settings {
             min: MIN_VIEW_RADIUS,
             max: MAX_VIEW_RADIUS,
             step: VIEW_RADIUS_STEP,
+            coarse: None,
         }
     }
 
     /// The horizon slider at `view_radius`: its top is the farthest horizon the game keeps at
     /// that radius, given the renderer's `depth_limit` (`DepthMode::max_horizon`). Steps are
-    /// the budget's own step, [`HORIZON_STEP_BLOCKS`].
+    /// the budget's own step, [`HORIZON_STEP_BLOCKS`], up to [`HORIZON_COARSE_FROM_BLOCKS`] and
+    /// [`HORIZON_COARSE_STEP_BLOCKS`] above.
     pub fn horizon_slider(view_radius: i32, depth_limit: Option<u32>) -> Slider {
         let top = view_distance::effective_horizon(MAX_HORIZON_BLOCKS, view_radius, depth_limit);
         Slider {
             min: MIN_HORIZON_BLOCKS,
             max: top.blocks.max(MIN_HORIZON_BLOCKS),
             step: HORIZON_STEP_BLOCKS,
+            coarse: Some((HORIZON_COARSE_FROM_BLOCKS, HORIZON_COARSE_STEP_BLOCKS)),
         }
     }
 
@@ -221,6 +264,7 @@ mod tests {
         min: 0,
         max: 1000,
         step: 250,
+        coarse: None,
     };
 
     #[test]
@@ -239,6 +283,7 @@ mod tests {
             min: 0,
             max: 1000,
             step: 300,
+            coarse: None,
         };
         assert_eq!(slider.value_at(1.0), 1000);
     }
@@ -253,6 +298,7 @@ mod tests {
             min: 3,
             max: 3,
             step: 1,
+            coarse: None,
         };
         assert_eq!(single.fraction(3), 0.0);
     }
@@ -267,6 +313,39 @@ mod tests {
     }
 
     #[test]
+    fn a_coarse_step_takes_over_from_its_value_and_every_stop_is_as_wide() {
+        let slider = Slider {
+            min: 0,
+            max: 5000,
+            step: 1000,
+            coarse: Some((2000, 2500)),
+        };
+        assert_eq!(slider.stops(), vec![0, 1000, 2000, 4500, 5000]);
+        assert_eq!(slider.value_at(0.5), 2000);
+        assert_eq!(slider.value_at(0.75), 4500);
+        assert_eq!(slider.fraction(4500), 0.75);
+        assert_eq!(slider.stepped(1000, 2), 4500);
+        assert_eq!(slider.stepped(4400, -1), 2000);
+        assert_eq!(slider.stepped(5000, 3), 5000);
+    }
+
+    #[test]
+    fn the_horizon_slider_has_fine_steps_to_4096_and_coarse_ones_above() {
+        let stops = Settings::horizon_slider(DEFAULT_VIEW_RADIUS, None).stops();
+        for pair in stops.windows(2) {
+            let step = pair[1] - pair[0];
+            let most = if pair[0] < HORIZON_COARSE_FROM_BLOCKS {
+                HORIZON_STEP_BLOCKS
+            } else {
+                HORIZON_COARSE_STEP_BLOCKS
+            };
+            assert!((1..=most).contains(&step), "{pair:?}");
+        }
+        assert!(stops.contains(&HORIZON_COARSE_FROM_BLOCKS));
+        assert!(stops.contains(&DEFAULT_HORIZON_BLOCKS));
+    }
+
+    #[test]
     fn the_horizon_slider_top_follows_radius_and_depth_buffer() {
         let free = Settings::horizon_slider(DEFAULT_VIEW_RADIUS, None);
         assert_eq!(free.max, MAX_HORIZON_BLOCKS.min(free.max));
@@ -278,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn a_larger_radius_lowers_the_shown_horizon_but_keeps_the_wanted_one() {
+    fn a_radius_change_keeps_the_wanted_horizon() {
         let settings = Settings {
             view_radius: DEFAULT_VIEW_RADIUS,
             horizon: MAX_HORIZON_BLOCKS,
@@ -286,10 +365,10 @@ mod tests {
         let wide = settings.with_radius(MAX_VIEW_RADIUS);
         assert_eq!(wide.view_radius, MAX_VIEW_RADIUS);
         assert_eq!(wide.horizon, settings.horizon, "the wanted horizon is kept");
+        // The mesh budget keeps the whole horizon at every radius the game allows.
         let shown = wide.shown_horizon(None);
         assert_eq!(shown, Settings::horizon_slider(MAX_VIEW_RADIUS, None).max);
-        assert!(shown < settings.horizon);
-        // A smaller radius brings the wanted horizon back.
+        assert_eq!(shown, settings.horizon);
         let back = wide.with_radius(DEFAULT_VIEW_RADIUS);
         assert_eq!(back.shown_horizon(None), settings.shown_horizon(None));
         assert_eq!(settings.with_radius(1000).view_radius, MAX_VIEW_RADIUS);
