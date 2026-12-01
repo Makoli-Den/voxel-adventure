@@ -15,7 +15,7 @@ A voxel game: the open world, freedom of action and world generation of Minecraf
 ## Repository layout
 ```
 assets/          the engine's own resource pack; a file `assets/<namespace>/<path>` is the resource `namespace:path`
-  core/shaders/  built-in GLSL shaders (`core:shaders/chunk.vert`, `chunk.frag`, `overlay.vert`, `overlay.frag`), read and compiled when the game starts
+  core/shaders/  built-in GLSL shaders (`core:shaders/chunk.vert`, `chunk.frag`, `water.frag`, `overlay.vert`, `overlay.frag`), read and compiled when the game starts
 mods/            the built-in mods folder; every mod is a folder `mods/<id>/` with a `mod.json` manifest and an `assets/` pack laid out like `assets/`
   base/mod.json  the manifest of the base game, which is itself a mod
   base/assets/base/blocks.json  the base game's block definitions (`base:blocks.json`), read when the game starts

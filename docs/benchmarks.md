@@ -1129,3 +1129,24 @@ the decision). The start view is the same at both horizons (the near mountain fi
 **Default horizon: 4096** (was 2048). On this machine it costs 0.1 ms of chunk pass, fills in
 0.12 s and keeps every flying frame under 8.2 ms; far mountains then stand at the horizon
 instead of the edge fade.
+
+## Water pass without water (2026-12-02, step 5c of decision 0020)
+
+The water pipeline, pass and fourth timestamp are in place; the game passes 0 water quads, so
+the water pass records no draw. Release build, RTX 4070 SUPER, `vox-game --background --route
+--view-radius 8 --horizon H`, hidden console, no other build meanwhile, three rounds
+alternating `main` and this step. "Flying" is route seconds 5 to 24.
+
+| Case | Build | Chunk pass, flying (mean per run) | Worst flying frame | FPS |
+|---|---|---|---|---|
+| r8, 2048 | `main` | 0.074, 0.073, 0.073 ms | 3.0, 3.0, 3.0 ms | 4844-4853 |
+| r8, 2048 | 5c | 0.073, 0.073, 0.074 ms | 3.1, 3.0, 2.7 ms | 4822-4867 |
+| r8, 4096 | `main` | 0.097, 0.098, 0.098 ms | 14.5, 2.9, 2.9 ms | 4333-4385 |
+| r8, 4096 | 5c | 0.097, 0.098, 0.097 ms | 3.2, 3.5, 3.3 ms | 4361-4387 |
+
+The chunk pass is unchanged. Quiet window shots (no HUD, start view and 300 blocks up) are
+pixel-identical to `main`. A temporary hack (reverted) moved the +Y quads of the water texture
+into the water stream: with depth 63 the picture stayed pixel-identical (alpha 0.99998); with
+depth 4 and 1 the water turned see-through by the expected alpha (0.6 and the 0.3 floor, read
+from the pixels against the sky, since the beds are not meshed before step 5b), and terrain in
+front still hid it.

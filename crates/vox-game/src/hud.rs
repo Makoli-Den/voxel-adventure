@@ -517,13 +517,18 @@ fn line(label: &str, value: impl std::fmt::Display) -> String {
     format!("{label:<LABEL_WIDTH$}{value}")
 }
 
-/// The GPU time of the chunk pass and the overlay of the latest measured frame (not averaged,
-/// so it flickers more than the `GPU` line), or `n/a`.
+/// The GPU time of the chunk pass, the water pass and the overlay of the latest measured frame
+/// (not averaged, so it flickers more than the `GPU` line), or `n/a`.
 pub(crate) fn pass_times(stats: &RenderStats) -> String {
-    match (stats.gpu_chunk_time, stats.gpu_overlay_time) {
-        (Some(chunks), Some(overlay)) => format!(
-            "chunks {:.2} ms, overlay {:.2} ms",
+    match (
+        stats.gpu_chunk_time,
+        stats.gpu_water_time,
+        stats.gpu_overlay_time,
+    ) {
+        (Some(chunks), Some(water), Some(overlay)) => format!(
+            "chunks {:.2} ms, water {:.2} ms, overlay {:.2} ms",
             millis(chunks),
+            millis(water),
             millis(overlay)
         ),
         _ => "n/a".to_owned(),
@@ -875,12 +880,13 @@ mod tests {
     fn the_pass_times_come_from_the_render_stats() {
         let stats = RenderStats {
             gpu_chunk_time: Some(Duration::from_micros(1_250)),
+            gpu_water_time: Some(Duration::from_micros(170)),
             gpu_overlay_time: Some(Duration::from_micros(30)),
             ..RenderStats::default()
         };
         let text = lines(Some(&summary()), &stats, &StreamStats::default(), false).join("\n");
         assert!(
-            text.contains("Passes   chunks 1.25 ms, overlay 0.03 ms"),
+            text.contains("Passes   chunks 1.25 ms, water 0.17 ms, overlay 0.03 ms"),
             "{text}"
         );
     }
