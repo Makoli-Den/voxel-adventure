@@ -248,9 +248,10 @@ const LAKE_MAX_GROUND: i32 = ROCK_LINE_BASE - ROCK_LINE_HALF_SPREAD - LAKE_ROCK_
 /// lakes are rare.
 const LAKE_ROCK_MARGIN: i32 = 2;
 /// Number of lake cells along one axis that a scanned area may touch. Areas are a chunk plus
-/// the tree margin (36 blocks) or a level-of-detail tile (up to 512 blocks, aligned to its own
-/// size), which touch two cells at most (checked in `lod.rs`, where the widest area is made).
-pub(crate) const LAKE_CELLS_PER_AXIS: usize = 2;
+/// the tree margin (36 blocks) or a level-of-detail tile and the corner just past it (up to
+/// 513 blocks, the tile aligned to its own size), which touch three cells at most (checked in
+/// `lod.rs`, where the widest area is made).
+pub(crate) const LAKE_CELLS_PER_AXIS: usize = 3;
 
 // A lake and its rim, with the widest shape, fit in the middle half of a cell.
 const _: () = assert!(

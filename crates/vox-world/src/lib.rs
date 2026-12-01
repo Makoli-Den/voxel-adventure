@@ -27,8 +27,8 @@ pub use chunk::{CHUNK_SIZE, CHUNK_VOLUME, Chunk, LocalPos};
 pub use chunk_pos::ChunkPos;
 pub use landscape::{Biome, biome_at, spawn_point};
 pub use lod::{
-    MAX_LOD_LEVEL, TilePos, build_tile_mesh_into, cell_size, generate_lod_chunk, skirt_quads,
-    solid_chunk, tile_layer_bound, tile_layers, tile_layers_in,
+    MAX_LOD_LEVEL, TilePos, build_tile_mesh_into, cell_extent, cell_size, generate_lod_chunk,
+    skirt_quads, solid_chunk, tile_layer_bound, tile_layers, tile_layers_in,
 };
 pub use mesh::{
     ChunkMesh, ChunkVertex, Face, INDICES_PER_QUAD, VERTICES_PER_QUAD, build_mesh, build_mesh_into,
