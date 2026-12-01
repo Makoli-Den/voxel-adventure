@@ -10,6 +10,7 @@ A voxel game: the open world, freedom of action and world generation of Minecraf
 - Shaders are GLSL files compiled to SPIR-V at runtime with `naga`, so shader packs need no build tools: [docs/decisions/0003-runtime-shader-compilation.md](docs/decisions/0003-runtime-shader-compilation.md)
 - Mods run in a sandbox (WASM or Lua), content is described by data
 - Rules for code, architecture and documentation: [CLAUDE.md](CLAUDE.md)
+- Developer documentation (how the code works now, and the decisions behind it): [docs/README.md](docs/README.md)
 
 ## Repository layout
 ```
