@@ -181,6 +181,12 @@ impl ChunkStreamer {
         })
     }
 
+    /// Changes the full-detail radius and the horizon (see [`Self::new`]); the next
+    /// [`Self::update`] selects the tiles again and returns what no longer belongs.
+    pub fn set_view(&mut self, radius: i32, horizon: i32) {
+        self.scheduler.set_view(radius, horizon);
+    }
+
     /// How many columns and tiles are loaded and how many are still to come.
     pub fn stats(&self) -> StreamStats {
         self.scheduler.stats()
