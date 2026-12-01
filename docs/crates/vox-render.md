@@ -204,9 +204,10 @@ What a shader pack may declare (anything else is a `RenderError::Shader` at star
 | Not checked | interpolation qualifiers, fragment outputs | same |
 
 Unused declarations count: a declared but unused resource that is not in the table is
-rejected. A storage buffer must be `readonly` (vertex-stage writes need an optional feature);
-the members of its block are not compared, because every index is clamped into the bound
-range. naga writes storage buffers in the SPIR-V `StorageBuffer` class, which is why the
+rejected. A storage buffer must be `readonly` (vertex-stage writes need an optional feature)
+and its block exactly one runtime-sized array (`T name[];`): indices into it are clamped to the
+bound range, while a fixed-size array or another member could reach past it. The element type
+is not compared. naga writes storage buffers in the SPIR-V `StorageBuffer` class, which is why the
 renderer requires `VK_KHR_storage_buffer_storage_class` (pinned by a shader test). naga
 rejects a combined `sampler2DArray` uniform; sample with
 `texture(sampler2DArray(block_textures, block_sampler), vec3(uv, layer))`. A pack written for
@@ -290,7 +291,7 @@ Limits:
 
 - **The mesh pool is fixed** at 64 MiB, host-visible (read over the bus on discrete GPUs),
   never grown or defragmented. A full pool first waits for the GPU and returns retired ranges,
-  then fails with `RenderError::OutOfMeshMemory`.
+  then fails with `RenderError::OutOfMeshMemory` (the game then skips that mesh and warns once).
 - **Devices without `VK_KHR_storage_buffer_storage_class` are not supported** (naga writes
   that storage class; core since Vulkan 1.1).
 - Mesh upload runs on the calling thread; no staging, no transfer queue.

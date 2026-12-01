@@ -107,8 +107,9 @@
 //! level and blends `LINEAR` between levels. Sample with
 //! `texture(sampler2DArray(block_textures, block_sampler), vec3(uv, layer))`. The image and
 //! sampler are separate because naga's GLSL front end rejects a combined `sampler2DArray`
-//! uniform. A shader may declare any subset of the four resources; the buffers must be
-//! `readonly` (the check rejects writes) and their element types are not checked.
+//! uniform. A shader may declare any subset of the four resources; a buffer must be `readonly`
+//! (the check rejects writes) and its block exactly one runtime-sized array (`T name[];`), whose
+//! indices are clamped to the bound range; the element type is not checked.
 
 use super::{
     F32_SIZE, GUARANTEED_PUSH_CONSTANT_SIZE, PipelineInterface, PushConstants, RESOURCE_SET,

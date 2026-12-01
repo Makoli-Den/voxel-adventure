@@ -43,8 +43,19 @@ const QUAD_PATTERN: [u32; INDICES_PER_QUAD] = [0, 1, 2, 0, 2, 3];
 /// Bytes of one `u32`.
 const U32_BYTES: usize = size_of::<u32>();
 
-/// Bytes of one command: `VkDrawIndexedIndirectCommand`, five 32-bit fields.
-pub(crate) const DRAW_COMMAND_BYTES: usize = 5 * U32_BYTES;
+/// 32-bit fields of `VkDrawIndexedIndirectCommand`: `indexCount`, `instanceCount`,
+/// `firstIndex`, `vertexOffset`, `firstInstance`.
+const DRAW_COMMAND_WORDS: usize = 5;
+
+/// Bytes of one command: `VkDrawIndexedIndirectCommand`.
+pub(crate) const DRAW_COMMAND_BYTES: usize = DRAW_COMMAND_WORDS * U32_BYTES;
+
+/// `instanceCount` of every command: one instance, whose index numbers the draw.
+pub(crate) const INSTANCE_COUNT: u32 = 1;
+
+/// `firstIndex` of every command: each draw reads the shared index pattern from its start and
+/// moves it onto its quads with `vertexOffset`.
+pub(crate) const FIRST_INDEX: u32 = 0;
 
 /// Bytes of one draw's origin, a `vec4` of the storage buffer.
 pub(crate) const DRAW_ORIGIN_BYTES: usize = VEC4_SIZE as usize;
@@ -54,8 +65,8 @@ const _: () = assert!(MAX_MESH_QUADS * VERTICES_PER_QUAD as u32 <= GUARANTEED_MA
 // Every `vertexOffset` fits the signed field.
 const _: () = assert!(MESH_POOL_QUADS as u64 * VERTICES_PER_QUAD as u64 <= i32::MAX as u64);
 
-/// One draw, the fields of `VkDrawIndexedIndirectCommand` that vary (`instanceCount` is 1,
-/// `firstIndex` 0).
+/// One draw, the fields of `VkDrawIndexedIndirectCommand` that vary (`instanceCount` is
+/// [`INSTANCE_COUNT`], `firstIndex` [`FIRST_INDEX`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DrawCommand {
     /// Six per quad drawn.
@@ -70,10 +81,10 @@ impl DrawCommand {
     /// The command as `VkDrawIndexedIndirectCommand` bytes, little-endian: `indexCount`,
     /// `instanceCount`, `firstIndex`, `vertexOffset`, `firstInstance`.
     fn bytes(self) -> [u8; DRAW_COMMAND_BYTES] {
-        let words = [
+        let words: [u32; DRAW_COMMAND_WORDS] = [
             self.index_count,
-            1,
-            0,
+            INSTANCE_COUNT,
+            FIRST_INDEX,
             u32::from_le_bytes(self.vertex_offset.to_le_bytes()),
             self.first_instance,
         ];

@@ -532,6 +532,24 @@ void main() { broken }
     }
 
     #[test]
+    fn a_storage_buffer_without_one_runtime_array_is_rejected() {
+        // A fixed-size array or an extra member could read past the bound range.
+        for block in [
+            "uvec2 quads[4];",
+            "uint count; uvec2 quads[];",
+            "uvec2 first;",
+        ] {
+            let source = format!(
+                "#version 450
+                layout(set = 0, binding = 2) readonly buffer Quads {{ {block} }} q;
+                void main() {{ gl_Position = vec4(0.0); }}"
+            );
+            let text = compile_error(&source, ShaderStage::Vertex);
+            assert!(text.contains("`readonly buffer`"), "{block}: {text}");
+        }
+    }
+
+    #[test]
     fn the_quads_in_the_fragment_stage_are_rejected() {
         let source = "#version 450
             layout(set = 0, binding = 2) readonly buffer Quads { uvec2 quads[]; };

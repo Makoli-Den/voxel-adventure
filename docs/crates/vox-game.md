@@ -159,9 +159,12 @@ Far away the unit is a **tile** of level 1 to `MAX_LOD_LEVEL` (4); a tile keeps 
    - loaded columns: span inserted; each chunk inserted **unless the world already has one at
      that position** (the present chunk wins). Those positions are returned as `kept`.
 4. Column meshes are uploaded except for `kept` positions; tile meshes are uploaded. Every
-   upload (also a remesh after an edit) goes through `upload`: the mesh is packed into 8-byte
-   quads (`ChunkMesh::pack_quads_into`, into the reused `quad_scratch`) on the main thread and
-   handed over with its `face_quads` (`Renderer::set_tile_mesh`, decision 0018).
+   upload (also a remesh after an edit) goes through `MeshUploader::upload`: the mesh is packed
+   into 8-byte quads (`ChunkMesh::pack_quads_into`, into a reused buffer) on the main thread and
+   handed over with its `face_quads` (`Renderer::set_tile_mesh`, decision 0018). A full mesh
+   pool (`RenderError::OutOfMeshMemory`) does not end the game: the tile keeps its previous mesh
+   (or stays without one) and the first such case prints a warning to stderr; any other upload
+   error is fatal.
 5. `create_chunks_beside_edits`: for each column that just arrived, in every layer under its
    span where a side neighbour holds an **edited** chunk, the column's own chunk is generated
    and both are remeshed. This closes the wall of a tunnel dug across the border.

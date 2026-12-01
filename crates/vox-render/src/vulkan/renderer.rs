@@ -27,7 +27,8 @@ use super::texture::TextureArray;
 use super::timestamps::{self, FrameTimes};
 use crate::chunk_push::frame_bytes;
 use crate::draw_list::{
-    DRAW_COMMAND_BYTES, DrawList, DrawPath, MAX_MESH_QUADS, MAX_MESHES, quad_index_bytes,
+    DRAW_COMMAND_BYTES, DrawList, DrawPath, FIRST_INDEX, INSTANCE_COUNT, MAX_MESH_QUADS,
+    MAX_MESHES, quad_index_bytes,
 };
 use crate::face_culling::visible_ranges;
 use crate::frustum::Frustum;
@@ -436,8 +437,8 @@ impl VulkanRenderer {
                         device.cmd_draw_indexed(
                             command_buffer,
                             command.index_count,
-                            1,
-                            0,
+                            INSTANCE_COUNT,
+                            FIRST_INDEX,
                             command.vertex_offset,
                             command.first_instance,
                         );

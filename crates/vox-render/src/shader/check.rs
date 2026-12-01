@@ -18,8 +18,8 @@
 
 use naga::proc::Layouter;
 use naga::{
-    AddressSpace, Binding, BuiltIn, EntryPoint, GlobalVariable, Handle, ImageClass, ImageDimension,
-    Module, Scalar, ScalarKind, ShaderStage, StorageAccess, Type, TypeInner,
+    AddressSpace, ArraySize, Binding, BuiltIn, EntryPoint, GlobalVariable, Handle, ImageClass,
+    ImageDimension, Module, Scalar, ScalarKind, ShaderStage, StorageAccess, Type, TypeInner,
 };
 
 use crate::interface::{PipelineInterface, ResourceKind, Stage};
@@ -131,7 +131,12 @@ fn check_resource(
             provided.stage.name()
         ));
     }
-    if !is_kind(provided.kind, global.space, &module.types[global.ty].inner) {
+    if !is_kind(
+        module,
+        provided.kind,
+        global.space,
+        &module.types[global.ty].inner,
+    ) {
         return Err(format!(
             "descriptor resource `{name}` at set {set}, binding {index} must be declared as `{}`",
             provided.kind.glsl_type()
@@ -162,15 +167,17 @@ fn provided_resources(interface: &PipelineInterface) -> String {
 }
 
 /// Whether a global in `space` with type `inner` is exactly a resource of `kind`. A storage
-/// buffer must be read-only; its contents (the block's members) are not compared: reads stay
-/// inside the bound range whatever the shader declares, because the SPIR-V writer clamps every
-/// index (`BoundsCheckPolicy::Restrict`).
-fn is_kind(kind: ResourceKind, space: AddressSpace, inner: &TypeInner) -> bool {
+/// buffer must be read-only and its block a single runtime-sized array (`T name[];`): the
+/// SPIR-V writer clamps an index into such an array by the length of the bound range
+/// (`BoundsCheckPolicy::Restrict`), so reads stay inside it. A fixed-size array or another
+/// member could reach past the range, so those are refused; the element type is not compared.
+fn is_kind(module: &Module, kind: ResourceKind, space: AddressSpace, inner: &TypeInner) -> bool {
     if kind == ResourceKind::StorageBuffer {
-        return space
+        let read_only = space
             == AddressSpace::Storage {
                 access: StorageAccess::LOAD,
             };
+        return read_only && is_one_runtime_array(module, inner);
     }
     if space != AddressSpace::Handle {
         return false; // a buffer where an image or a sampler is bound
@@ -190,6 +197,23 @@ fn is_kind(kind: ResourceKind, space: AddressSpace, inner: &TypeInner) -> bool {
         ResourceKind::Sampler => matches!(inner, TypeInner::Sampler { comparison: false }),
         ResourceKind::StorageBuffer => false, // handled above
     }
+}
+
+/// Whether `inner` is a struct whose only member is a runtime-sized array.
+fn is_one_runtime_array(module: &Module, inner: &TypeInner) -> bool {
+    let TypeInner::Struct { members, .. } = inner else {
+        return false;
+    };
+    let [member] = members.as_slice() else {
+        return false;
+    };
+    matches!(
+        module.types[member.ty].inner,
+        TypeInner::Array {
+            size: ArraySize::Dynamic,
+            ..
+        }
+    )
 }
 
 /// Push constants exist only in the interface's stages, and only as many bytes as it has.
