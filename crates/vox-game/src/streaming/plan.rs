@@ -15,12 +15,10 @@
 //! keeps the old hysteresis where no tile competes (beyond the horizon, or with no tiles at
 //! all) and never lets a column stay under a tile.
 //!
-//! **Known gaps until step S8.** Inside the horizon columns have no hysteresis where tiles exist:
-//! stepping back and forth across a level-1 border swaps up to 48 leaves each time, and the
-//! ground they cover (about 260 to 370 blocks away at radius 8) shows holes until the new
-//! columns or tiles arrive. A column one chunk beyond the radius that a tile now covers is
-//! dropped at once, edits in it included. S8 keeps a column until its covering tile is uploaded
-//! and a tile until its leaves are.
+//! **Swap rule (`super::swap`).** A column or tile the plan stops keeping is not removed while
+//! it still covers ground that the plan wants drawn by keys that are not loaded yet. It stays
+//! until all of those keys are uploaded, and leaves in that same frame ([`Plan::cover_keys`]
+//! says which keys draw a ground column). So the ground is never bare and never drawn twice.
 //!
 //! With a horizon of 0 the plan has no tiles and the columns are exactly the old area.
 
@@ -32,6 +30,28 @@ use super::area;
 use super::column::Column;
 use super::job::TILE_LAYER;
 use super::lod;
+
+/// A key of streaming of either kind: what a group of the swap rule is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// A full-detail column.
+    Column(Column),
+    /// One layer of a tile of level 1 or more.
+    Tile(TilePos),
+}
+
+impl Key {
+    /// The ground the key draws: its lowest-`x`, lowest-`z` column and its side in columns.
+    pub fn footprint(self) -> (Column, i32) {
+        match self {
+            Self::Column(column) => (column, 1),
+            Self::Tile(tile) => {
+                let size = 1_i32 << tile.level();
+                (Column::new(tile.pos().x * size, tile.pos().z * size), size)
+            }
+        }
+    }
+}
 
 /// A key of streaming with its squared distance in blocks from the camera column's centre to
 /// its nearest point ([`lod::distance_squared`]): the nearest-first order of all work.
@@ -47,6 +67,8 @@ pub struct Plan {
     radius: i32,
     /// Columns to load, nearest first: the view radius's area and the level-0 leaves.
     columns: Vec<Near<Column>>,
+    /// The same columns, to look up.
+    column_set: HashSet<Column>,
     /// The level-0 leaves, which are kept whatever the radius says.
     leaf_columns: HashSet<Column>,
     /// Tiles of level 1 or more to load, nearest first.
@@ -87,12 +109,14 @@ impl Plan {
             centre,
             radius,
             columns: Vec::new(),
+            column_set: HashSet::new(),
             leaf_columns: level0.iter().map(|tile| Column::of(tile.pos())).collect(),
             tile_set: tiles.iter().map(|(_, tile)| *tile).collect(),
             leaf_set,
             tiles,
         };
         plan.columns = plan.wanted_columns(camera);
+        plan.column_set = plan.columns.iter().map(|(_, column)| *column).collect();
         plan
     }
 
@@ -131,19 +155,36 @@ impl Plan {
             || (area::is_kept(self.centre, column, self.radius) && !self.covers(column))
     }
 
-    /// Whether a tile that is tracked stays: only while it is selected. A tile that leaves the
-    /// selection is replaced by tiles of another level at once; the hole until they arrive is
-    /// accepted until step S8.
+    /// Whether a tile that is tracked stays: only while it is selected.
     pub fn keeps_tile(&self, tile: TilePos) -> bool {
         self.tile_set.contains(&tile)
     }
 
     /// Whether a selected tile of level 1 or more contains `column`.
     pub fn covers(&self, column: Column) -> bool {
-        (1..=MAX_LOD_LEVEL).any(|level| {
+        self.covering_level(column).is_some()
+    }
+
+    /// The level of the selected tile that contains `column`, if any.
+    fn covering_level(&self, column: Column) -> Option<u8> {
+        (1..=MAX_LOD_LEVEL).find(|&level| {
             let pos = ChunkPos::new(column.x >> level, TILE_LAYER, column.z >> level);
             self.leaf_set.contains(&TilePos::new(level, pos))
         })
+    }
+
+    /// Appends the keys of this plan that draw the ground column `column`: the column itself, or
+    /// every layer of the tile that covers it. Nothing if the plan draws nothing there (beyond
+    /// the horizon).
+    pub fn cover_keys(&self, column: Column, keys: &mut Vec<Key>) {
+        if self.column_set.contains(&column) {
+            keys.push(Key::Column(column));
+        } else if let Some(level) = self.covering_level(column) {
+            keys.extend(tile_layers_in(level).map(|layer| {
+                let pos = ChunkPos::new(column.x >> level, layer, column.z >> level);
+                Key::Tile(TilePos::new(level, pos))
+            }));
+        }
     }
 }
 

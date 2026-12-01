@@ -7,7 +7,7 @@ the HUD and the pause menu.
 
 Rules that do not need a window live in pure modules with unit tests (`cli`, `controls`,
 `input_mode`, `physics`, `editing`, `selection`, `hud`, `settings`, `metrics`, `pacing`, `view_distance`,
-`streaming::{area, lod, plan, scheduler, tracker}`). `main.rs` only applies their answers to the
+`streaming::{area, lod, plan, scheduler, swap, tracker}`). `main.rs` only applies their answers to the
 window, the renderer and the threads.
 
 ## Modules
@@ -126,6 +126,8 @@ Far away the unit is a **tile** of level 1 to `MAX_LOD_LEVEL` (4); a tile keeps 
 - `Plan` merges both. **Coverage rule:** a column is kept while it is a level-0 leaf, or while
   it is within `radius + UNLOAD_MARGIN` and no selected tile covers it. A tile is kept only
   while it is selected. A plan is built only when the camera enters another column.
+- A key the plan no longer keeps is not removed while it covers ground that keys of the new plan
+  will draw (`Plan::cover_keys`). See [Swapping levels](#swapping-levels-swap).
 - With horizon 0 there are no tiles, only the circle.
 
 ### Who does the work (`scheduler`, `tracker`, `workers`, `job`)
@@ -136,8 +138,8 @@ Far away the unit is a **tile** of level 1 to `MAX_LOD_LEVEL` (4); a tile keeps 
 - `Scheduler::next_jobs`: sends the nearer of the next column and the next tile, while
   in-flight plus ready is below the cap (`JOBS_PER_WORKER` x workers). Ties go to the column.
 - `Scheduler::take_loaded`: hands out at most `MAX_UPLOADS_PER_FRAME` non-empty meshes per
-  frame, columns first, tiles get the rest. A column with more meshes than the budget is taken
-  alone. Empty meshes cost nothing and are never uploaded.
+  frame: finished swap groups first, then columns, tiles get the rest. A column or group with
+  more meshes than the budget is taken alone. Empty meshes cost nothing and are never uploaded.
 - `Workers`: a `std`-only pool, one thread per core minus one (at least one). Each worker keeps
   one scratch `ChunkMesh`. A dead worker is `StreamError::WorkerStopped`, which ends the game.
 - `job::build_column`: generates the span (and the same layers of the four side columns once),
@@ -145,6 +147,24 @@ Far away the unit is a **tile** of level 1 to `MAX_LOD_LEVEL` (4); a tile keeps 
   bedrock stand-in under the span, air above it. Marked `// HOT PATH`.
 - `job::build_tile`: `generate_lod_chunk`, then `build_tile_mesh_into` with the solid stand-in
   below. The cells are dropped on the worker. Marked `// HOT PATH`.
+
+### Swapping levels (`swap`)
+
+When the plan changes, every loaded key it no longer keeps is stale. Each stale key needs every
+key of the new plan that draws any of its ground (a column, or all layers of a tile). Stale
+keys that share a needed key form one **group** (`swap::groups`).
+- A group stays as it is until all its new keys are finished (loaded or waiting for upload).
+  Then they are uploaded and the stale keys removed in the same `Changes`, so the ground is
+  never bare and never drawn by two levels.
+- A group costs the upload budget as one unit.
+- Finished keys that wait for their group are not counted against the job cap, or a big group
+  would block the jobs it waits for. They are held in CPU memory.
+- A stale key whose ground the new plan does not draw (beyond the horizon) is in no group and
+  is removed at once.
+- A new plan rebuilds the groups from the loaded keys, so a change in the middle of a swap
+  is handled as a fresh one.
+- Columns under a new tile stay until that tile is uploaded; the removed column list of a
+  `Changes` can therefore hold columns of an earlier plan.
 
 ### Applying a frame of streaming
 
@@ -382,9 +402,10 @@ after the first fill.
 ## Limits
 
 - Edits are not saved.
-- Inside the horizon columns have no hysteresis where tiles exist: crossing a level-1 border
-  swaps leaves, and the ground they cover shows holes until the new ones arrive. A column just
-  beyond the radius that a tile now covers is dropped at once, edits included.
+- A column that a tile now covers keeps its blocks, edits included, until that tile is
+  uploaded, then leaves with them.
+- The run summary and the route line have no "uncovered" count yet; the swap rule is checked by
+  `scheduler` unit tests (no bare ground, no double cover at any frame of a walk).
 - A mesh built next to an unloaded column does not know later writes there: a seam can show at
   the edge of the loaded area.
 - The built-in pack and mods folder are found from the source tree at build time

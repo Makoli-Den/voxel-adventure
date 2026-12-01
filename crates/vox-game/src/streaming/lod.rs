@@ -307,14 +307,13 @@ pub fn distance_squared(camera: ChunkPos, tile: TilePos) -> i64 {
 /// the old camera comes first, the order to unload in.
 ///
 /// The lists carry no relation between tiles: a level change shows as one removed tile and
-/// four added (or the reverse) with no link. Step S8, which keeps the old tile until the new
-/// ones are drawn, must derive the replacement from the tile rectangles
-/// ([`TilePos::origin`] and [`TilePos::extent`]).
+/// four added (or the reverse) with no link. The swap rule (`streaming::swap`) derives the
+/// replacement from the tile rectangles, not from this list.
 #[cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "S7 rebuilds the queues from the plan; step S8 derives replacements from the diff"
+        reason = "the queues and the swap groups are rebuilt from the plan; only tests use the diff"
     )
 )]
 pub fn diff(previous: &[TilePos], next: &[TilePos]) -> (Vec<TilePos>, Vec<TilePos>) {

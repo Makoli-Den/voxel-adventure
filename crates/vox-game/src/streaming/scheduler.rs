@@ -10,12 +10,19 @@
 //! - **Uploads, columns first:** the columns' meshes take the budget first and the tiles get
 //!   what is left. Columns carry the blocks physics and editing read, and finished tiles that
 //!   wait count against the cap, so new column jobs are never starved for long.
+//! - **Swaps, whole groups:** old keys the plan dropped stay loaded in groups ([`super::swap`]).
+//!   A group is uploaded and its old keys removed in one frame, once all its new keys are
+//!   finished, and costs the budget as one unit. Finished keys that wait for their group do not
+//!   count against the cap, or a big group would block the jobs it waits for.
+
+use std::collections::HashSet;
 
 use vox_world::{ChunkMesh, TilePos};
 
 use super::column::Column;
 use super::job::{BuiltColumn, Finished, Job};
-use super::plan::Plan;
+use super::plan::{Key, Plan};
+use super::swap::{self, Group};
 use super::tracker::Tracker;
 
 /// What the trackers know about the progress, for the HUD and the fill log line.
@@ -27,9 +34,8 @@ pub struct StreamStats {
     pub queued: usize,
     /// Tiles of level 1 or more handed to the renderer, including those with nothing to draw.
     pub tiles_loaded: usize,
-    /// Tiles wanted but not loaded yet. After the first fill, a tile here is a hole in the
-    /// ground (a level change removes the old tile first, step S8 will close that) or a new
-    /// tile at the fogged edge of the horizon.
+    /// Tiles wanted but not loaded yet. After the first fill, a tile here is waiting to replace
+    /// an old one (which is still drawn) or is a new tile at the fogged edge of the horizon.
     pub tiles_queued: usize,
     /// Bytes of vertices and indices of the loaded columns and tiles as streamed: the estimate
     /// of GPU mesh memory (an edit's remesh is not counted).
@@ -43,7 +49,9 @@ impl StreamStats {
     }
 }
 
-/// What leaves the game's world and the renderer when the camera enters another column.
+/// What leaves the game's world and the renderer: when the camera enters another column the
+/// keys the plan dropped with nothing to replace them, and with an upload the old keys of a
+/// finished group.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Removed {
     /// Columns no longer kept, every chunk of them.
@@ -59,6 +67,8 @@ pub struct Taken {
     pub columns: Vec<(Column, BuiltColumn)>,
     /// Finished tiles, also those with nothing to draw.
     pub tiles: Vec<(TilePos, ChunkMesh)>,
+    /// The old keys of the groups uploaded in this call: they leave in the same frame.
+    pub removed: Removed,
 }
 
 /// Decides what to load, unload and upload of columns and tiles around a moving camera.
@@ -74,6 +84,8 @@ pub struct Scheduler {
     centre: Option<Column>,
     columns: Tracker<Column, BuiltColumn>,
     tiles: Tracker<TilePos, ChunkMesh>,
+    /// Old loaded keys and the new keys that replace them, not uploaded yet.
+    groups: Vec<Group>,
 }
 
 impl Scheduler {
@@ -88,6 +100,7 @@ impl Scheduler {
             centre: None,
             columns: Tracker::default(),
             tiles: Tracker::default(),
+            groups: Vec::new(),
         }
     }
 
@@ -99,13 +112,32 @@ impl Scheduler {
         }
         self.centre = Some(centre);
         let plan = Plan::new(centre, self.radius, self.horizon);
+        let stale: Vec<Key> = self
+            .columns
+            .loaded_keys()
+            .filter(|column| !plan.keeps_column(*column))
+            .map(Key::Column)
+            .chain(
+                self.tiles
+                    .loaded_keys()
+                    .filter(|tile| !plan.keeps_tile(*tile))
+                    .map(Key::Tile),
+            )
+            .collect();
+        self.groups = swap::groups(&stale, &plan);
+        // Keys with a group stay loaded until it is uploaded; the rest leave now.
+        let waiting: HashSet<Key> = self
+            .groups
+            .iter()
+            .flat_map(|group| group.stale.iter().copied())
+            .collect();
         Removed {
-            columns: self
-                .columns
-                .retarget(plan.columns(), |column| plan.keeps_column(column)),
-            tiles: self
-                .tiles
-                .retarget(plan.tiles(), |tile| plan.keeps_tile(tile)),
+            columns: self.columns.retarget(plan.columns(), |column| {
+                plan.keeps_column(column) || waiting.contains(&Key::Column(column))
+            }),
+            tiles: self.tiles.retarget(plan.tiles(), |tile| {
+                plan.keeps_tile(tile) || waiting.contains(&Key::Tile(tile))
+            }),
         }
     }
 
@@ -124,7 +156,8 @@ impl Scheduler {
     /// column.
     pub fn next_jobs(&mut self) -> Vec<Job> {
         let mut jobs = Vec::new();
-        while self.columns.busy() + self.tiles.busy() < self.cap {
+        let held = self.held();
+        while (self.columns.busy() + self.tiles.busy()).saturating_sub(held) < self.cap {
             let job = match (self.columns.next_distance(), self.tiles.next_distance()) {
                 (None, None) => break,
                 (Some(column), Some(tile)) if tile < column => self.tiles.take_job().map(Job::Tile),
@@ -148,12 +181,103 @@ impl Scheduler {
         }
     }
 
+    /// Finished keys that wait for the rest of their group.
+    fn held(&self) -> usize {
+        self.groups
+            .iter()
+            .flat_map(|group| &group.needs)
+            .filter(|key| self.ready_meshes(**key).is_some())
+            .count()
+    }
+
+    /// The mesh count of `key` if it is finished and waiting for upload.
+    fn ready_meshes(&self, key: Key) -> Option<usize> {
+        match key {
+            Key::Column(column) => self.columns.ready_meshes(column),
+            Key::Tile(tile) => self.tiles.ready_meshes(tile),
+        }
+    }
+
+    fn is_loaded(&self, key: Key) -> bool {
+        match key {
+            Key::Column(column) => self.columns.is_loaded(column),
+            Key::Tile(tile) => self.tiles.is_loaded(tile),
+        }
+    }
+
+    /// Uploads the groups whose new keys are all finished, each as one unit of the budget, and
+    /// removes their old keys. Returns the meshes used.
+    fn release_groups(&mut self, budget: usize, taken: &mut Taken) -> usize {
+        let mut used = 0;
+        let mut waiting = Vec::new();
+        for group in std::mem::take(&mut self.groups) {
+            let finished = group
+                .needs
+                .iter()
+                .all(|key| self.is_loaded(*key) || self.ready_meshes(*key).is_some());
+            let meshes: usize = group
+                .needs
+                .iter()
+                .filter_map(|key| self.ready_meshes(*key))
+                .sum();
+            // Like a column with many meshes: a group bigger than the budget goes alone.
+            let fits = used + meshes <= budget || (used == 0 && budget > 0);
+            if !finished || (meshes > 0 && !fits) {
+                waiting.push(group);
+                continue;
+            }
+            used += meshes;
+            for key in group.needs {
+                match key {
+                    Key::Column(column) => taken
+                        .columns
+                        .extend(self.columns.take_ready(column).map(|built| (column, built))),
+                    Key::Tile(tile) => taken
+                        .tiles
+                        .extend(self.tiles.take_ready(tile).map(|mesh| (tile, mesh))),
+                }
+            }
+            for key in group.stale {
+                match key {
+                    Key::Column(column) if self.columns.forget_loaded(column) => {
+                        taken.removed.columns.push(column);
+                    }
+                    Key::Tile(tile) if self.tiles.forget_loaded(tile) => {
+                        taken.removed.tiles.push(tile);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.groups = waiting;
+        used
+    }
+
     /// The finished columns and tiles to hand out this frame with at most `budget` meshes to
-    /// upload among them: the columns first, the tiles with the rest of the budget.
+    /// upload among them: whole groups first (with the removal of their old keys), then the
+    /// columns, then the tiles with the rest of the budget.
     pub fn take_loaded(&mut self, budget: usize) -> Taken {
-        let (columns, used) = self.columns.take_loaded(budget);
-        let (tiles, _) = self.tiles.take_loaded(budget.saturating_sub(used));
-        Taken { columns, tiles }
+        let mut taken = Taken::default();
+        let mut used = self.release_groups(budget, &mut taken);
+        let held: HashSet<Key> = self
+            .groups
+            .iter()
+            .flat_map(|group| group.needs.iter().copied())
+            .collect();
+        let (columns, more) = self
+            .columns
+            .take_loaded_except(budget.saturating_sub(used), |column| {
+                held.contains(&Key::Column(column))
+            });
+        used += more;
+        let (tiles, _) = self
+            .tiles
+            .take_loaded_except(budget.saturating_sub(used), |tile| {
+                held.contains(&Key::Tile(tile))
+            });
+        taken.columns.extend(columns);
+        taken.tiles.extend(tiles);
+        taken
     }
 
     /// Progress figures.
@@ -238,7 +362,8 @@ mod tests {
             }
         }
 
-        fn apply_taken(&mut self, taken: Taken) {
+        fn apply_taken(&mut self, mut taken: Taken) {
+            self.apply_removed(std::mem::take(&mut taken.removed));
             for (column, _) in taken.columns {
                 assert!(self.columns.insert(column), "{column:?} loaded twice");
             }
@@ -522,6 +647,84 @@ mod tests {
         let taken = scheduler.take_loaded(usize::MAX);
         assert!(taken.tiles.iter().all(|(tile, _)| *tile != old));
         assert!(!taken.tiles.is_empty());
+    }
+
+    /// Every ground column something is drawn on, with how many keys draw it: a tile counts
+    /// once however many of its layers are loaded.
+    fn drawn_cells(game: &Game) -> std::collections::HashMap<Column, usize> {
+        let mut cells = std::collections::HashMap::new();
+        let tiles: HashSet<Key> = game
+            .tiles
+            .iter()
+            .map(|tile| {
+                Key::Tile(TilePos::new(
+                    tile.level(),
+                    vox_world::ChunkPos::new(tile.pos().x, 0, tile.pos().z),
+                ))
+            })
+            .collect();
+        let keys = tiles
+            .into_iter()
+            .chain(game.columns.iter().copied().map(Key::Column));
+        for key in keys {
+            let (origin, size) = key.footprint();
+            for z in origin.z..origin.z + size {
+                for x in origin.x..origin.x + size {
+                    *cells.entry(Column::new(x, z)).or_default() += 1;
+                }
+            }
+        }
+        cells
+    }
+
+    /// A walk across the borders of every level, one column per frame, with every job finishing a
+    /// frame late and a small upload budget, so the plan changes while groups are unfinished.
+    /// After every frame: no ground is drawn twice, and no ground the new plan wants and an
+    /// earlier frame drew is bare.
+    #[test]
+    fn a_level_change_never_leaves_a_hole_or_draws_a_place_twice() {
+        let mut scheduler = Scheduler::new(RADIUS, HORIZON, CAP * 4);
+        let mut game = Game::default();
+        let start = Column::new(-24, -3);
+        fill(&mut scheduler, &mut game, start, usize::MAX);
+        let mut before = drawn_cells(&game);
+        let mut late: Vec<Job> = Vec::new();
+        let walk: Vec<Column> = (-24..40).map(|x| Column::new(x, x / 8)).collect();
+        let mut swaps = 0;
+        for (frame, centre) in walk
+            .iter()
+            .copied()
+            .chain(std::iter::repeat_n(Column::new(39, 4), 400))
+            .enumerate()
+        {
+            game.apply_removed(scheduler.set_centre(centre));
+            for job in late.drain(..) {
+                scheduler.finish(fake(job));
+            }
+            late = scheduler.next_jobs();
+            let taken = scheduler.take_loaded(crate::streaming::MAX_UPLOADS_PER_FRAME);
+            swaps += taken.removed.columns.len() + taken.removed.tiles.len();
+            game.apply_taken(taken);
+
+            let after = drawn_cells(&game);
+            assert!(
+                after.values().all(|count| *count == 1),
+                "double cover in frame {frame}"
+            );
+            let plan = Plan::new(centre, RADIUS, HORIZON);
+            let mut keys = Vec::new();
+            for cell in before.keys() {
+                keys.clear();
+                plan.cover_keys(*cell, &mut keys);
+                assert!(
+                    keys.is_empty() || after.contains_key(cell),
+                    "{cell:?} is bare in frame {frame} at {centre:?}"
+                );
+            }
+            before = after;
+        }
+        assert!(swaps > 0, "the walk never swapped a group");
+        assert_partition(&game, Column::new(39, 4), HORIZON);
     }
 
     #[test]

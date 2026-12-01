@@ -69,6 +69,9 @@ pub struct Tracker<K, V> {
     in_flight: HashSet<K>,
     /// Finished keys waiting to be handed out.
     ready: VecDeque<(K, V)>,
+    /// The keys in `ready` with their mesh counts, so a group can ask "is it finished and what
+    /// does it cost" without scanning the queue.
+    ready_meshes: HashMap<K, usize>,
     /// The keys that were handed out, with the bytes of their meshes.
     loaded: HashMap<K, usize>,
     /// The sum of the bytes in `loaded`, kept up to date so the figures cost nothing per frame.
@@ -81,6 +84,7 @@ impl<K: Copy + Eq + Hash, V: Uploads> Default for Tracker<K, V> {
             queue: VecDeque::new(),
             in_flight: HashSet::new(),
             ready: VecDeque::new(),
+            ready_meshes: HashMap::new(),
             loaded: HashMap::new(),
             loaded_bytes: 0,
         }
@@ -105,6 +109,7 @@ impl<K: Copy + Eq + Hash, V: Uploads> Tracker<K, V> {
         }
         self.in_flight.retain(|key| kept(*key));
         self.ready.retain(|(key, _)| kept(*key));
+        self.ready_meshes.retain(|key, _| kept(*key));
 
         let ready: HashSet<K> = self.ready.iter().map(|(key, _)| *key).collect();
         self.queue = wanted
@@ -140,7 +145,51 @@ impl<K: Copy + Eq + Hash, V: Uploads> Tracker<K, V> {
     /// being kept meanwhile, or an earlier job of the same key already delivered).
     pub fn finish(&mut self, key: K, value: V) {
         if self.in_flight.remove(&key) {
+            self.ready_meshes.insert(key, value.mesh_count());
             self.ready.push_back((key, value));
+        }
+    }
+
+    /// The loaded keys, in no order: what a plan change may have to replace.
+    pub fn loaded_keys(&self) -> impl Iterator<Item = K> + '_ {
+        self.loaded.keys().copied()
+    }
+
+    /// Whether `key` was handed out and not forgotten since.
+    pub fn is_loaded(&self, key: K) -> bool {
+        self.loaded.contains_key(&key)
+    }
+
+    /// The mesh count of `key` if it is finished and waiting for upload, else `None`.
+    pub fn ready_meshes(&self, key: K) -> Option<usize> {
+        self.ready_meshes.get(&key).copied()
+    }
+
+    /// Forgets a loaded key the caller removed from the game; `false` if it was not loaded.
+    pub fn forget_loaded(&mut self, key: K) -> bool {
+        let Some(bytes) = self.loaded.remove(&key) else {
+            return false;
+        };
+        self.loaded_bytes -= bytes;
+        true
+    }
+
+    /// Hands out one finished key out of order and marks it loaded; `None` if it is not ready.
+    pub fn take_ready(&mut self, key: K) -> Option<V> {
+        self.ready_meshes.remove(&key)?;
+        let index = self.ready.iter().position(|(ready, _)| *ready == key)?;
+        let (_, value) = self.ready.remove(index)?;
+        self.mark_loaded(key, &value);
+        Some(value)
+    }
+
+    fn mark_loaded(&mut self, key: K, value: &V) {
+        let bytes = value.mesh_bytes();
+        self.loaded_bytes += bytes;
+        // A key is in flight only while it is not loaded, so there is no old entry; were
+        // there one, its bytes leave the sum with it.
+        if let Some(old) = self.loaded.insert(key, bytes) {
+            self.loaded_bytes -= old;
         }
     }
 
@@ -149,10 +198,26 @@ impl<K: Copy + Eq + Hash, V: Uploads> Tracker<K, V> {
     /// count against the budget, but it is returned too (a column's blocks go to the game's
     /// world). A key with more meshes than the whole budget is taken alone, as the first of a
     /// frame, so it cannot block the queue.
+    #[cfg(test)]
     pub fn take_loaded(&mut self, budget: usize) -> (Vec<(K, V)>, usize) {
+        self.take_loaded_except(budget, |_| false)
+    }
+
+    /// Like [`Self::take_loaded`], but keys for which `held` is true stay ready: they wait for
+    /// the rest of their group (see `swap`).
+    pub fn take_loaded_except(
+        &mut self,
+        budget: usize,
+        held: impl Fn(K) -> bool,
+    ) -> (Vec<(K, V)>, usize) {
         let mut taken = Vec::new();
+        let mut skipped = Vec::new();
         let mut uploads = 0;
         while let Some((key, value)) = self.ready.pop_front() {
+            if held(key) {
+                skipped.push((key, value));
+                continue;
+            }
             let meshes = value.mesh_count();
             let fits = uploads + meshes <= budget || (uploads == 0 && budget > 0);
             if meshes > 0 && !fits {
@@ -160,14 +225,13 @@ impl<K: Copy + Eq + Hash, V: Uploads> Tracker<K, V> {
                 break;
             }
             uploads += meshes;
-            let bytes = value.mesh_bytes();
-            self.loaded_bytes += bytes;
-            // A key is in flight only while it is not loaded, so there is no old entry; were
-            // there one, its bytes leave the sum with it.
-            if let Some(old) = self.loaded.insert(key, bytes) {
-                self.loaded_bytes -= old;
-            }
+            self.ready_meshes.remove(&key);
+            self.mark_loaded(key, &value);
             taken.push((key, value));
+        }
+        // Held keys keep their place in front of what was not looked at.
+        while let Some(item) = skipped.pop() {
+            self.ready.push_front(item);
         }
         (taken, uploads)
     }
