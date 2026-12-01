@@ -38,7 +38,7 @@ A voxel game in Rust: the open world and freedom of Minecraft, the adventure, di
 
 ## Working with agents
 The main session acts as a conductor; the roles live in `.claude/agents/`.
-- **Roles:** `architect` (plans, ADRs), `render-dev`, `world-dev` (code), `reviewer` (read-only review), `tester` (tests and benchmarks), `researcher` (cheap read-only lookups). More roles, for example for mods and networking, are added when that code exists.
+- **Roles:** `architect` (plans, ADRs), `render-dev` (Vulkan and the renderer), `shader-dev` (GLSL, shader packs, lighting look), `world-dev` (world, game and mods code), `reviewer` (read-only review), `tester` (tests and benchmarks), `researcher` (cheap read-only lookups), `docs-keeper` (keeps `docs/` true to the code after each change; edits only `docs/`). More roles, for example for mods and networking, are added when that code exists.
 - **Models follow difficulty:** the strongest model for architecture and Vulkan, a mid-size model for ordinary code and review, the cheapest for lookups. Escalate the model when a task proves harder than expected.
 - **Split by interface, not inside a module.** One writing agent per set of files; never two writers on the same files. Tightly coupled code stays with one author.
 - **Reviewers only read.** Every meaningful change gets an independent review before it is committed.
