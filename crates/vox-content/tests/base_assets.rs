@@ -46,6 +46,19 @@ const LATER_BLOCKS: [&str; 9] = [
 ];
 
 #[test]
+fn only_water_is_translucent() {
+    let (registry, _) = load_blocks(&built_in()).unwrap();
+    let table = registry.face_textures();
+    for name in LATER_BLOCKS
+        .into_iter()
+        .chain(["base:grass", "base:dirt", "base:stone"])
+    {
+        let id = registry.id(name).unwrap();
+        assert_eq!(table.is_translucent(id), name == "base:water", "{name}");
+    }
+}
+
+#[test]
 fn bedrock_keeps_id_eight_with_its_own_texture() {
     let (registry, _) = load_blocks(&built_in()).unwrap();
     let bedrock = registry.id("base:bedrock").unwrap();

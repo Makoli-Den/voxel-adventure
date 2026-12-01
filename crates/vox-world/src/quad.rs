@@ -27,8 +27,17 @@ const FACE_SHIFT: u32 = HEIGHT_SHIFT + SIZE_BITS;
 /// Word 1: shift of the texture layer.
 const LAYER_SHIFT: u32 = 0;
 
+/// Bits of the water depth (decision 0020): 0..=63 cells. Six of the 16 bits word 1 leaves free.
+pub const WATER_DEPTH_BITS: u32 = 6;
+/// Word 1: shift of the water depth, right above the texture layer.
+const WATER_DEPTH_SHIFT: u32 = LAYER_SHIFT + LAYER_BITS;
+/// The largest water depth a quad can carry. It also means "deep": a column that is still
+/// water where what is known ends.
+pub const MAX_WATER_DEPTH: u8 = ((1u32 << WATER_DEPTH_BITS) - 1) as u8;
+
 const _: () = assert!(FACE_SHIFT + FACE_BITS <= u32::BITS);
 const _: () = assert!(LAYER_SHIFT + LAYER_BITS <= u32::BITS);
+const _: () = assert!(WATER_DEPTH_SHIFT + WATER_DEPTH_BITS <= u32::BITS);
 const _: () = assert!(Face::COUNT <= 1 << FACE_BITS);
 
 /// A mask of `bits` low bits.
@@ -40,7 +49,8 @@ const fn mask(bits: u32) -> u32 {
 ///
 /// Word 0: bits 0..15 cell x, y, z of the lowest corner (5 bits each); 15..20 width - 1 along
 /// the face's U axis; 20..25 height - 1 along V; 25..28 face index; 28..32 zero.
-/// Word 1: bits 0..16 texture layer; 16..32 zero. For a positive face the plane lies on the
+/// Word 1: bits 0..16 texture layer; 16..22 water depth ([`WATER_DEPTH_BITS`], zero on opaque
+/// quads); 22..32 zero. For a positive face the plane lies on the
 /// upper side of the cell (+1 on the normal axis), so a plane at 32 needs no sixth bit.
 /// U and V are the unsigned axes the mesher walks: +-X use (Z, Y), +-Y use (X, Z), +-Z use (X, Y).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +79,18 @@ impl ChunkQuad {
             | ((height as u32 - 1) & mask(SIZE_BITS)) << HEIGHT_SHIFT
             | (face.index() as u32) << FACE_SHIFT;
         ChunkQuad([word0, (texture.0 as u32) << LAYER_SHIFT])
+    }
+
+    /// The same quad with `depth` water cells under it, `0..=`[`MAX_WATER_DEPTH`].
+    pub const fn with_water_depth(self, depth: u8) -> Self {
+        debug_assert!(depth <= MAX_WATER_DEPTH);
+        let bits = (depth as u32 & mask(WATER_DEPTH_BITS)) << WATER_DEPTH_SHIFT;
+        ChunkQuad([self.0[0], self.0[1] | bits])
+    }
+
+    /// Water cells under a water quad, `0..=`[`MAX_WATER_DEPTH`]; zero for an opaque quad.
+    pub const fn water_depth(self) -> u8 {
+        (self.0[1] >> WATER_DEPTH_SHIFT & mask(WATER_DEPTH_BITS)) as u8
     }
 
     /// The lowest cell of the quad.
@@ -183,6 +205,26 @@ mod tests {
         let quad = ChunkQuad::new([31; 3], 32, 32, Face::NegZ, TextureLayer(u16::MAX));
         assert_eq!(quad.0[0] >> (FACE_SHIFT + FACE_BITS), 0);
         assert_eq!(quad.0[1] >> LAYER_BITS, 0);
+        assert_eq!(quad.water_depth(), 0);
+    }
+
+    #[test]
+    fn water_depth_sits_in_word_one_above_the_layer() {
+        let quad = ChunkQuad::new([1, 2, 3], 4, 5, Face::PosY, TextureLayer(0xABCD));
+        let deep = quad.with_water_depth(MAX_WATER_DEPTH);
+        assert_eq!(MAX_WATER_DEPTH, 63);
+        assert_eq!(deep.0, [quad.0[0], 0xABCD | 63 << 16]);
+        assert_eq!(deep.water_depth(), 63);
+        // The other fields are untouched, and nothing leaks above bit 22.
+        assert_eq!(
+            (deep.cell(), deep.width(), deep.height()),
+            ([1, 2, 3], 4, 5)
+        );
+        assert_eq!(deep.texture(), TextureLayer(0xABCD));
+        assert_eq!(deep.0[1] >> (WATER_DEPTH_SHIFT + WATER_DEPTH_BITS), 0);
+        for depth in 0..=MAX_WATER_DEPTH {
+            assert_eq!(quad.with_water_depth(depth).water_depth(), depth);
+        }
     }
 
     #[test]

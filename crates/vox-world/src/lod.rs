@@ -22,7 +22,7 @@ use crate::chunk_pos::ChunkPos;
 use crate::landscape::{
     ColumnInfo, LAKE_CELL, LAKE_CELLS_PER_AXIS, Landscape, MAX_SURFACE, SEA_LEVEL,
 };
-use crate::mesh::{ChunkMesh, Face, VERTICES_PER_QUAD, build_mesh_with_neighbours_into};
+use crate::mesh::{ChunkMesh, Face, Rules, VERTICES_PER_QUAD, build_mesh_with_rules_into};
 use crate::registry::FaceTextures;
 use crate::terrain::{Layers, TerrainBlocks, block_at_depth};
 use crate::world::Neighbours;
@@ -500,6 +500,9 @@ pub fn solid_chunk(block: BlockId) -> Chunk {
 /// solid cells becomes a wall down to the bottom (the skirts), and `below` stands in for
 /// the layer under it (see [`solid_chunk`]). A tile mesh therefore depends only on the tile,
 /// never on the tiles beside it or their levels. Replaces the contents of `mesh`.
+///
+/// Translucent flags are ignored: water is an opaque block in a tile and its `water` stream
+/// stays empty, until the tile water rules of decision 0020 (step 5d).
 pub fn build_tile_mesh_into(
     tile: &Chunk,
     below: &Chunk,
@@ -508,7 +511,11 @@ pub fn build_tile_mesh_into(
 ) {
     let mut around = [None; Face::COUNT];
     around[usize::from(Face::NegY.index())] = Some(below);
-    build_mesh_with_neighbours_into(tile, &Neighbours::new(around), textures, mesh);
+    let rules = Rules {
+        textures,
+        translucency: false,
+    };
+    build_mesh_with_rules_into(tile, &Neighbours::new(around), &rules, mesh);
 }
 
 /// Vertex coordinate of the far border of a tile: `CHUNK_SIZE`, which fits the `u8` of
@@ -1031,6 +1038,19 @@ mod tests {
         let mut mesh = ChunkMesh::default();
         build_tile_mesh_into(tile, &below, &identity_textures(), &mut mesh);
         mesh
+    }
+
+    #[test]
+    fn tiles_keep_translucent_blocks_in_the_opaque_stream() {
+        let water = BlockId(7);
+        let mut tile = Chunk::new();
+        let pos = LocalPos::new(10, 10, 10).expect("inside the chunk");
+        tile.set(pos, water);
+        let textures = identity_textures().with_translucent(&[water]);
+        let mut mesh = ChunkMesh::default();
+        build_tile_mesh_into(&tile, &solid_chunk(BEDROCK), &textures, &mut mesh);
+        assert!(mesh.water.is_empty());
+        assert_eq!(mesh.quad_count(), Face::COUNT);
     }
 
     fn mesh_tile(level: u8) -> ChunkMesh {

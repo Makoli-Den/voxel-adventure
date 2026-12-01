@@ -34,7 +34,7 @@ pub use mesh::{
     ChunkMesh, ChunkVertex, Face, INDICES_PER_QUAD, VERTICES_PER_QUAD, build_mesh, build_mesh_into,
     build_mesh_with_neighbours_into,
 };
-pub use quad::ChunkQuad;
+pub use quad::{ChunkQuad, MAX_WATER_DEPTH, WATER_DEPTH_BITS};
 pub use raycast::{RayHit, raycast, raycast_with};
 pub use registry::{AIR_NAME, BlockRegistry, FaceTextures, RegistryError, TextureLayer};
 pub use terrain::{

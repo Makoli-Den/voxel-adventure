@@ -39,6 +39,8 @@ pub const AIR_NAME: &str = "core:air";
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FaceTextures {
     layers: Vec<[TextureLayer; Face::COUNT]>,
+    /// Whether each block is translucent, indexed by block id; a block past the end is not.
+    translucent: Vec<bool>,
 }
 
 impl FaceTextures {
@@ -60,7 +62,42 @@ impl FaceTextures {
     /// assert_eq!(table.get(BlockId(0), Face::NegZ), TextureLayer(7));
     /// ```
     pub fn from_layers(layers: Vec<[TextureLayer; Face::COUNT]>) -> Self {
-        Self { layers }
+        Self {
+            layers,
+            translucent: Vec::new(),
+        }
+    }
+
+    /// Marks `blocks` as translucent (the registry does this as blocks are registered).
+    pub fn with_translucent(mut self, blocks: &[BlockId]) -> Self {
+        for block in blocks {
+            let index = usize::from(block.0);
+            if self.translucent.len() <= index {
+                self.translucent.resize(index + 1, false);
+            }
+            self.translucent[index] = true;
+        }
+        self
+    }
+
+    /// Whether `block` is translucent (water): the mesher shows opaque faces next to it, hides
+    /// the faces between it and other blocks and puts its own faces into a separate stream.
+    /// Unknown blocks and air are not.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use vox_world::{BlockId, FaceTextures};
+    ///
+    /// let table = FaceTextures::default().with_translucent(&[BlockId(3)]);
+    /// assert!(table.is_translucent(BlockId(3)));
+    /// assert!(!table.is_translucent(BlockId(2)));
+    /// ```
+    pub fn is_translucent(&self, block: BlockId) -> bool {
+        self.translucent
+            .get(usize::from(block.0))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// The layer of `face` of `block`, or [`TextureLayer::MISSING`] for an unknown block.
@@ -134,6 +171,7 @@ impl BlockRegistry {
             ids: HashMap::from([(AIR_NAME.to_owned(), BlockId::AIR)]),
             textures: FaceTextures {
                 layers: vec![[TextureLayer::MISSING; Face::COUNT]],
+                translucent: Vec::new(),
             },
         }
     }
@@ -151,6 +189,20 @@ impl BlockRegistry {
         name: &str,
         textures: [TextureLayer; Face::COUNT],
     ) -> Result<BlockId, RegistryError> {
+        self.register_with(name, textures, false)
+    }
+
+    /// Like [`register`](Self::register), and records whether the block is translucent (see
+    /// [`FaceTextures::is_translucent`]).
+    ///
+    /// # Errors
+    /// As [`register`](Self::register).
+    pub fn register_with(
+        &mut self,
+        name: &str,
+        textures: [TextureLayer; Face::COUNT],
+        translucent: bool,
+    ) -> Result<BlockId, RegistryError> {
         if name.is_empty() {
             return Err(RegistryError::EmptyName);
         }
@@ -163,6 +215,9 @@ impl BlockRegistry {
         self.names.push(name.to_owned());
         self.ids.insert(name.to_owned(), id);
         self.textures.layers.push(textures);
+        if translucent {
+            self.textures = std::mem::take(&mut self.textures).with_translucent(&[id]);
+        }
         Ok(id)
     }
 
@@ -200,6 +255,21 @@ mod tests {
 
     fn solid(layer: TextureLayer) -> [TextureLayer; Face::COUNT] {
         [layer; Face::COUNT]
+    }
+
+    #[test]
+    fn translucency_is_recorded_per_block() {
+        let mut registry = BlockRegistry::new();
+        let rock = registry.register("base:rock", solid(STONE_LAYER)).unwrap();
+        let water = registry
+            .register_with("base:water", solid(STONE_LAYER), true)
+            .unwrap();
+        let after = registry.register("base:dirt", solid(STONE_LAYER)).unwrap();
+        let table = registry.face_textures();
+        assert!(!table.is_translucent(rock) && !table.is_translucent(after));
+        assert!(table.is_translucent(water));
+        assert!(!table.is_translucent(BlockId::AIR));
+        assert!(!table.is_translucent(BlockId(999)));
     }
 
     #[test]

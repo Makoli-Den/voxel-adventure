@@ -163,7 +163,7 @@ impl ChunkStreamer {
         for (column, built) in taken.columns {
             let mut chunks = Vec::with_capacity(built.layers.len());
             for (pos, layer) in built.layers {
-                if !layer.mesh.indices.is_empty() {
+                if !layer.mesh.is_empty() {
                     uploads.push((pos, layer.mesh));
                 }
                 chunks.push((pos, layer.chunk));
@@ -177,7 +177,7 @@ impl ChunkStreamer {
         let tile_uploads = taken
             .tiles
             .into_iter()
-            .filter(|(_, mesh)| !mesh.indices.is_empty())
+            .filter(|(_, mesh)| !mesh.is_empty())
             .collect();
         Ok(Changes {
             removed: removed.columns,
@@ -366,7 +366,7 @@ mod tests {
         let mut expected = HashMap::new();
         for column in area::wanted(centre, RADIUS) {
             for (pos, built) in job::build_column(&terrain, column, &mut scratch).layers {
-                if !built.mesh.indices.is_empty() {
+                if !built.mesh.is_empty() {
                     expected.insert(pos, built.mesh);
                 }
             }
@@ -426,7 +426,7 @@ mod tests {
         let mut expected = HashMap::new();
         for tile in &selected {
             let mesh = job::build_tile(&terrain, *tile, &mut scratch);
-            if !mesh.indices.is_empty() {
+            if !mesh.is_empty() {
                 expected.insert(*tile, mesh);
             }
         }
@@ -492,7 +492,7 @@ mod tests {
                 &mut by_hand,
             );
             assert_eq!(mesh, by_hand);
-            assert!(!mesh.indices.is_empty());
+            assert!(!mesh.is_empty());
         }
     }
 }

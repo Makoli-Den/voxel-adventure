@@ -750,7 +750,7 @@ mod tests {
                 let built = build_column(terrain, column, &mut scratch);
                 spans.insert(column, built.span.clone());
                 for (pos, layer) in built.layers {
-                    if !layer.mesh.indices.is_empty() {
+                    if !layer.mesh.is_empty() {
                         meshes.insert(pos, layer.mesh);
                     }
                     world.insert(pos, layer.chunk);
@@ -788,7 +788,7 @@ mod tests {
                 pos,
                 &mut scratch
             ));
-            if scratch.indices.is_empty() {
+            if scratch.is_empty() {
                 loaded.meshes.remove(&pos);
             } else {
                 loaded.meshes.insert(pos, scratch.clone());
@@ -903,7 +903,7 @@ mod tests {
         let built = build_column(&terrain, neighbour, &mut scratch);
         let mut chunks = Vec::new();
         for (pos, layer) in built.layers {
-            if !layer.mesh.indices.is_empty() {
+            if !layer.mesh.is_empty() {
                 loaded.meshes.insert(pos, layer.mesh);
             }
             chunks.push((pos, layer.chunk));
