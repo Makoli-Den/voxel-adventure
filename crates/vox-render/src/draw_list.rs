@@ -1,7 +1,9 @@
 //! The chunk draws of one frame (decision 0018, point 3): one command and one entry (origin and
 //! cell size) per visible quad range, the shared index buffer the commands index, and the choice
 //! between one multi-draw indirect call and a loop of direct draws. The water draws follow the
-//! opaque ones in the same list, sorted far to near (decision 0020, point 5).
+//! opaque ones in the same list, sorted far to near (decision 0020, point 5), and the shadow
+//! pass's draws follow the water ones when a shader pack has a shadow stage (decision 0021,
+//! point 6), counted in [`MAX_DRAWS`] too.
 //!
 //! Every draw reads the same pattern of indices, `4q + {0, 1, 2, 0, 2, 3}` from index 0, and
 //! moves it onto its quads with `vertexOffset` = 4 x its first quad in the mesh pool, so
@@ -25,8 +27,14 @@ pub(crate) const MAX_MESHES: usize = 8_192;
 /// Water draws of one mesh: its water quads in one range, drawn whole (decision 0020, point 5).
 pub(crate) const WATER_DRAWS_PER_MESH: usize = 1;
 
-/// Most draws of one frame: every mesh with its most opaque draws and its water draw.
-pub(crate) const MAX_DRAWS: usize = MAX_MESHES * (MAX_DRAWS_PER_MESH + WATER_DRAWS_PER_MESH);
+/// Shadow draws of one mesh: all its opaque quads in one range, while a shader pack's shadow
+/// stage runs (decision 0021, point 6).
+pub(crate) const SHADOW_DRAWS_PER_MESH: usize = 1;
+
+/// Most draws of one frame: every mesh with its most opaque draws, its water draw and its
+/// shadow draw, so the list never fills.
+pub(crate) const MAX_DRAWS: usize =
+    MAX_MESHES * (MAX_DRAWS_PER_MESH + WATER_DRAWS_PER_MESH + SHADOW_DRAWS_PER_MESH);
 
 /// Most quads one mesh may have: a checkerboard chunk, half its blocks solid, each showing all
 /// six faces. The shared index buffer covers this many quads.
@@ -132,6 +140,9 @@ pub(crate) struct DrawList {
     water: Vec<WaterDraw>,
     /// Where the water commands start in `commands`; set by [`Self::append_water`].
     water_start: usize,
+    /// Where the shadow commands start in `commands`, right after the water ones; set by
+    /// [`Self::append_water`]. Every draw pushed after that call is a shadow draw.
+    shadow_start: usize,
 }
 
 impl DrawList {
@@ -142,6 +153,7 @@ impl DrawList {
             entries: Vec::with_capacity(MAX_DRAWS),
             water: Vec::with_capacity(MAX_MESHES * WATER_DRAWS_PER_MESH),
             water_start: 0,
+            shadow_start: 0,
         }
     }
 
@@ -151,6 +163,7 @@ impl DrawList {
         self.entries.clear();
         self.water.clear();
         self.water_start = 0;
+        self.shadow_start = 0;
     }
 
     /// Collects the water draw of `range` of a mesh, the arguments as for [`Self::push`], whose
@@ -178,7 +191,8 @@ impl DrawList {
     }
 
     /// Lists the collected water draws after the opaque ones, far to near, so each blends over
-    /// the water behind it. Call once per frame, after the last [`Self::push`].
+    /// the water behind it. Call once per frame, after the last opaque [`Self::push`]; draws
+    /// pushed afterwards are the shadow pass's ([`Self::shadow_commands`]).
     // HOT PATH: once per frame; an in-place sort of at most `MAX_MESHES` small structs (no
     // allocation, unlike the stable sort) and the pushes.
     pub(crate) fn append_water(&mut self) {
@@ -190,6 +204,7 @@ impl DrawList {
             let draw = self.water[index];
             self.push(draw.first_quad, draw.range, draw.origin, draw.cell);
         }
+        self.shadow_start = self.commands.len();
     }
 
     /// The opaque commands: those before the water ones.
@@ -199,12 +214,20 @@ impl DrawList {
 
     /// The water commands, far to near, and the index of the first one in [`Self::commands`].
     pub(crate) fn water_commands(&self) -> (usize, &[DrawCommand]) {
-        (self.water_start, &self.commands[self.water_start..])
+        let water = &self.commands[self.water_start..self.shadow_start];
+        (self.water_start, water)
+    }
+
+    /// The shadow pass's commands, pushed after [`Self::append_water`], and the index of the
+    /// first one in [`Self::commands`].
+    pub(crate) fn shadow_commands(&self) -> (usize, &[DrawCommand]) {
+        (self.shadow_start, &self.commands[self.shadow_start..])
     }
 
     /// Adds the draw of `range` of a mesh whose quads start at `first_quad` in the pool,
     /// placed at `origin` (relative to the camera) with cells of `cell` blocks per axis. Ignored
-    /// once [`MAX_DRAWS`] draws are listed, which the mesh cap rules out.
+    /// once [`MAX_DRAWS`] draws are listed, which the mesh cap rules out: every mesh fits with
+    /// its opaque, water and shadow draws.
     // HOT PATH: runs for every draw every frame; two pushes into reserved space.
     pub(crate) fn push(
         &mut self,
@@ -295,15 +318,16 @@ mod tests {
 
     #[test]
     fn caps_follow_the_decision() {
-        // Three opaque draws and one water draw per mesh (decision 0020).
-        assert_eq!(MAX_DRAWS, 32_768);
+        // Three opaque draws, one water draw (decision 0020) and one shadow draw (decision
+        // 0021) per mesh.
+        assert_eq!(MAX_DRAWS, 40_960);
         assert_eq!(MAX_MESH_QUADS, 98_304);
         // 52 bytes per draw, 32 of them the entry (decision 0019, (b) 5).
         assert_eq!(DRAW_ENTRY_BYTES, 32);
-        assert_eq!(MAX_DRAWS * DRAW_ENTRY_BYTES, 1_048_576);
+        assert_eq!(MAX_DRAWS * DRAW_ENTRY_BYTES, 1_310_720);
         assert_eq!(
             MAX_DRAWS * (DRAW_COMMAND_BYTES + DRAW_ENTRY_BYTES),
-            1_703_936
+            2_129_920
         );
     }
 
@@ -336,6 +360,23 @@ mod tests {
     }
 
     #[test]
+    fn shadow_draws_follow_the_water_and_are_not_water() {
+        let mut list = DrawList::new();
+        list.push(0, QuadRange { first: 0, count: 1 }, [0.0; 3], [1.0; 3]);
+        push_water(&mut list, 10, 4.0);
+        list.append_water();
+        list.push(20, QuadRange { first: 0, count: 2 }, [0.0; 3], [1.0; 3]);
+        let (water_start, water) = list.water_commands();
+        assert_eq!((water_start, water.len()), (1, 1));
+        let (shadow_start, shadow) = list.shadow_commands();
+        assert_eq!((shadow_start, shadow.len()), (2, 1));
+        assert_eq!(shadow[0].vertex_offset, 80);
+        list.clear();
+        list.append_water();
+        assert!(list.shadow_commands().1.is_empty());
+    }
+
+    #[test]
     fn a_frame_without_water_has_no_water_commands() {
         let mut list = DrawList::new();
         list.push(0, QuadRange { first: 0, count: 1 }, [0.0; 3], [1.0; 3]);
@@ -350,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn every_mesh_fits_with_its_opaque_and_water_draws() {
+    fn every_mesh_fits_with_its_opaque_water_and_shadow_draws() {
         let mut list = DrawList::new();
         let range = QuadRange { first: 0, count: 1 };
         for _ in 0..MAX_MESHES {
@@ -360,8 +401,12 @@ mod tests {
             push_water(&mut list, 0, 1.0);
         }
         list.append_water();
+        for _ in 0..MAX_MESHES * SHADOW_DRAWS_PER_MESH {
+            list.push(0, range, [0.0; 3], [1.0; 3]);
+        }
         assert_eq!(list.commands().len(), MAX_DRAWS);
         assert_eq!(list.water_commands().1.len(), MAX_MESHES);
+        assert_eq!(list.shadow_commands().1.len(), MAX_MESHES);
     }
 
     #[test]

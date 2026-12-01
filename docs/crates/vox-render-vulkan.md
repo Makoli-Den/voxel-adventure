@@ -25,10 +25,13 @@ is for someone changing the backend.
 |---|---|
 | `context.rs` | `Context` (entry, instance), `Surface`. Validation layer in debug builds if installed. |
 | `gpu.rs` | `Gpu`: picks the device, one queue for graphics and present, memory properties, `TimestampClock`, `TextureLimits`, `DrawPath`. |
-| `swapchain.rs` | `Swapchain`: images, views, one shared `DepthImage`, framebuffers. Format, present mode, extent, image count choice. |
-| `depth.rs` | `depth_setup` (format and `DepthMode`), `DepthImage`. |
-| `render_pass.rs` | `RenderPass`: one subpass, colour + depth, the frame-start dependency. |
-| `pipeline.rs` | `Pipeline::chunk`, `Pipeline::water`, `Pipeline::overlay`, fixed-function state, `supports_blending`. |
+| `swapchain.rs` | `Swapchain`: images, views, one shared `DepthImage` (sampleable while a pack's post pass reads it), framebuffers. Format, present mode, extent, image count choice. |
+| `depth.rs` | `depth_setup` (format and `DepthMode`), `can_sample`, `DepthImage` (with a depth-only `sample_view` when sampled). |
+| `render_pass.rs` | `RenderPass::new`/`main` (colour + depth, into the window or the scene image), `shadow` (`D16_UNORM` only), `post` (colour only, into a ping-pong image or the window); their dependencies. |
+| `pipeline.rs` | `Pipeline::chunk`, `water`, `overlay`, and the pack's `pack_mesh`, `shadow`, `sky`, `additive`, `post`; fixed-function state, `supports_blending`. |
+| `image.rs` | `GpuImage`: a device-local 2D image, its memory and a view (scene, ping-pong, shadow map). |
+| `frame_sets.rs` | `FrameSets`: set 1 of shader packs (layout, one set per slot for the scene stages and per post pass, the per-slot `Frame` buffers, `linear_clamp`, `shadow_compare`). |
+| `pack.rs` | `PackSupport` (what the device allows a pack), `PackState` (the active pack's pipelines, extra passes, sets, shadow map and screen targets), `PostChain`, `ShadowPass`. |
 | `interface.rs` | Vulkan vertex input, push range and descriptor bindings derived from `crate::interface`. |
 | `frames.rs` | `Frames`, `FrameSlot`, `FRAMES_IN_FLIGHT`, `slot_index`, GPU time reading. |
 | `retired.rs` | `Retired<T>` and the pure freeing policy. |
@@ -46,13 +49,17 @@ is for someone changing the backend.
 `VulkanRenderer::new`: `Context` -> `Surface` -> `Gpu` -> surface format -> depth format
 and `DepthMode` -> `RenderPass` -> `MeshPool` -> shared index buffer -> `DrawBuffers` ->
 `ChunkSets` (from `chunk::INTERFACE`; sampler and buffers written here) -> chunk `Pipeline`
-(shaders compiled and checked here) -> water `Pipeline` -> overlay `Pipeline` -> `Swapchain` (may be `None` if the
-window has no area) -> missing texture uploaded and bound -> `Frames` -> per-image semaphores.
+(shaders compiled and checked here) -> water `Pipeline` -> overlay `Pipeline` -> `PackSupport`
+(format features, nothing created) -> `Swapchain` (may be `None` if the window has no area) ->
+missing texture uploaded and bound -> `Frames` -> per-image semaphores. No pack objects exist
+until `set_shader_pack`.
 
 **Field order is drop order.** `VulkanRenderer` declares its fields so that each object is
-dropped before what it depends on: frames, meshes, overlay, retired buffers, swapchain,
+dropped before what it depends on: frames, meshes, overlay, retired buffers, the pack (its
+framebuffers use the swapchain's views, its pipeline layouts the chunk set layout), swapchain,
 pipelines, chunk sets, texture array, mesh pool, index buffer, draw buffers, draw list, render
-pass, `Gpu`, `Surface`, `Context`, then the window `Arc`. Do not reorder. `Drop for
+pass, `Gpu`, `Surface`, `Context`, then the window `Arc`. Do not reorder. Inside `PackState`:
+pipelines, screen targets, set 1, shadow map, render passes. `Drop for
 VulkanRenderer` waits for device idle first.
 
 ## Device and surface choices
@@ -69,17 +76,32 @@ VulkanRenderer` waits for device idle first.
 | Composite alpha | `OPAQUE` (required) | `swapchain.rs` |
 | Depth format | first of `DEPTH_CANDIDATES` with optimal-tiling depth attachment support | `depth.rs` |
 | Overlay and water blending | only if the swapchain format has `COLOR_ATTACHMENT_BLEND` with optimal tiling; else both are opaque | `pipeline.rs` |
+| Pack needs and stages (`PackSupport`) | `scene_depth`: the depth format has `SAMPLED_IMAGE`; post passes: the window format has `COLOR_ATTACHMENT`, `SAMPLED_IMAGE` and `SAMPLED_IMAGE_FILTER_LINEAR`; additive: blending as above; `shadow_compare` filters `LINEAR` only if `D16_UNORM` has `SAMPLED_IMAGE_FILTER_LINEAR` (all optimal tiling) | `pack.rs` |
 
 The swapchain format is chosen once. `Swapchain::new` re-checks it on every rebuild and fails
 with `RenderError::Unsupported` if the surface no longer lists it.
 
 ## Render pass and pipelines
 
-- **Render pass:** attachment 0 is the swapchain image (clear, store, `UNDEFINED` to
-  `PRESENT_SRC_KHR`); attachment 1 is depth (clear, don't care, never stored). One external
-  dependency (`frame_start_dependency`) orders the start of the pass after the colour
-  output wait and after the previous frame's depth tests, because **one depth image is shared
-  by all frames in flight**. No explicit image barriers in the frame.
+- **Main render pass:** attachment 0 is the swapchain image (clear, store, `UNDEFINED` to
+  `PRESENT_SRC_KHR`); attachment 1 is depth (clear, don't care, never stored). With a pack's
+  post passes the same pass writes the scene image instead (`RenderPass::main` with
+  `ColorTarget::Sampled`: colour to `SHADER_READ_ONLY_OPTIMAL`, depth stored and left
+  `DEPTH_STENCIL_READ_ONLY_OPTIMAL`). Both variants carry the same two dependencies, so they
+  are compatible and one pipeline serves both: the start dependency (`main_start_dependency`)
+  orders the pass after the colour output wait, the previous frame's depth tests and its
+  fragment shaders (post passes sampling the depth or scene image), because **the depth image,
+  the scene image and the ping-pong images are shared by all frames in flight**; the end
+  dependency makes the colour and depth writes visible to later vertex and fragment shader
+  reads.
+- **Shadow pass:** one `D16_UNORM` attachment (clear to 1.0, store, to
+  `SHADER_READ_ONLY_OPTIMAL`); starts after the previous frame's shader reads of the map, ends
+  with its writes visible to vertex and fragment shaders. Without a shadow stage it runs once
+  at `set_shader_pack` on a 1x1 map (`OneTimeCommands`), which stays "all lit".
+- **Post pass:** one colour attachment (nothing loaded, stored) to `SHADER_READ_ONLY_OPTIMAL`
+  (a ping-pong image) or `PRESENT_SRC_KHR` (the last pass into the window); starts after the
+  previous writes and shader reads of its image, ends with its writes visible to the next
+  pass's fragment shader. No explicit image barriers in the frame.
 - **All pipelines:** triangle list, dynamic viewport and scissor (a resize does not rebuild
   them), one sample, entry point `main`, one push range at offset 0, no pipeline cache. The
   chunk and water pipelines have no vertex input bindings (`vertex_bindings` is empty without
@@ -94,6 +116,16 @@ with `RenderError::Unsupported` if the surface no longer lists it.
 | Blend | opaque | as overlay | non-premultiplied "over"; alpha `ONE, ONE_MINUS_SRC_ALPHA` keeps the image alpha 1 |
 | Descriptor set | `ChunkSets::layout()` at set 0, the set of the frame's slot | same | none |
 | Push range | 96 bytes, vertex + fragment | same | 8 bytes, vertex |
+
+A pack's pipelines (`pack.rs`) all have the layout [chunk set layout, `FrameSets::layout()`]:
+the pack's chunk and water pipelines the state above; shadow: no fragment stage unless the pack
+gives one, no colour attachment, cull `NONE`, depth `LESS` with write, the chunk push range;
+sky: depth `GREATER_OR_EQUAL` (reversed) or `LESS_OR_EQUAL` without write, opaque, no push
+range; additive: depth as water, `ONE + ONE` colour with the alpha kept, no push range; post:
+built for the post pass, no depth, opaque, no push range; a second overlay pipeline is built
+for the post pass when there are post passes. `record_meshes` binds the chunk set and, for a
+pack pipeline (`Pipeline::reads_frame_set`), set 1 in the same call; sky, additive and post bind
+set 1 alone.
 
 ## Frames in flight and synchronisation
 
@@ -121,7 +153,7 @@ allocator (`release_with`), a buffer is dropped.
 | Moment | Frames proven finished | Function | Releases |
 |---|---|---|---|
 | After the slot fence wait in `render_frame` | `submitted + 1 - FRAMES_IN_FLIGHT` (saturating) | `completed_after_wait` | ranges and buffers |
-| After `device_wait_idle` (swapchain rebuild, `set_block_textures`, a full pool in `upload_mesh`) | all submitted | `release_all_retired` | ranges and buffers |
+| After `device_wait_idle` (swapchain rebuild, `set_block_textures`, `set_shader_pack`, a full pool in `upload_mesh`) | all submitted | `release_all_retired` | ranges and buffers |
 | On an overlay retire, if a non-blocking poll finds both slot fences signaled | all submitted | `completed_when_polled` via `release_if_gpu_idle` | buffers |
 
 With two frames in flight, a mesh replaced between frames `s - 1` and `s` is released at the
@@ -147,6 +179,9 @@ visible by the next submit).
 | Texture staging buffer | same, `TRANSFER_SRC` | same; dropped after the upload fence |
 | Texture array | `DEVICE_LOCAL` | `vkCmdCopyBufferToImage` |
 | Depth image | `DEVICE_LOCAL` | cleared each frame |
+| Pack `Frame` buffers (`FrameSets`, one per slot, 304 bytes, `UNIFORM_BUFFER`) | `HOST_VISIBLE` + `HOST_COHERENT`, mapped for life | `frame_uniform::frame_bytes` after the slot's fence wait |
+| Pack shadow map (`GpuImage`, `D16_UNORM`, side `shadow_resolution` or 1) | `DEVICE_LOCAL` | the shadow pass |
+| Pack scene and ping-pong images (`GpuImage`, window format, window size; only with post passes) | `DEVICE_LOCAL` | the main pass and the post passes |
 
 - Draw buffer layout: `ENTRIES_BYTES` (`MAX_DRAWS` x 32) of draw entries from offset 0, bound as the
   shader's `Draws` buffer with that range, then the commands from `COMMANDS_OFFSET`, 20 bytes
@@ -181,16 +216,19 @@ are written into the sets once at creation and never change. The descriptor pool
 
 - Enabled only if the queue family's `timestampValidBits` is non-zero and
   `timestampPeriod` is positive and finite (`TimestampClock::new`).
-- Per frame: reset the `TIMESTAMPS_PER_FRAME` (4) queries, write `FRAME_START_QUERY` at
-  `TOP_OF_PIPE` before the render pass, `CHUNKS_END_QUERY` at `BOTTOM_OF_PIPE` inside it after
-  the last opaque draw, `WATER_END_QUERY` the same way after the last water draw (before the
-  overlay), and `FRAME_END_QUERY` at `BOTTOM_OF_PIPE` after it.
+- Per frame: reset the `TIMESTAMPS_PER_FRAME` (8) queries, write `FRAME_START_QUERY` at
+  `TOP_OF_PIPE` before the first pass, then at `BOTTOM_OF_PIPE` `SHADOW_END_QUERY` (after the
+  shadow pass), `CHUNKS_END_QUERY` (after the last opaque draw), `WATER_END_QUERY`,
+  `SKY_END_QUERY`, `ADDITIVE_END_QUERY`, `POST_END_QUERY` (before the overlay) and
+  `FRAME_END_QUERY` after the last pass. A pass the frame does not run still writes its query,
+  right after the one before, so every frame has the same queries (without a pack four of them
+  follow each other).
 - `Frames::advance` flags the slot as measured after a successful submit.
   `Frames::take_gpu_time`, called right after that slot's fence wait, reads the four results as
   `TYPE_64` without the wait flag; `NOT_READY` yields `None`. `FrameTimes::read` turns them into
-  the whole frame, the chunk pass (start to chunk end), the water pass (chunk end to water
-  end) and the overlay (water end to end);
-  one span that does not fit a `Duration` drops the whole measurement.
+  the whole frame and one span per pass between neighbouring queries (shadow, chunks, water,
+  sky, additive, post, overlay); one span that does not fit a `Duration` drops the whole
+  measurement.
 - `TimestampClock::elapsed` masks the difference to the valid bits (wrap-safe) and multiplies
   by the period.
 
@@ -201,5 +239,8 @@ are written into the sets once at creation and never change. The descriptor pool
 - Host-visible mesh pool and draw buffers, read over the bus on discrete GPUs; no staging.
 - No validation-layer run of the storage-buffer path on this machine (no Khronos layer
   installed).
-- No pipeline cache; no shader or pipeline rebuild after startup; no format change handling.
+- No pipeline cache; built-in pipelines are built once at startup, a pack's in
+  `set_shader_pack`; no format change handling.
+- If the one-time clear of the 1x1 shadow map fails after its submit and the device wait fails
+  too, the map is still dropped with the pack (only the command objects are leaked).
 - Single queue; no transfer queue, no uploads from worker threads.

@@ -5,10 +5,12 @@
 //! single description of that contract: the Vulkan backend builds the pipeline's vertex
 //! input state, push-constant range and descriptor set layout from it, and the shader
 //! loader checks every shader of that pipeline against it, so a shader pack cannot ask for
-//! an input the pipeline does not feed.
+//! an input the pipeline does not feed. The stages a shader pack fills (decision 0021) have
+//! theirs in [`pack`].
 
 pub(crate) mod chunk;
 pub(crate) mod overlay;
+pub(crate) mod pack;
 
 use naga::Scalar;
 
@@ -105,7 +107,7 @@ pub(crate) struct PushConstants {
     /// The shader stages that may read them, each listed once. The range is declared for
     /// all of them together, so every push names all of them.
     pub(crate) stages: &'static [Stage],
-    /// Size of the range in bytes.
+    /// Size of the range in bytes; 0 for a pipeline without push constants (no range).
     pub(crate) size: u32,
 }
 
@@ -117,9 +119,14 @@ impl PushConstants {
 
     /// The stages that may read them, for error messages: "vertex" or "vertex and fragment".
     pub(crate) fn stage_names(&self) -> String {
-        let names: Vec<&str> = self.stages.iter().map(|stage| stage.name()).collect();
-        names.join(" and ")
+        stage_names(self.stages)
     }
+}
+
+/// `stages` for error messages: "vertex" or "vertex and fragment".
+pub(crate) fn stage_names(stages: &[Stage]) -> String {
+    let names: Vec<&str> = stages.iter().map(|stage| stage.name()).collect();
+    names.join(" and ")
 }
 
 /// The kind of a descriptor resource, and therefore what the shader must declare.
@@ -134,6 +141,16 @@ pub(crate) enum ResourceKind {
     /// from the vertex stage would need an optional device feature
     /// (`vertexPipelineStoresAndAtomics`), so the check rejects them.
     StorageBuffer,
+    /// The engine's per-frame uniform block (`pack::FRAME_MEMBERS`); the shader declares a
+    /// std140 `uniform` block whose members are a prefix of it.
+    UniformFrame,
+    /// A sampled 2D image of floats (a colour or a depth image); the shader declares a
+    /// `texture2D`. naga turns it into a depth image once it is sampled with a comparison
+    /// sampler, which Vulkan treats the same.
+    SampledImage2D,
+    /// A sampler that compares against a depth reference; the shader declares a
+    /// `samplerShadow`.
+    ComparisonSampler,
 }
 
 impl ResourceKind {
@@ -143,6 +160,9 @@ impl ResourceKind {
             Self::SampledImage2DArray => "texture2DArray",
             Self::Sampler => "sampler",
             Self::StorageBuffer => "readonly buffer",
+            Self::UniformFrame => "uniform Frame",
+            Self::SampledImage2D => "texture2D",
+            Self::ComparisonSampler => "samplerShadow",
         }
     }
 }
@@ -156,8 +176,8 @@ pub(crate) struct ResourceBinding {
     pub(crate) binding: u32,
     /// What is bound there.
     pub(crate) kind: ResourceKind,
-    /// The only shader stage that may use it.
-    pub(crate) stage: Stage,
+    /// The shader stages that may use it, each listed once.
+    pub(crate) stages: &'static [Stage],
 }
 
 /// Everything a pipeline provides to its shaders.
@@ -170,14 +190,14 @@ pub(crate) struct PipelineInterface {
     pub(crate) attributes: &'static [VertexAttribute],
     /// The push-constant range.
     pub(crate) push_constants: PushConstants,
-    /// Every descriptor resource, each at a distinct binding of set
-    /// [`RESOURCE_SET`]; empty if the pipeline has no descriptor set. A shader may use any
-    /// subset of them and nothing else.
+    /// Every descriptor resource, each at a distinct set and binding; empty if the pipeline
+    /// has no descriptor set. A shader may use any subset of them and nothing else.
     pub(crate) resources: &'static [ResourceBinding],
 }
 
-/// The only descriptor set a pipeline has, if it has one. One set is all the pipelines
-/// need, and every Vulkan 1.0 device binds at least four (`maxBoundDescriptorSets`).
+/// The descriptor set of the chunk meshes: the only set the built-in pipelines have. The
+/// shader-pack stages add [`pack::FRAME_SET`]; every Vulkan 1.0 device binds at least four sets
+/// (`maxBoundDescriptorSets`).
 pub(crate) const RESOURCE_SET: u32 = 0;
 
 impl PipelineInterface {

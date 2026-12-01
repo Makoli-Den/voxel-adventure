@@ -52,7 +52,7 @@ impl ChunkSets {
             sets: [vk::DescriptorSet::null(); FRAMES_IN_FLIGHT],
             sampler: vk::Sampler::null(),
         };
-        let bindings = interface::descriptor_set_bindings(interface);
+        let bindings = interface::descriptor_set_bindings(interface.resources);
         let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         // SAFETY: the device is alive and the create info with its array outlives the call.
         // The bindings are distinct (pinned by a test of the interface).
@@ -85,6 +85,11 @@ impl ChunkSets {
         // SAFETY: the sets were just allocated and never bound.
         unsafe { sets.write_fixed(buffers) };
         Ok(sets)
+    }
+
+    /// The block sampler bound in the sets; a shader pack's set 1 binds it too.
+    pub fn sampler(&self) -> vk::Sampler {
+        self.sampler
     }
 
     /// The layout of the sets, for the chunk pipeline's layout.

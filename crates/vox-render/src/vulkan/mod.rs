@@ -11,13 +11,16 @@ mod chunk_sets;
 mod context;
 mod depth;
 mod draws;
+mod frame_sets;
 mod frames;
 mod gpu;
+mod image;
 mod interface;
 mod memory;
 mod mesh;
 mod one_time;
 mod overlay;
+mod pack;
 mod pipeline;
 mod render_pass;
 mod renderer;
@@ -41,7 +44,10 @@ const NO_TIMEOUT: u64 = u64::MAX;
 
 impl From<vk::Result> for RenderError {
     fn from(error: vk::Result) -> Self {
-        Self::Backend(Box::new(error))
+        match error {
+            vk::Result::ERROR_DEVICE_LOST => Self::DeviceLost,
+            _ => Self::Backend(Box::new(error)),
+        }
     }
 }
 
@@ -54,5 +60,22 @@ impl From<ash::LoadingError> for RenderError {
 impl From<HandleError> for RenderError {
     fn from(error: HandleError) -> Self {
         Self::Backend(Box::new(error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_device_is_its_own_error() {
+        assert!(matches!(
+            RenderError::from(vk::Result::ERROR_DEVICE_LOST),
+            RenderError::DeviceLost
+        ));
+        assert!(matches!(
+            RenderError::from(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            RenderError::Backend(_)
+        ));
     }
 }

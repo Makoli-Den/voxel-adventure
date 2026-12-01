@@ -10,6 +10,11 @@ use std::{error::Error, fmt};
 pub enum RenderError {
     /// The graphics backend reported a failure. The details are in the wrapped error.
     Backend(Box<dyn Error + Send + Sync>),
+    /// The GPU stopped working for this program (Vulkan's device loss): a driver reset, a
+    /// removed GPU, or a shader that ran too long, such as a shader pack's endless loop. Final
+    /// like every error from `render_frame`; the game resets the shader pack to none before it
+    /// exits (decision 0021, point 4), so the next start runs the built-in shaders.
+    DeviceLost,
     /// No GPU supports everything the renderer needs: drawing and presenting to the window,
     /// and the Vulkan extensions `VK_KHR_swapchain` and `VK_KHR_storage_buffer_storage_class`
     /// (the storage buffers the chunk shader reads its quads from, decision 0018).
@@ -39,6 +44,7 @@ impl fmt::Display for RenderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Backend(e) => write!(f, "graphics backend error: {e}"),
+            Self::DeviceLost => write!(f, "the GPU device was lost"),
             Self::NoSuitableGpu => write!(
                 f,
                 "no GPU with the required support was found (it must present to the window and offer the Vulkan extensions VK_KHR_swapchain and VK_KHR_storage_buffer_storage_class)"
@@ -57,7 +63,8 @@ impl Error for RenderError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Backend(e) => Some(e.as_ref()),
-            Self::NoSuitableGpu
+            Self::DeviceLost
+            | Self::NoSuitableGpu
             | Self::Unsupported(_)
             | Self::Shader(_)
             | Self::InvalidMesh(_)

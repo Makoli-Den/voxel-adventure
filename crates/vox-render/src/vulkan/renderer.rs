@@ -19,37 +19,48 @@ use super::frames::{FRAMES_IN_FLIGHT, FrameSlot, Frames};
 use super::gpu::Gpu;
 use super::mesh::{GpuMesh, MeshPool};
 use super::overlay::GpuOverlay;
+use super::pack::{self, PackContext, PackState, PackSupport, PostChain, ShadowPass};
 use super::pipeline::{self, Pipeline};
 use super::render_pass::RenderPass;
 use super::retired::{self, Retired};
 use super::swapchain::{self, Swapchain};
 use super::texture::TextureArray;
-use super::timestamps::{self, FrameTimes};
+use super::timestamps::{
+    self, ADDITIVE_END_QUERY, CHUNKS_END_QUERY, FrameTimes, POST_END_QUERY, SHADOW_END_QUERY,
+    SKY_END_QUERY, WATER_END_QUERY,
+};
 use crate::chunk_push::frame_bytes;
 use crate::draw_list::{
     DRAW_COMMAND_BYTES, DrawCommand, DrawList, DrawPath, FIRST_INDEX, INSTANCE_COUNT,
     MAX_MESH_QUADS, MAX_MESHES, quad_index_bytes,
 };
-use crate::face_culling::visible_ranges;
+use crate::face_culling::{QuadRange, visible_ranges};
+use crate::frame_uniform::{self, FrameValues, light_view_projection};
 use crate::frustum::Frustum;
 use crate::interface::RESOURCE_SET;
 use crate::interface::chunk;
+use crate::interface::pack::{ADDITIVE_VERTICES_PER_INSTANCE, FRAME_SET, FULLSCREEN_VERTICES};
 use crate::overlay::window_size_bytes;
+use crate::pack_plan;
 use crate::texture::{missing_texture, missing_texture_pixels};
 use crate::tile_box::placement;
 use crate::{
-    CameraView, DepthMode, Fog, OverlayRect, RenderError, RenderStats, Renderer, ShaderSources,
-    TextureLayers,
+    CameraView, DepthMode, Fog, OverlayRect, RenderError, RenderStats, Renderer, ShaderPack,
+    ShaderSources, SkippedEffect, Sun, TextureLayers,
 };
 
 /// Where the viewport's depth range ends, in both depth modes: the projection maps the view
 /// volume to depths 0 to 1, and which end is near is up to `DepthMode`.
 const MAX_DEPTH: f32 = 1.0;
 
+/// The sun's matrix while no shadow stage runs: `Frame::light_view_projection` is then unused.
+const NO_LIGHT: [[f32; 4]; 4] = CameraView::IDENTITY.view_projection;
+
 /// Draws into a window with Vulkan.
 ///
 /// A frame is the chunk meshes in front of a plain fog color, then their water blended over
-/// them, then the overlay on top.
+/// them, then the overlay on top. A shader pack (decision 0021) adds a shadow pass before,
+/// the sky and additive quads after the water, and post passes before the overlay.
 pub struct VulkanRenderer {
     // Rust drops fields in declaration order, so each object comes before the
     // ones it depends on: buffers, framebuffers (in the swapchain) and the pipelines
@@ -65,6 +76,9 @@ pub struct VulkanRenderer {
     overlay: Option<GpuOverlay>,
     /// Buffers of replaced overlays that frames in flight may still read.
     retired: Retired<Buffer>,
+    /// The active shader pack's objects; `None` without a pack (the built-in frame). Before
+    /// the swapchain (its framebuffers use the swapchain's views) and the chunk sets.
+    pack: Option<PackState>,
     /// `None` while the window has no area to draw into (minimized).
     swapchain: Option<Swapchain>,
     chunk_pipeline: Pipeline,
@@ -105,6 +119,17 @@ pub struct VulkanRenderer {
     drawn: RenderStats,
     /// GPU times of the most recent frame whose timestamps were read.
     last_gpu_times: Option<FrameTimes>,
+    /// The built-in shaders: the stages a pack does not replace, and the overlay of the post
+    /// chain.
+    shaders: ShaderSources,
+    /// What the device allows a shader pack.
+    pack_support: PackSupport,
+    /// The sun, as given to [`Renderer::set_sun`].
+    sun: Sun,
+    /// When the renderer started, for `Frame::time`.
+    started: Instant,
+    /// When the last frame with a pack was recorded, for `Frame::time.y`.
+    last_frame: Option<Instant>,
 }
 
 impl VulkanRenderer {
@@ -166,6 +191,13 @@ impl VulkanRenderer {
         )?;
         let overlay_pipeline =
             Pipeline::overlay(gpu.device(), &render_pass, shaders, blending_supported)?;
+        let pack_support = PackSupport::new(
+            &context,
+            &gpu,
+            format.format,
+            depth_format,
+            blending_supported,
+        );
         let swapchain = Swapchain::new(
             &context,
             &surface,
@@ -173,6 +205,7 @@ impl VulkanRenderer {
             &render_pass,
             (width, height),
             None,
+            false,
         )?;
         let missing_pixels = missing_texture_pixels();
         let block_textures = TextureArray::upload(&gpu, &missing_texture(&missing_pixels))?;
@@ -191,6 +224,7 @@ impl VulkanRenderer {
             meshes: HashMap::new(),
             overlay: None,
             retired: Retired::new(),
+            pack: None,
             needs_recreate: swapchain.is_none(),
             depth_mode,
             swapchain,
@@ -213,6 +247,11 @@ impl VulkanRenderer {
             fog: Fog::OFF,
             drawn: RenderStats::default(),
             last_gpu_times: None,
+            shaders: shaders.clone(),
+            pack_support,
+            sun: Sun::NOON,
+            started: Instant::now(),
+            last_frame: None,
         })
     }
 
@@ -228,6 +267,7 @@ impl VulkanRenderer {
             &self.render_pass,
             self.size,
             self.swapchain.as_ref(),
+            self.pack.as_ref().is_some_and(PackState::reads_depth),
         )?
         else {
             return Ok(false);
@@ -239,25 +279,78 @@ impl VulkanRenderer {
         unsafe { self.gpu.device().device_wait_idle()? };
         // Idle means every submitted frame finished, so nothing retired is in use.
         self.release_all_retired();
+        if let Some(pack) = &mut self.pack {
+            // SAFETY: the GPU is idle, see above. Its framebuffers go before the old views.
+            unsafe { pack.resize(&self.gpu, None)? };
+        }
         self.swapchain = Some(new); // the old swapchain is destroyed here
         // SAFETY: the GPU is idle, see above.
         unsafe { self.frames.recreate_render_finished(image_count)? };
+        self.rebuild_pack_targets()?;
         Ok(true)
+    }
+
+    /// Rebuilds the pack's screen targets for the current swapchain and points its sets at
+    /// them. Call only while the GPU is idle (after `vkDeviceWaitIdle`).
+    fn rebuild_pack_targets(&mut self) -> Result<(), RenderError> {
+        if let Some(pack) = &mut self.pack {
+            // SAFETY: the caller guarantees an idle GPU, so the old targets are not in use.
+            unsafe { pack.resize(&self.gpu, self.swapchain.as_ref())? };
+        }
+        self.point_pack_sets(self.block_textures.view());
+        Ok(())
+    }
+
+    /// After a pack change (GPU idle): rebuilds the swapchain if the depth image must start or
+    /// stop being sampleable, else only the pack's targets; either way the pack's sets are
+    /// pointed at its images. On error the caller drops the pack.
+    fn fit_swapchain_to_pack(&mut self) -> Result<(), RenderError> {
+        let depth_sampled = self.pack.as_ref().is_some_and(PackState::reads_depth);
+        let swapchain_depth_sampled = self
+            .swapchain
+            .as_ref()
+            .is_some_and(|swapchain| swapchain.depth().sample_view().is_some());
+        if self.swapchain.is_some() && swapchain_depth_sampled != depth_sampled {
+            // The depth image must be made again with or without sampling.
+            if !self.recreate_swapchain()? {
+                self.needs_recreate = true;
+            }
+        } else {
+            self.rebuild_pack_targets()?;
+        }
+        Ok(())
+    }
+
+    /// Points the pack's sets at its current images and at `block_textures`. Call only while
+    /// the GPU is idle (after `vkDeviceWaitIdle`).
+    fn point_pack_sets(&self, block_textures: vk::ImageView) {
+        if let Some(pack) = &self.pack {
+            let sampler = self.chunk_sets.sampler();
+            // SAFETY: the caller guarantees an idle GPU and every command buffer is recorded
+            // and submitted in one `render_frame` call, so no command buffer uses the sets. The
+            // block textures (stored by the caller) and the sampler belong to the renderer and
+            // the chunk sets, which the field order drops after the pack; the swapchain is the
+            // one the pack's targets were last built for.
+            unsafe { pack.point_sets(block_textures, sampler, self.swapchain.as_ref()) };
+        }
     }
 
     /// Lists the draws of the frame in `list`: of every mesh whose box the camera may see, the
     /// ranges of the face directions that can face it, then the water of those meshes far to
-    /// near. Returns the frame's counts, without the draw calls, which depend on the
-    /// submission path.
+    /// near, then, if a shadow stage runs (`light`), the opaque quads of every chunk (level 0)
+    /// whose box the sun's frustum may see. Returns the frame's counts of the camera's draws,
+    /// without the draw calls, which depend on the submission path.
     // HOT PATH: runs every frame. Per mesh only its box relative to the camera is computed
     // (three subtractions in f64, a few multiplications and additions), tested against the
     // frustum and against the six face directions (per-direction culling), and at most four
-    // draws are pushed into reserved space; then the water draws are sorted in place. Nothing
-    // is allocated.
+    // draws are pushed into reserved space; then the water draws are sorted in place. With a
+    // shadow stage a second loop tests the chunks against the sun's frustum. Nothing is
+    // allocated.
     fn build_draws(
         list: &mut DrawList,
         meshes: &HashMap<TilePos, GpuMesh>,
         camera: &CameraView,
+        light: Option<&Frustum>,
     ) -> RenderStats {
         list.clear();
         let mut drawn = RenderStats::default();
@@ -293,23 +386,56 @@ impl VulkanRenderer {
             }
         }
         list.append_water();
+        if let Some(light) = light {
+            Self::push_shadow_draws(list, meshes, camera, light);
+        }
         drawn
     }
 
-    /// Records one frame into the command buffer of `slot` (slot number `slot_index`): the
-    /// render pass clears the swapchain image `image_index` to the fog color and the depth
-    /// buffer to the far plane of the depth mode, then the chunk and tile meshes are drawn
-    /// from `self.draw_list`, opaque first and water after, then the overlay over them. The
-    /// render pass also moves the image to the present layout, so no barriers are needed. If
-    /// the slot has a query pool, a timestamp is written before the first command, after the
-    /// last opaque draw, after the last water draw and after the last command.
+    /// Lists one shadow draw of all opaque quads of every chunk (level 0; far tiles cast no
+    /// shadows) whose box `light` may see (decision 0021, point 6), after the water draws.
+    // HOT PATH: runs every frame while a shadow stage runs; per chunk one box and one frustum
+    // test, at most one draw pushed into reserved space.
+    fn push_shadow_draws(
+        list: &mut DrawList,
+        meshes: &HashMap<TilePos, GpuMesh>,
+        camera: &CameraView,
+        light: &Frustum,
+    ) {
+        for (&tile, mesh) in meshes {
+            // The water quads follow the opaque ones, so `water().first` counts the opaque.
+            let opaque = QuadRange {
+                first: 0,
+                count: mesh.water().first,
+            };
+            if tile.level() != 0 || opaque.count == 0 {
+                continue;
+            }
+            let placed = placement(camera, tile, mesh.height());
+            if light.may_see_box(placed.min, placed.max) {
+                list.push(mesh.first_quad(), opaque, placed.origin, placed.cell);
+            }
+        }
+    }
+
+    /// Records one frame into the command buffer of `slot` (slot number `slot_index`) in the
+    /// fixed pass order of decision 0021: the pack's shadow pass, if there is one; the main
+    /// render pass, which clears the swapchain image `image_index` (or, with post passes, the
+    /// scene image) to the fog colour and the depth buffer to the far plane, then draws the
+    /// chunk and tile meshes from `self.draw_list`, opaque first and water after, then the
+    /// pack's sky and additive quads; the pack's post passes; the overlay over the last pass.
+    /// The render passes move every image to the layout its next user needs, so no barriers
+    /// are recorded. If the slot has a query pool, a timestamp is written before the first
+    /// command, after each pass (also a pass the frame does not run) and after the last
+    /// command.
     ///
-    /// The draw list must already be written into the slot's draw buffer. Returns the number of
-    /// mesh draw calls recorded.
+    /// The draw list must already be written into the slot's draw buffer, and with a pack its
+    /// `Frame` into the slot's buffer. Returns the number of the camera's mesh draw calls.
     // HOT PATH: runs every frame. Everything lives on the stack, nothing is allocated; the
-    // descriptor set, the index buffer and the push constants are bound once per mesh pass
-    // (opaque, water), then one indirect call per pass draws its meshes (or, without
-    // multi-draw indirect, one direct call per command).
+    // descriptor sets, the index buffer and the push constants are bound once per mesh pass
+    // (opaque, water, shadow), then one indirect call per pass draws its meshes (or, without
+    // multi-draw indirect, one direct call per command). Without a pack the passes are the
+    // built-in ones and the extra timestamps follow each other.
     fn record_frame(
         &self,
         slot: FrameSlot,
@@ -320,10 +446,14 @@ impl VulkanRenderer {
         let device = self.gpu.device();
         let command_buffer = slot.command_buffer;
         let extent = swapchain.extent();
-        let area = vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent,
+        let area = pack::full_area(extent.width, extent.height);
+        let pack = self.pack.as_ref();
+        let post = pack.and_then(|pack| pack.post_chain(image_index));
+        let (main_pass, framebuffer) = match &post {
+            Some(chain) => chain.scene,
+            None => (&self.render_pass, swapchain.framebuffer(image_index)),
         };
+        let frame_set = pack.map(|pack| pack.frame_sets().scene_set(slot_index));
         let clear_values = [
             vk::ClearValue {
                 color: vk::ClearColorValue {
@@ -338,8 +468,8 @@ impl VulkanRenderer {
             },
         ];
         let pass_info = vk::RenderPassBeginInfo::default()
-            .render_pass(self.render_pass.handle())
-            .framebuffer(swapchain.framebuffer(image_index))
+            .render_pass(main_pass.handle())
+            .framebuffer(framebuffer)
             .render_area(area)
             .clear_values(&clear_values);
         let begin_info = vk::CommandBufferBeginInfo::default()
@@ -348,45 +478,81 @@ impl VulkanRenderer {
 
         // SAFETY: the command buffer belongs to this device and is not in use (the frame's
         // fence was waited on; beginning implicitly resets it because the pool allows resets).
-        // The framebuffer belongs to the acquired image and was built for this render pass,
-        // which every pipeline was built for too. Viewport and scissor are set before the
-        // draws; every pipeline declares them dynamic, so binding the next keeps them. The
-        // mesh draws are recorded by `record_meshes`, whose contract this upholds (the lists
-        // are non-empty parts of the draw list, with their index in it); the overlay draw
-        // follows all mesh draws, see `record_overlay`. The query pool is a timestamp pool
-        // with the frame's queries; it exists only if the queue writes timestamps, and the
-        // fence wait proved the previous frame in this slot, its last user, finished. Its reset
-        // and the start and end writes lie outside the render pass; the chunk-pass and
-        // water-pass end writes lie inside it, which `vkCmdWriteTimestamp` allows.
+        // The framebuffer belongs to the acquired image (or to the pack's scene image, sized
+        // like it) and was built for the main pass, which every main-pass pipeline's pass is
+        // compatible with (same attachments and dependencies, `render_pass.rs`). Viewport and
+        // scissor are set before the draws of each pass; every pipeline declares them
+        // dynamic, so binding the next keeps them. The mesh draws are recorded by
+        // `record_meshes`, whose contract this upholds (the lists are non-empty parts of the
+        // draw list, with their index in it; `frame_set` is the pack's set of this slot,
+        // present exactly when a pack pipeline can be bound). The sky and additive draws follow
+        // `record_screen_draw`'s contract; the post chain and the shadow pass record their own
+        // passes outside this one. The overlay draw follows all other draws, see
+        // `record_overlay`. The query pool, when present, follows `mark`'s contract, and its
+        // reset and the start and end writes lie outside every render pass.
         unsafe {
             device.begin_command_buffer(command_buffer, &begin_info)?;
             if let Some(pool) = slot.timestamps {
                 timestamps::record_frame_start(device, command_buffer, pool);
             }
+            if let (Some(shadow), Some(set)) = (pack.and_then(PackState::shadow), frame_set) {
+                self.record_shadow_pass(command_buffer, slot_index, &shadow, set);
+            }
+            self.mark(slot, SHADOW_END_QUERY);
             device.cmd_begin_render_pass(command_buffer, &pass_info, vk::SubpassContents::INLINE);
             device.cmd_set_viewport(command_buffer, 0, &[full_viewport(extent)]);
             device.cmd_set_scissor(command_buffer, 0, &[area]);
             let opaque = self.draw_list.opaque_commands();
             if !opaque.is_empty() {
-                let pipeline = &self.chunk_pipeline;
-                draw_calls += self.record_meshes(command_buffer, slot_index, pipeline, 0, opaque);
+                let pipeline = pack.and_then(PackState::chunk);
+                let pipeline = pipeline.unwrap_or(&self.chunk_pipeline);
+                draw_calls +=
+                    self.record_meshes(command_buffer, slot_index, pipeline, frame_set, 0, opaque);
             }
-            if let Some(pool) = slot.timestamps {
-                timestamps::record_chunks_end(device, command_buffer, pool);
-            }
+            self.mark(slot, CHUNKS_END_QUERY);
             let (water_start, water) = self.draw_list.water_commands();
             if !water.is_empty() {
-                let pipeline = &self.water_pipeline;
-                draw_calls +=
-                    self.record_meshes(command_buffer, slot_index, pipeline, water_start, water);
+                let pipeline = pack.and_then(PackState::water);
+                let pipeline = pipeline.unwrap_or(&self.water_pipeline);
+                draw_calls += self.record_meshes(
+                    command_buffer,
+                    slot_index,
+                    pipeline,
+                    frame_set,
+                    water_start,
+                    water,
+                );
             }
-            if let Some(pool) = slot.timestamps {
-                timestamps::record_water_end(device, command_buffer, pool);
+            self.mark(slot, WATER_END_QUERY);
+            if let (Some(sky), Some(set)) = (pack.and_then(PackState::sky), frame_set) {
+                self.record_screen_draw(command_buffer, sky, set, FULLSCREEN_VERTICES, 1);
             }
-            if let Some(overlay) = &self.overlay {
-                self.record_overlay(command_buffer, overlay, extent);
+            self.mark(slot, SKY_END_QUERY);
+            if let (Some((additive, instances)), Some(set)) =
+                (pack.and_then(PackState::additive), frame_set)
+            {
+                let vertices = ADDITIVE_VERTICES_PER_INSTANCE;
+                self.record_screen_draw(command_buffer, additive, set, vertices, instances);
             }
-            device.cmd_end_render_pass(command_buffer);
+            self.mark(slot, ADDITIVE_END_QUERY);
+            match (&post, pack) {
+                (Some(chain), Some(pack)) => {
+                    device.cmd_end_render_pass(command_buffer);
+                    self.record_post_chain(command_buffer, slot, slot_index, chain, pack, extent);
+                }
+                _ => {
+                    self.mark(slot, POST_END_QUERY);
+                    if let Some(overlay) = &self.overlay {
+                        self.record_overlay(
+                            command_buffer,
+                            &self.overlay_pipeline,
+                            overlay,
+                            extent,
+                        );
+                    }
+                    device.cmd_end_render_pass(command_buffer);
+                }
+            }
             if let Some(pool) = slot.timestamps {
                 timestamps::record_frame_end(device, command_buffer, pool);
             }
@@ -395,25 +561,170 @@ impl VulkanRenderer {
         Ok(draw_calls)
     }
 
-    /// Records `commands`, the part of `self.draw_list` from command `first` on: binds
-    /// `pipeline` (the chunk or the water pipeline, both built from `chunk::INTERFACE`), the
-    /// descriptor set of slot `slot_index` and the shared index buffer, pushes the frame's
-    /// constants, then draws by the device's path. Returns the number of draw calls.
+    /// Writes the end timestamp `query` of a pass, if the slot has a query pool.
     ///
     /// # Safety
-    /// `command_buffer` must be recording inside the render pass the pipeline was built for,
-    /// with viewport and scissor set. `commands` must not be empty and must be
-    /// `self.draw_list.commands()[first..first + commands.len()]`; the draw list must already be
-    /// written into the draw buffer of slot `slot_index`, the slot this command buffer belongs
-    /// to, and the meshes it was built from must still be in `self.meshes` (their pool ranges
-    /// stay allocated until the frames that may read them have finished).
-    // HOT PATH: runs twice per frame (opaque, water); one bind of each kind, one 96-byte push,
-    // then one call (multi-draw indirect) or one per command (direct loop).
+    /// `slot`'s command buffer is recording, its frame start was recorded into it (so the
+    /// query was reset), and `query` is written once per frame.
+    unsafe fn mark(&self, slot: FrameSlot, query: u32) {
+        if let Some(pool) = slot.timestamps {
+            // SAFETY: forwarded from the caller; the pool exists only if the queue writes
+            // timestamps, and the fence wait proved its previous frame finished.
+            unsafe {
+                timestamps::record_pass_end(self.gpu.device(), slot.command_buffer, pool, query);
+            }
+        }
+    }
+
+    /// Records the shadow pass: clears the shadow map to the far end, then draws the shadow
+    /// commands of `self.draw_list` with the shadow pipeline.
+    ///
+    /// # Safety
+    /// `command_buffer` must be recording outside a render pass, for slot `slot_index`, whose
+    /// draw buffer holds the draw list and whose pack set is `frame_set`.
+    unsafe fn record_shadow_pass(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        slot_index: usize,
+        shadow: &ShadowPass<'_>,
+        frame_set: vk::DescriptorSet,
+    ) {
+        let device = self.gpu.device();
+        let area = pack::full_area(shadow.side, shadow.side);
+        let clear = [pack::shadow_clear_value()];
+        let pass_info = vk::RenderPassBeginInfo::default()
+            .render_pass(shadow.render_pass.handle())
+            .framebuffer(shadow.framebuffer)
+            .render_area(area)
+            .clear_values(&clear);
+        let (first, commands) = self.draw_list.shadow_commands();
+        // SAFETY: the caller guarantees the recording state. The framebuffer was built for the
+        // shadow pass and covers the area; the shadow pipeline was built for that pass, with
+        // dynamic viewport and scissor set here. `record_meshes`' contract holds: the commands
+        // are the non-empty shadow part of the draw list, with their index in it.
+        unsafe {
+            device.cmd_begin_render_pass(command_buffer, &pass_info, vk::SubpassContents::INLINE);
+            device.cmd_set_viewport(command_buffer, 0, &[full_viewport(area.extent)]);
+            device.cmd_set_scissor(command_buffer, 0, &[area]);
+            if !commands.is_empty() {
+                let pipeline = shadow.pipeline;
+                let set = Some(frame_set);
+                self.record_meshes(command_buffer, slot_index, pipeline, set, first, commands);
+            }
+            device.cmd_end_render_pass(command_buffer);
+        }
+    }
+
+    /// Records the post passes of `chain`, each into its own render pass, then the overlay in
+    /// the last one; writes the post end timestamp before the overlay.
+    ///
+    /// # Safety
+    /// `command_buffer` (`slot`'s) must be recording outside a render pass, after the main pass
+    /// into the chain's scene image; `pack` is the chain's pack and `extent` the swapchain's.
+    unsafe fn record_post_chain(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        slot: FrameSlot,
+        slot_index: usize,
+        chain: &PostChain<'_>,
+        pack: &PackState,
+        extent: vk::Extent2D,
+    ) {
+        let device = self.gpu.device();
+        let last = chain.pipelines.len() - 1;
+        for (pass, pipeline) in chain.pipelines.iter().enumerate() {
+            let (render_pass, framebuffer) = chain.output(pass);
+            let pass_info = vk::RenderPassBeginInfo::default()
+                .render_pass(render_pass.handle())
+                .framebuffer(framebuffer)
+                .render_area(pack::full_area(extent.width, extent.height));
+            let set = pack.frame_sets().post_set(slot_index, pass);
+            // SAFETY: the caller guarantees the recording state outside a render pass. The
+            // post passes load nothing, so they need no clear values; the framebuffer belongs
+            // to the pass's kind and is sized like the swapchain, whose viewport and scissor are
+            // still set (dynamic state outlives render passes). The post pipelines and the
+            // overlay pipeline were built for the post pass, which both variants are
+            // compatible with. The set of pass `pass` reads the image the pass before wrote,
+            // which its end dependency made visible.
+            unsafe {
+                device.cmd_begin_render_pass(
+                    command_buffer,
+                    &pass_info,
+                    vk::SubpassContents::INLINE,
+                );
+                self.record_screen_draw(command_buffer, pipeline, set, FULLSCREEN_VERTICES, 1);
+                if pass == last {
+                    self.mark(slot, POST_END_QUERY);
+                    if let Some(overlay) = &self.overlay {
+                        self.record_overlay(command_buffer, chain.overlay, overlay, extent);
+                    }
+                }
+                device.cmd_end_render_pass(command_buffer);
+            }
+        }
+    }
+
+    /// Records one draw of `vertices` vertices and `instances` instances without buffers with
+    /// `pipeline` (a sky, additive or post pipeline), its set 1 `frame_set`.
+    ///
+    /// # Safety
+    /// `command_buffer` must be recording inside a render pass `pipeline` is compatible with,
+    /// viewport and scissor set; `frame_set` must be pointed at live images.
+    // HOT PATH: up to ten times per frame with a pack; one bind of each kind and one draw.
+    unsafe fn record_screen_draw(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        pipeline: &Pipeline,
+        frame_set: vk::DescriptorSet,
+        vertices: u32,
+        instances: u32,
+    ) {
+        let device = self.gpu.device();
+        // SAFETY: the caller guarantees the recording state and the set. The pipeline's layout
+        // has set 1 at `FRAME_SET`, made from the set's layout, and no push constants; its
+        // shaders read no vertex buffers, so the draw reads only the bound set.
+        unsafe {
+            device.cmd_bind_pipeline(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline.handle(),
+            );
+            device.cmd_bind_descriptor_sets(
+                command_buffer,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipeline.layout(),
+                FRAME_SET,
+                &[frame_set],
+                &[],
+            );
+            device.cmd_draw(command_buffer, vertices, instances, 0, 0);
+        }
+    }
+
+    /// Records `commands`, the part of `self.draw_list` from command `first` on: binds
+    /// `pipeline` (the chunk, water or shadow pipeline, built-in or a pack's, all built from
+    /// the chunk set's layout), the descriptor set of slot `slot_index` (and `frame_set` for a
+    /// pack pipeline) and the shared index buffer, pushes the frame's constants, then draws by
+    /// the device's path. Returns the number of draw calls.
+    ///
+    /// # Safety
+    /// `command_buffer` must be recording inside the render pass the pipeline was built for
+    /// (or one compatible with it), with viewport and scissor set. `commands` must not be
+    /// empty and must be `self.draw_list.commands()[first..first + commands.len()]`; the draw
+    /// list must already be written into the draw buffer of slot `slot_index`, the slot this
+    /// command buffer belongs to, and the meshes it was built from must still be in
+    /// `self.meshes` (their pool ranges stay allocated until the frames that may read them
+    /// have finished). `frame_set` must be the pack's set of the slot whenever
+    /// `pipeline.reads_frame_set()`.
+    // HOT PATH: runs two or three times per frame (opaque, water, shadow); one bind of each
+    // kind, one 96-byte push, then one call (multi-draw indirect) or one per command (direct
+    // loop).
     unsafe fn record_meshes(
         &self,
         command_buffer: vk::CommandBuffer,
         slot_index: usize,
         pipeline: &Pipeline,
+        frame_set: Option<vk::DescriptorSet>,
         first: usize,
         commands: &[DrawCommand],
     ) -> usize {
@@ -424,15 +735,26 @@ impl VulkanRenderer {
             self.fog.push_values(),
             self.fog.color_values(),
         );
+        let sets = [
+            self.chunk_sets.set(slot_index),
+            frame_set.unwrap_or_default(),
+        ];
+        // The chunk set alone for a built-in pipeline, set 1 after it for a pack's.
+        let bound = if pipeline.reads_frame_set() {
+            &sets[..]
+        } else {
+            &sets[..1]
+        };
         // Lossless: a list holds at most `MAX_DRAWS` commands, far below `u32::MAX`.
         let count = commands.len() as u32;
         let offset = COMMANDS_OFFSET + first * DRAW_COMMAND_BYTES;
         // SAFETY: the caller guarantees the recording state and the list. The pipeline, its
-        // layout, the set and the buffers belong to this device. The set was allocated with
-        // the set layout both mesh layouts have at `RESOURCE_SET`, points at a live texture array
-        // in the shader-read layout (updated only while the device is idle), the mesh pool and
-        // this slot's entries. The frame push (bytes 0..96, the stages of the range) is
-        // exactly the layout's only range. The index buffer was created with INDEX usage and
+        // layout, the sets and the buffers belong to this device. The chunk set was allocated
+        // with the set layout every mesh layout has at `RESOURCE_SET`, points at a live texture
+        // array in the shader-read layout (updated only while the device is idle), the mesh
+        // pool and this slot's entries; a pack pipeline's layout has set 1 right after it
+        // (`FRAME_SET`), and the caller passes the pack's set for it. The frame push (bytes
+        // 0..96, the stages of the range) is exactly the layout's only range. The index buffer was created with INDEX usage and
         // holds `MAX_MESH_QUADS` quads of UINT32 indices; every command reads
         // `6 * count <= 6 * MAX_MESH_QUADS` indices from index 0 (upload refuses larger
         // meshes) and moves them by `vertexOffset` onto quads of one live mesh range, inside the
@@ -453,7 +775,7 @@ impl VulkanRenderer {
                 vk::PipelineBindPoint::GRAPHICS,
                 layout,
                 RESOURCE_SET,
-                &[self.chunk_sets.set(slot_index)],
+                bound,
                 &[],
             );
             device.cmd_bind_index_buffer(
@@ -498,24 +820,25 @@ impl VulkanRenderer {
         }
     }
 
-    /// Records the overlay: binds its pipeline, pushes the image size and draws every
-    /// rectangle in one call. Not counted in the frame's [`RenderStats`].
+    /// Records the overlay with `pipeline` (built for the pass being recorded): binds it,
+    /// pushes the image size and draws every rectangle in one call. Not counted in the frame's
+    /// [`RenderStats`].
     ///
     /// # Safety
-    /// `command_buffer` must be recording inside the render pass every pipeline was
-    /// built for, after every mesh draw, with viewport and scissor set. `extent` must be
-    /// the size of the framebuffer being drawn. `overlay` must stay alive until the GPU
-    /// has finished the command buffer.
+    /// `command_buffer` must be recording inside the render pass `pipeline` was built for (or
+    /// one compatible with it), after every other draw of the frame, with viewport and scissor
+    /// set. `extent` must be the size of the framebuffer being drawn. `overlay` must stay alive
+    /// until the GPU has finished the command buffer.
     // HOT PATH: runs every frame while an overlay is shown; one bind of each kind, one
     // 8-byte push and one draw, whatever the number of rectangles.
     unsafe fn record_overlay(
         &self,
         command_buffer: vk::CommandBuffer,
+        pipeline: &Pipeline,
         overlay: &GpuOverlay,
         extent: vk::Extent2D,
     ) {
         let device = self.gpu.device();
-        let pipeline = &self.overlay_pipeline;
         // SAFETY: the caller guarantees the recording state, the extent and the overlay
         // lifetime. The pipeline, its layout and the buffer belong to this device. The
         // push (bytes 0..8, the stages of the layout's only range) is made after binding
@@ -690,8 +1013,44 @@ impl Renderer for VulkanRenderer {
         };
 
         let recording = Instant::now();
-        let mut drawn = Self::build_draws(&mut self.draw_list, &self.meshes, &self.camera);
         let slot_index = self.frames.current_index();
+        let light = self
+            .pack
+            .as_ref()
+            .and_then(PackState::shadow)
+            .map(|shadow| {
+                let position = self.camera.position;
+                light_view_projection(position, self.sun.direction, shadow.distance, shadow.side)
+            });
+        if let Some(pack) = &mut self.pack {
+            let now = Instant::now();
+            let frame_time = self
+                .last_frame
+                .map_or(0.0, |last| (now - last).as_secs_f32());
+            self.last_frame = Some(now);
+            let extent = swapchain.extent();
+            let values = FrameValues {
+                camera: self.camera,
+                sun: self.sun,
+                fog: self.fog,
+                depth_mode: self.depth_mode,
+                resolution: [extent.width, extent.height],
+                seconds: (now - self.started).as_secs_f64(),
+                frame_time,
+                light_view_projection: light.unwrap_or(NO_LIGHT),
+            };
+            let bytes = frame_uniform::frame_bytes(&values);
+            // SAFETY: the slot's fence was just waited on, so its last frame finished, and its
+            // command buffer is recorded only below, after this write.
+            unsafe { pack.frame_sets_mut().write_frame(slot_index, &bytes) };
+        }
+        let light = light.as_ref().map(Frustum::from_view_projection);
+        let mut drawn = Self::build_draws(
+            &mut self.draw_list,
+            &self.meshes,
+            &self.camera,
+            light.as_ref(),
+        );
         // SAFETY: the slot's fence was just waited on, so its last frame finished, and its
         // command buffer is recorded only below, after this write.
         unsafe { self.draw_buffers.write(slot_index, &self.draw_list) };
@@ -769,9 +1128,53 @@ impl Renderer for VulkanRenderer {
         // the same `render_frame` call, so no command buffer uses the sets. The new array
         // finished its upload in the shader-read layout and is stored right below.
         unsafe { self.chunk_sets.point_at(new.view()) };
+        self.point_pack_sets(new.view());
         // The old array is dropped here; the sets no longer point at it and the GPU is idle.
         self.block_textures = new;
         Ok(())
+    }
+
+    fn set_shader_pack(
+        &mut self,
+        pack: Option<&ShaderPack>,
+    ) -> Result<Vec<SkippedEffect>, RenderError> {
+        // Compile and check first: nothing changes on the GPU if every effect is skipped.
+        let (plan, skipped) = match pack {
+            Some(pack) => {
+                let support = self.pack_support.capabilities;
+                pack_plan::plan(pack, &self.shaders, support)
+            }
+            None => Default::default(),
+        };
+        // SAFETY: the device is alive. The old pack's objects may be in use by frames in
+        // flight; idle ends that.
+        unsafe { self.gpu.device().device_wait_idle()? };
+        // Idle means every submitted frame finished, so nothing retired is in use.
+        self.release_all_retired();
+        self.pack = None;
+        if !plan.is_empty() {
+            let context = PackContext {
+                gpu: &self.gpu,
+                main_pass: &self.render_pass,
+                chunk_layout: self.chunk_sets.layout(),
+                depth_mode: self.depth_mode,
+                support: self.pack_support,
+                shaders: &self.shaders,
+            };
+            self.pack = Some(PackState::new(&context, &plan)?);
+        }
+        // A new pack's `Frame::time.y` starts from its own first frame.
+        self.last_frame = None;
+        if let Err(error) = self.fit_swapchain_to_pack() {
+            // Its sets may not point at images yet; a pack with unwritten sets is never bound.
+            self.pack = None;
+            return Err(error);
+        }
+        Ok(skipped)
+    }
+
+    fn set_sun(&mut self, sun: Sun) {
+        self.sun = sun;
     }
 
     fn set_camera(&mut self, camera: &CameraView) {
@@ -789,8 +1192,12 @@ impl Renderer for VulkanRenderer {
     fn stats(&self) -> RenderStats {
         RenderStats {
             gpu_time: self.last_gpu_times.map(|times| times.total),
+            gpu_shadow_time: self.last_gpu_times.map(|times| times.shadow),
             gpu_chunk_time: self.last_gpu_times.map(|times| times.chunks),
             gpu_water_time: self.last_gpu_times.map(|times| times.water),
+            gpu_sky_time: self.last_gpu_times.map(|times| times.sky),
+            gpu_additive_time: self.last_gpu_times.map(|times| times.additive),
+            gpu_post_time: self.last_gpu_times.map(|times| times.post),
             gpu_overlay_time: self.last_gpu_times.map(|times| times.overlay),
             ..self.drawn
         }

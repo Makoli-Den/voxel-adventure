@@ -64,15 +64,27 @@ pub struct RenderStats {
     /// couple of frames behind the counts above. A measurement that cannot be read keeps the
     /// previous value, so the value repeats instead of vanishing.
     pub gpu_time: Option<Duration>,
-    /// The part of [`Self::gpu_time`] up to the end of the last opaque mesh draw: the chunk
-    /// pass, with the clear and the wait for the swapchain image (so it is an upper bound the
-    /// same way). Measured in the same frame as `gpu_time` and `None` exactly when it is.
+    /// The part of [`Self::gpu_time`] up to the end of the shadow pass of a shader pack
+    /// (decision 0021); near zero without one. Measured in the same frame as `gpu_time` and
+    /// `None` exactly when it is, as every pass time below.
+    pub gpu_shadow_time: Option<Duration>,
+    /// The part of [`Self::gpu_time`] from there to the end of the last opaque mesh draw: the
+    /// chunk pass, with the clear and the wait for the swapchain image (so it is an upper bound
+    /// the same way).
     pub gpu_chunk_time: Option<Duration>,
     /// The part of [`Self::gpu_time`] from the end of the last opaque mesh draw to the end of
     /// the last water draw: the water pass (decision 0020). Near zero in a frame without water.
     pub gpu_water_time: Option<Duration>,
-    /// The rest of [`Self::gpu_time`] after the last water draw: the overlay and the end of the
-    /// render pass. `gpu_chunk_time + gpu_water_time + gpu_overlay_time == gpu_time`.
+    /// The part of [`Self::gpu_time`] after the water: a shader pack's sky; near zero without.
+    pub gpu_sky_time: Option<Duration>,
+    /// The part of [`Self::gpu_time`] after the sky: a shader pack's additive quads; near zero
+    /// without.
+    pub gpu_additive_time: Option<Duration>,
+    /// The part of [`Self::gpu_time`] after the additive quads: a shader pack's post passes
+    /// (with the end of the main render pass); near zero without.
+    pub gpu_post_time: Option<Duration>,
+    /// The rest of [`Self::gpu_time`]: the overlay and the end of the last render pass. The
+    /// seven pass times add up to `gpu_time`.
     pub gpu_overlay_time: Option<Duration>,
     /// CPU time the renderer spent on the most recently recorded frame from culling to the end
     /// of its command buffer: the frustum and per-direction tests, the draw list, writing it

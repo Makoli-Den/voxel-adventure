@@ -1,5 +1,5 @@
-//! The graphics pipelines (chunk meshes, water and the overlay), and the shader modules they
-//! are built from.
+//! The graphics pipelines (chunk meshes, water and the overlay, and the shader-pack stages of
+//! decision 0021: shadow, sky, additive and post), and the shader modules they are built from.
 
 use ash::vk;
 
@@ -7,39 +7,48 @@ use super::context::Context;
 use super::gpu::Gpu;
 use super::interface;
 use super::render_pass::RenderPass;
-use crate::interface::{PipelineInterface, chunk, overlay};
-use crate::shader::{self, ShaderSource, ShaderSources};
+use crate::interface::{PipelineInterface, chunk, overlay, pack};
+use crate::shader::{self, PipelineShaders, ShaderSources};
 use crate::{DepthMode, RenderError};
 
 /// Entry point name of every shader stage; GLSL always calls it `main`.
 const ENTRY_POINT: &std::ffi::CStr = c"main";
 
-/// A graphics pipeline and its layout (one push-constant range, and the descriptor set
-/// layout its interface asks for, if any).
+/// A graphics pipeline and its layout (at most one push-constant range, and the descriptor set
+/// layouts it was given).
 ///
 /// Viewport and scissor are dynamic, so a window resize never rebuilds the pipeline.
 pub struct Pipeline {
     device: ash::Device,
     layout: vk::PipelineLayout,
     handle: vk::Pipeline,
-    /// The stages of the layout's push-constant range.
+    /// The stages of the layout's push-constant range; empty without one.
     push_constant_stages: vk::ShaderStageFlags,
+    /// The layout has the engine inputs at `pack::FRAME_SET`, so draws bind that set too.
+    reads_frame_set: bool,
 }
 
 /// What differs between the pipelines the renderer builds.
 struct Spec<'a> {
-    /// The GLSL of the two shader stages.
-    vertex: &'a ShaderSource,
-    fragment: &'a ShaderSource,
-    /// What the pipeline provides to its shaders; checked against them and turned into
-    /// the vertex input state and the push-constant range.
+    /// What the pipeline provides to its shaders; turned into the vertex input state and the
+    /// push-constant range (the shaders were checked against it when compiled).
     interface: &'static PipelineInterface,
-    /// The descriptor set layouts of the pipeline layout: one built from
-    /// `interface.resources` if it lists any, none otherwise.
+    /// The descriptor set layouts of the pipeline layout, in set order: the chunk set's if
+    /// `interface` lists resources of set 0, then set 1's for a pack stage; none otherwise.
     set_layouts: &'a [vk::DescriptorSetLayout],
     cull_mode: vk::CullModeFlags,
     depth: vk::PipelineDepthStencilStateCreateInfo<'static>,
-    blend: vk::PipelineColorBlendAttachmentState,
+    /// The colour attachment's blending; `None` for a pass without colour (shadow).
+    blend: Option<vk::PipelineColorBlendAttachmentState>,
+}
+
+/// Which of the two mesh pipelines a pack stage replaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeshKind {
+    /// The opaque terrain, as [`Pipeline::chunk`].
+    Opaque,
+    /// The water, as [`Pipeline::water`].
+    Water,
 }
 
 impl Pipeline {
@@ -54,16 +63,20 @@ impl Pipeline {
         set_layout: vk::DescriptorSetLayout,
         depth_mode: DepthMode,
     ) -> Result<Self, RenderError> {
-        let spec = Spec {
-            vertex: &shaders.chunk_vertex,
-            fragment: &shaders.chunk_fragment,
-            interface: &chunk::INTERFACE,
-            set_layouts: &[set_layout],
-            cull_mode: vk::CullModeFlags::BACK,
-            depth: depth_tested(depth_mode),
-            blend: opaque(),
-        };
-        Self::new(device, render_pass, &spec)
+        let code = shader::load_pipeline_shaders(
+            &shaders.chunk_vertex,
+            &shaders.chunk_fragment,
+            &chunk::INTERFACE,
+        )?;
+        let set_layouts = [set_layout];
+        let spec = mesh_spec(
+            MeshKind::Opaque,
+            &chunk::INTERFACE,
+            &set_layouts,
+            depth_mode,
+            false,
+        );
+        Self::new(device, render_pass, &spec, &code)
     }
 
     /// Compiles `chunk.vert` with the water fragment shader of `shaders` and builds the water
@@ -80,16 +93,115 @@ impl Pipeline {
         depth_mode: DepthMode,
         blending_supported: bool,
     ) -> Result<Self, RenderError> {
+        let code = shader::load_pipeline_shaders(
+            &shaders.chunk_vertex,
+            &shaders.water_fragment,
+            &chunk::INTERFACE,
+        )?;
+        let set_layouts = [set_layout];
+        let spec = mesh_spec(
+            MeshKind::Water,
+            &chunk::INTERFACE,
+            &set_layouts,
+            depth_mode,
+            blending_supported,
+        );
+        Self::new(device, render_pass, &spec, &code)
+    }
+
+    /// Builds a pack's replacement for the chunk or the water pipeline from compiled `code`,
+    /// with the fixed-function state of the pipeline it replaces. `set_layouts` are the chunk
+    /// set's and set 1's layouts.
+    pub fn pack_mesh(
+        device: &ash::Device,
+        render_pass: &RenderPass,
+        code: &PipelineShaders,
+        kind: MeshKind,
+        set_layouts: &[vk::DescriptorSetLayout; 2],
+        depth_mode: DepthMode,
+        blending_supported: bool,
+    ) -> Result<Self, RenderError> {
+        let spec = mesh_spec(
+            kind,
+            &pack::MESH,
+            set_layouts,
+            depth_mode,
+            blending_supported,
+        );
+        Self::new(device, render_pass, &spec, code)
+    }
+
+    /// Builds the shadow pipeline for the depth-only `shadow_pass`: no culling (the map sees
+    /// faces from any side), nearer to the sun wins (standard depth, `LESS`), no colour.
+    pub fn shadow(
+        device: &ash::Device,
+        shadow_pass: &RenderPass,
+        code: &PipelineShaders,
+        set_layouts: &[vk::DescriptorSetLayout; 2],
+    ) -> Result<Self, RenderError> {
         let spec = Spec {
-            vertex: &shaders.chunk_vertex,
-            fragment: &shaders.water_fragment,
-            interface: &chunk::INTERFACE,
-            set_layouts: &[set_layout],
+            interface: &pack::SHADOW,
+            set_layouts,
+            cull_mode: vk::CullModeFlags::NONE,
+            depth: depth_tested(DepthMode::Standard),
+            blend: None,
+        };
+        Self::new(device, shadow_pass, &spec, code)
+    }
+
+    /// Builds the sky pipeline: the engine's fullscreen triangle at the far depth, drawn only
+    /// where the depth buffer still holds the far plane, without writing it.
+    pub fn sky(
+        device: &ash::Device,
+        render_pass: &RenderPass,
+        code: &PipelineShaders,
+        set_layouts: &[vk::DescriptorSetLayout; 2],
+        depth_mode: DepthMode,
+    ) -> Result<Self, RenderError> {
+        let spec = Spec {
+            interface: &pack::SCREEN,
+            set_layouts,
+            cull_mode: vk::CullModeFlags::NONE,
+            depth: depth_at_far_plane(depth_mode),
+            blend: Some(opaque()),
+        };
+        Self::new(device, render_pass, &spec, code)
+    }
+
+    /// Builds the additive pipeline: quads added onto the image (`ONE, ONE`), depth tested
+    /// without depth write, no culling. Only for a format that can blend.
+    pub fn additive(
+        device: &ash::Device,
+        render_pass: &RenderPass,
+        code: &PipelineShaders,
+        set_layouts: &[vk::DescriptorSetLayout; 2],
+        depth_mode: DepthMode,
+    ) -> Result<Self, RenderError> {
+        let spec = Spec {
+            interface: &pack::SCREEN,
+            set_layouts,
             cull_mode: vk::CullModeFlags::NONE,
             depth: depth_tested_read_only(depth_mode),
-            blend: blend_if(blending_supported),
+            blend: Some(additive()),
         };
-        Self::new(device, render_pass, &spec)
+        Self::new(device, render_pass, &spec, code)
+    }
+
+    /// Builds a post pipeline for `post_pass` (colour only): the fullscreen triangle, opaque.
+    pub fn post(
+        device: &ash::Device,
+        post_pass: &RenderPass,
+        code: &PipelineShaders,
+        set_layouts: &[vk::DescriptorSetLayout; 2],
+    ) -> Result<Self, RenderError> {
+        let spec = Spec {
+            interface: &pack::POST_WITH_DEPTH,
+            set_layouts,
+            cull_mode: vk::CullModeFlags::NONE,
+            depth: depth_ignored(),
+            blend: Some(opaque()),
+        };
+        Self::new(device, post_pass, &spec, code)
     }
 
     /// Compiles the overlay shaders of `shaders` and builds the overlay pipeline for
@@ -101,29 +213,35 @@ impl Pipeline {
         shaders: &ShaderSources,
         blending_supported: bool,
     ) -> Result<Self, RenderError> {
+        let code = shader::load_pipeline_shaders(
+            &shaders.overlay_vertex,
+            &shaders.overlay_fragment,
+            &overlay::INTERFACE,
+        )?;
         let spec = Spec {
-            vertex: &shaders.overlay_vertex,
-            fragment: &shaders.overlay_fragment,
             interface: &overlay::INTERFACE,
             set_layouts: &[],
             cull_mode: vk::CullModeFlags::NONE,
             depth: depth_ignored(),
-            blend: blend_if(blending_supported),
+            blend: Some(blend_if(blending_supported)),
         };
-        Self::new(device, render_pass, &spec)
+        Self::new(device, render_pass, &spec, &code)
     }
 
-    /// Compiles the shaders of `spec` and builds its pipeline.
+    /// Builds the pipeline of `spec` from `code`, SPIR-V that `crate::shader` compiled and
+    /// checked against `spec.interface` (or a subset of it).
     fn new(
         device: &ash::Device,
         render_pass: &RenderPass,
         spec: &Spec,
+        code: &PipelineShaders,
     ) -> Result<Self, RenderError> {
-        // Compile and check first: a broken or mismatched shader fails before any
-        // Vulkan object exists.
-        let code = shader::load_pipeline_shaders(spec.vertex, spec.fragment, spec.interface)?;
         let vertex = ShaderModule::new(device, &code.vertex)?;
-        let fragment = ShaderModule::new(device, &code.fragment)?;
+        let fragment = code
+            .fragment
+            .as_deref()
+            .map(|words| ShaderModule::new(device, words))
+            .transpose()?;
 
         // Start with null handles: if a later call fails, `Drop` destroys whatever
         // was created so far (destroying a null handle is a no-op).
@@ -132,16 +250,18 @@ impl Pipeline {
             layout: vk::PipelineLayout::null(),
             handle: vk::Pipeline::null(),
             push_constant_stages: interface::push_constant_stages(spec.interface),
+            reads_frame_set: spec.set_layouts.len() > pack::FRAME_SET as usize,
         };
         let push_ranges = interface::push_constant_ranges(spec.interface);
         let layout_info = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(spec.set_layouts)
             .push_constant_ranges(&push_ranges);
         // SAFETY: the device is alive and the create info with its arrays outlives the call.
-        // The set layouts are alive; there is at most one, far below the four sets
+        // The set layouts are alive; there are at most two, below the four sets
         // (`maxBoundDescriptorSets`) every device supports.
         pipeline.layout = unsafe { device.create_pipeline_layout(&layout_info, None)? };
-        pipeline.handle = pipeline.create_graphics(render_pass, spec, &vertex, &fragment)?;
+        pipeline.handle =
+            pipeline.create_graphics(render_pass, spec, &vertex, fragment.as_ref())?;
         // The shader modules are dropped here; a built pipeline no longer needs them.
         Ok(pipeline)
     }
@@ -161,18 +281,22 @@ impl Pipeline {
         self.push_constant_stages
     }
 
+    /// Whether the layout has set 1, the engine inputs of a pack stage.
+    pub fn reads_frame_set(&self) -> bool {
+        self.reads_frame_set
+    }
+
     /// Builds the pipeline object from the two shader stages.
     fn create_graphics(
         &self,
         render_pass: &RenderPass,
         spec: &Spec,
         vertex: &ShaderModule,
-        fragment: &ShaderModule,
+        fragment: Option<&ShaderModule>,
     ) -> Result<vk::Pipeline, RenderError> {
-        let stages = [
-            stage_info(vk::ShaderStageFlags::VERTEX, vertex),
-            stage_info(vk::ShaderStageFlags::FRAGMENT, fragment),
-        ];
+        let mut stages = vec![stage_info(vk::ShaderStageFlags::VERTEX, vertex)];
+        stages
+            .extend(fragment.map(|fragment| stage_info(vk::ShaderStageFlags::FRAGMENT, fragment)));
         let bindings = interface::vertex_bindings(spec.interface);
         let attributes = interface::vertex_attributes(spec.interface);
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
@@ -189,7 +313,7 @@ impl Pipeline {
         let rasterization = rasterization_state(spec.cull_mode);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let blend_attachments = [spec.blend];
+        let blend_attachments: Vec<_> = spec.blend.into_iter().collect();
         let blend =
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
 
@@ -289,6 +413,43 @@ fn depth_tested(mode: DepthMode) -> vk::PipelineDepthStencilStateCreateInfo<'sta
         .depth_compare_op(nearer(mode))
 }
 
+/// The common state of the chunk and water pipelines, built-in or from a pack.
+fn mesh_spec<'a>(
+    kind: MeshKind,
+    interface: &'static PipelineInterface,
+    set_layouts: &'a [vk::DescriptorSetLayout],
+    depth_mode: DepthMode,
+    blending_supported: bool,
+) -> Spec<'a> {
+    match kind {
+        MeshKind::Opaque => Spec {
+            interface,
+            set_layouts,
+            cull_mode: vk::CullModeFlags::BACK,
+            depth: depth_tested(depth_mode),
+            blend: Some(opaque()),
+        },
+        MeshKind::Water => Spec {
+            interface,
+            set_layouts,
+            cull_mode: vk::CullModeFlags::NONE,
+            depth: depth_tested_read_only(depth_mode),
+            blend: Some(blend_if(blending_supported)),
+        },
+    }
+}
+
+/// Passes only where the depth buffer still holds the far plane of `mode` (the clear value),
+/// for a triangle drawn at exactly that depth, and never writes: `GREATER_OR_EQUAL` against 0
+/// with reversed depth, `LESS_OR_EQUAL` against 1 with standard depth.
+fn depth_at_far_plane(mode: DepthMode) -> vk::PipelineDepthStencilStateCreateInfo<'static> {
+    let compare = match mode {
+        DepthMode::Standard => vk::CompareOp::LESS_OR_EQUAL,
+        DepthMode::Reversed => vk::CompareOp::GREATER_OR_EQUAL,
+    };
+    depth_tested_read_only(mode).depth_compare_op(compare)
+}
+
 /// Nearer fragments pass as in [`depth_tested`], but leave the depth buffer alone: water behind
 /// terrain is hidden, and the water surfaces blended over each other do not hide one another.
 fn depth_tested_read_only(mode: DepthMode) -> vk::PipelineDepthStencilStateCreateInfo<'static> {
@@ -340,6 +501,19 @@ fn alpha_blended() -> vk::PipelineColorBlendAttachmentState {
         .color_blend_op(vk::BlendOp::ADD)
         .src_alpha_blend_factor(vk::BlendFactor::ONE)
         .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+}
+
+/// Adds the fragment colour to the image (`ONE, ONE`) and keeps the image alpha.
+fn additive() -> vk::PipelineColorBlendAttachmentState {
+    vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::ONE)
+        .dst_color_blend_factor(vk::BlendFactor::ONE)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE)
         .alpha_blend_op(vk::BlendOp::ADD)
         .color_write_mask(vk::ColorComponentFlags::RGBA)
 }
@@ -490,5 +664,24 @@ mod tests {
         // The clear value is the far plane, which every nearer fragment passes against.
         assert!(0.5 < DepthMode::Standard.far_depth());
         assert!(0.5 > DepthMode::Reversed.far_depth());
+    }
+
+    #[test]
+    fn the_sky_passes_only_on_the_far_plane_and_writes_no_depth() {
+        let standard = depth_at_far_plane(DepthMode::Standard);
+        assert_eq!(standard.depth_compare_op, vk::CompareOp::LESS_OR_EQUAL);
+        let reversed = depth_at_far_plane(DepthMode::Reversed);
+        assert_eq!(reversed.depth_compare_op, vk::CompareOp::GREATER_OR_EQUAL);
+        assert_eq!(reversed.depth_write_enable, vk::FALSE);
+        assert_eq!(reversed.depth_test_enable, vk::TRUE);
+    }
+
+    #[test]
+    fn additive_quads_add_their_colour_and_keep_the_alpha() {
+        let blend = additive();
+        assert_eq!(blend.src_color_blend_factor, vk::BlendFactor::ONE);
+        assert_eq!(blend.dst_color_blend_factor, vk::BlendFactor::ONE);
+        assert_eq!(blend.src_alpha_blend_factor, vk::BlendFactor::ZERO);
+        assert_eq!(blend.dst_alpha_blend_factor, vk::BlendFactor::ONE);
     }
 }
