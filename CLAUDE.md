@@ -51,3 +51,10 @@ The main session acts as a conductor; the roles live in `.claude/agents/`.
 - Every public item has a `///` comment and, where appropriate, an example. `#![warn(missing_docs)]` is enabled.
 - Comments explain **why**, not what the code already says.
 - Significant decisions are recorded in `docs/decisions/`, briefly: context, decision, reasons, what was rejected.
+- **Living documentation.** `docs/crates/*` and `docs/architecture/*` describe the code as it is now (`docs/mod-api.md` does the same for mod authors).
+  - Every change to a public API, a behaviour, a constant a page quotes, or a mechanism updates the matching page in the same commit.
+  - Stale text is deleted, not annotated. No history on these pages ("previously", "changed from"); history lives in the ADRs.
+  - ADRs are not rewritten; a superseded one gets a single `Superseded by NNNN.` line at the top.
+  - A new crate gets a page in `docs/crates/` and a line in `docs/README.md`.
+  - Plain human language, short sentences, no filler. Exact names and current values, checked against the code.
+  - The reviewer and the conductor check the pages against the diff before every commit.

@@ -1,0 +1,273 @@
+# vox-render
+
+The rendering layer. This page describes the crate as the code is today. The Vulkan
+internals (object ownership, synchronisation, memory, texture upload) are on
+[vox-render-vulkan.md](vox-render-vulkan.md).
+
+## 1. Purpose and layering
+
+- `vox-render` is the **only crate that touches Vulkan** (through `ash` and `ash-window`).
+  No Vulkan or naga type appears in its public API. `RenderError` wraps backend errors as
+  `RenderError::Backend(Box<dyn Error>)`.
+- The rest of the game talks to it through the `Renderer` trait and the
+  `create_renderer` function. A fallback backend would be a second `Renderer`.
+- It takes plain data only:
+
+| Input | Type | Comes from |
+|---|---|---|
+| Tile meshes | `vox_world::ChunkMesh` with a `vox_world::TilePos` | the mesher in `vox-world` |
+| Camera | `CameraView { view_projection, position }` | the game |
+| Fog | `Fog { start, end }` | the game |
+| Overlay | `&[OverlayRect]` | the game (HUD, menus, text as rectangles) |
+| Block textures | `TextureLayers { size, layer_count, pixels }` | the game, from resource packs |
+| Shaders | `ShaderSources` (GLSL text plus a name per stage) | the game, from resource packs |
+
+- The renderer reads no files. The game resolves shaders and textures through its packs
+  (`core:shaders/chunk.vert` and so on) and hands over text and pixels.
+- Dependencies: `ash`, `ash-window`, `naga` (`glsl-in`, `spv-out`), `raw-window-handle`,
+  `vox-world`. `glam` is a dev-dependency only.
+- `unsafe` is denied in the workspace and allowed only in `src/vulkan/`. Everything outside
+  that folder is pure and unit tested without a GPU: `frustum.rs`, `face_culling.rs`,
+  `tile_box.rs`, `view.rs`, `chunk_push.rs`, `depth_mode.rs`, `texture.rs`, `mipmap.rs`,
+  `overlay.rs`, `stats.rs`, `interface/`, `shader/`.
+
+## 2. The `Renderer` trait
+
+Created by `create_renderer(window: Arc<W>, width, height, &ShaderSources)`. It picks a GPU,
+compiles and checks all four shaders once, and returns `Box<dyn Renderer>`. Errors: Vulkan
+missing, `RenderError::NoSuitableGpu`, `RenderError::Unsupported`, or `RenderError::Shader`
+naming the shader by `ShaderSource::name`. The renderer keeps the `Arc` so the window
+outlives the surface.
+
+| Method | Contract |
+|---|---|
+| `resize(width, height)` | Physical pixels. Only records the size; the swapchain is rebuilt on the next frame. A zero side pauses drawing. |
+| `render_frame()` | Draws and presents one frame (section 3). **Waits** on the fence of the frame slot it reuses, so the CPU is at most `FRAMES_IN_FLIGHT` (2) frames ahead. A swapchain rebuild waits for the device to go idle. Returns `Ok` without drawing while minimized, while the swapchain cannot be rebuilt, or when the image is out of date. **Any error is final: drop the renderer.** Dropping waits for the GPU and is always safe. |
+| `device_name()` | The GPU name, or `"unknown GPU"` if the driver reports invalid text. |
+| `set_tile_mesh(tile, &mesh)` | Adds or replaces the mesh of a chunk (`TilePos::chunk(pos)`, level 0) or a level-of-detail tile. Positions count **cells** of the tile, `0..=32` per axis; a cell is `vox_world::cell_size(level)` blocks. A mesh with no indices removes the entry. Uploads on the calling thread into a new buffer; **never waits for the GPU**. The replaced buffer is freed a few frames later. Errors: `RenderError::InvalidMesh` (index past the last vertex, more than 2^32 indices, `face_quads` not adding up to the indices six per quad, mesh too large for memory), or a backend error if allocation fails. **On error the previous mesh is kept.** |
+| `remove_tile_mesh(tile)` | Removes the mesh if there is one. Never waits. |
+| `set_camera(&CameraView)` | `view_projection` is column-major (`glam::Mat4::to_cols_array_2d()`), **without translation** (camera at the origin), mapping to Vulkan clip space (Y down, depth 0..1) with the depth direction `depth_mode()` reports. `position` is the eye in blocks (`f32`). Default: identity at the origin. |
+| `set_fog(Fog)` | Faces fade into the sky colour between `start` and `end` blocks (radial distance). Off unless `Fog::is_enabled` (finite, `end > start`, finite inverse span). Default `Fog::OFF`. The overlay is never fogged. |
+| `depth_mode()` | `DepthMode::Reversed` or `DepthMode::Standard`, fixed for the renderer's life. The game builds its projection to match and keeps its horizon within `DepthMode::max_horizon()`. |
+| `set_overlay(&[OverlayRect])` | Replaces the overlay. Window pixels from the top-left, drawn in slice order, blended by alpha, re-mapped every frame to the current size. Rectangles with width or height `<= 0` are skipped; an empty slice (or nothing with area) removes the overlay. Never waits. Errors: `RenderError::InvalidOverlay` (a non-finite coordinate or size, more than `u32::MAX / 6` rectangles, out of memory) or a backend error. **The previous overlay is kept on error.** |
+| `set_block_textures(&TextureLayers)` | Replaces the texture array. RGBA8, square power-of-two layers, base level only; the renderer builds the mips. **Waits for the GPU twice**: for its own upload fence, then for device idle before the swap. Meant for startup and pack reloads. Errors: `RenderError::InvalidTextures` (size not a power of two or above `TextureLayers::MAX_SIZE` = 256, layers 0 or above `TextureLayers::MAX_LAYERS` = 256 or the device limit, wrong pixel length, mip chain out of memory) before any GPU allocation; or a backend error. **The previous textures stay bound on error.** Until first called, a 2x2 magenta and black checker (`MISSING_SIZE`) is bound. |
+| `stats()` | A copy of `RenderStats` (section 5). Cheap. |
+
+Coordinates and units in one place: mesh positions in cells; tile origins and camera position
+in blocks; overlay in window pixels; fog in blocks from the camera; texture size in pixels.
+
+## 3. Frame anatomy
+
+`VulkanRenderer::render_frame` in `src/vulkan/renderer.rs`:
+
+1. Return if the window size is zero. If `needs_recreate`, rebuild the swapchain (device wait
+   idle, free all retired buffers, recreate the per-image semaphores); return if the surface
+   has no area yet.
+2. Take the current slot (`submitted % FRAMES_IN_FLIGHT`) and wait on its fence
+   (`NO_TIMEOUT`).
+3. Read the GPU time of the frame that last used this slot, if it was measured.
+4. Free retired buffers that no unfinished frame can read (`retired::completed_after_wait`).
+5. Acquire a swapchain image. `ERROR_OUT_OF_DATE_KHR` sets `needs_recreate` and returns `Ok`.
+6. `record_frame` (below).
+7. Submit: reset the fence right before `vkQueueSubmit`, wait on `image_available` at
+   `COLOR_ATTACHMENT_OUTPUT`, signal the image's `render_finished` semaphore.
+8. `Frames::advance` (frame counter +1, slot flagged as measured).
+9. Present. Suboptimal or out of date sets `needs_recreate` for the next frame.
+
+`record_frame`:
+
+1. Begin the command buffer; if the slot has a query pool, reset it and write the start
+   timestamp (`TOP_OF_PIPE`).
+2. Begin the render pass: clear colour to `SKY_COLOR` = `[0.53, 0.81, 0.92, 1.0]`, depth to
+   `DepthMode::far_depth()` (1.0 standard, 0.0 reversed). Set the dynamic viewport (depth
+   `0..MAX_DEPTH`) and scissor to the full image.
+3. If any mesh exists: bind the chunk pipeline, bind the texture set at `RESOURCE_SET` (0),
+   push the whole 112-byte block once (`frame_bytes`), build a `Frustum` from the matrix.
+4. For every mesh in the `HashMap<TilePos, GpuMesh>` (no particular order, no sorting):
+   - **Camera-relative placement** (`tile_box::placement`): the tile origin minus the camera
+     position, computed in `f64` and rounded once to `f32` (`CameraView::relative`). The box
+     spans the whole tile on X and Z (`CHUNK_SIZE` cells times the cell size) and on Y only
+     the mesh's lowest to highest vertex (`MeshHeight`, taken at upload).
+   - **Frustum test** (`Frustum::may_see_box`): six planes extracted from the matrix
+     (Gribb-Hartmann), the far plane included; a non-finite plane never culls.
+   - **Per-direction culling** (`face_culling::visible_ranges`): the mesh's quads are grouped
+     by face in `Face::ALL` order (`FaceGroups`). A direction is skipped when the whole box
+     lies behind its face planes (e.g. `+X` faces when `min.x > 0`). Neighbouring groups merge,
+     so a mesh needs at most `MAX_DRAWS_PER_MESH` (3) ranged draws. A mesh with no visible
+     direction gets no draw and is not counted.
+   - `record_mesh`: push 16 bytes at `CHUNK_ORIGIN_OFFSET` (`origin_bytes`), bind the one
+     buffer as vertex buffer (offset 0) and index buffer (`index_offset`, `UINT32`), then one
+     `vkCmdDrawIndexed` per range.
+5. Overlay, if any: bind the overlay pipeline, push the image size (8 bytes,
+   `window_size_bytes`), one non-indexed draw of all rectangles.
+6. End the pass (it moves the image to the present layout), write the end timestamp
+   (`BOTTOM_OF_PIPE`), end the command buffer.
+
+**Chunk push constants** (`src/interface/chunk.rs`, one range for vertex and fragment):
+
+| Bytes | Constant | GLSL | Content | Pushed |
+|---|---|---|---|---|
+| 0..64 | (offset 0) | `mat4` | view-projection without translation, column-major | once per frame |
+| 64..80 | `CHUNK_ORIGIN_OFFSET` | `vec4` | tile origin relative to camera (blocks) in `xyz`; cell size (`1.0` chunk, `2^level` tile) in `w` | once per mesh |
+| 80..96 | `FOG_OFFSET` | `vec4` | fog start, end, `1 / (end - start)`, 0; all zero when off | once per frame |
+| 96..112 | `FOG_COLOR_OFFSET` | `vec4` | fog colour = `SKY_COLOR` | once per frame |
+
+`PUSH_CONSTANT_SIZE` = 112, within `GUARANTEED_PUSH_CONSTANT_SIZE` = 128 (checked at compile
+time). The overlay range is 8 bytes (`vec2` image size), vertex stage only.
+
+**Fog.** The built-in `chunk.frag` computes `t = clamp((distance - fog.x) * fog.z, 0, 1)`,
+then `t * t * (3 - 2t)` (smoothstep), with `distance = length(v_offset)` (radial), and mixes
+towards `fog_color`. With fog off `fog.z` is 0, so the amount is 0 without a branch. Because
+the fog colour equals the clear colour, a fully fogged face looks like sky.
+
+**Depth mode.** At startup the first depth format from `D32_SFLOAT`, `X8_D24_UNORM_PACK32`,
+`D24_UNORM_S8_UINT` that supports depth attachments is chosen (`DEPTH_CANDIDATES`).
+`D32_SFLOAT` gives **reversed Z**: near 1, far 0, clear 0, compare `GREATER`, no horizon
+limit. The 24-bit formats give **standard** depth: near 0, far 1, clear 1, compare `LESS`,
+horizon capped at `D24_MAX_HORIZON` = 1024 blocks (depth step under one block with near 0.1).
+The frustum extraction works unchanged for both.
+
+**Per-frame resources and synchronisation** (details in the Vulkan page):
+- `FRAMES_IN_FLIGHT` = 2 slots, each with a command buffer, an `image_available` semaphore,
+  an `in_flight` fence (created signaled) and, if the queue writes timestamps, a query pool
+  of `TIMESTAMPS_PER_FRAME` (2) queries. One `render_finished` semaphore per swapchain image.
+- **Retirement:** a replaced or removed mesh or overlay buffer goes to `Retired<Buffer>`,
+  stamped with the number of frames submitted so far, and is dropped once that many frames
+  are proven finished. Proof comes from the slot fence wait in `render_frame`, from any device
+  wait idle, and from a non-blocking poll of all slot fences on every retire.
+
+## 4. Resources
+
+**Meshes and GPU memory.** One mesh is **one buffer with one device memory allocation**:
+vertices (`VERTEX_STRIDE` = 6 bytes: x, y, z, face as `u8`; texture layer as `u16`), zero
+padding to a multiple of 4, then `u32` indices. Memory is host-visible and host-coherent,
+filled by a mapped copy; no staging, no sub-allocation. The overlay is one more such buffer.
+The depth image and the texture array have their own device-local allocations. Vulkan only
+guarantees 4096 allocations (`maxMemoryAllocationCount`).
+
+**Block textures.** One `R8G8B8A8_UNORM` 2D array image, one layer per texture, device-local.
+`MipChain::build` makes the full chain on the CPU (2x2 box filter, rounded half up, layers never
+mixed, no premultiplied alpha, gamma-space averaging), `log2(size) + 1` levels. The sampler:
+`NEAREST` within a level, `LINEAR` between levels, `REPEAT` on all axes, no anisotropy,
+`max_lod` unclamped. Texture coordinates are not stored: `chunk.vert` derives them from the
+position in blocks (`FACE_U`, `FACE_V`), so a texture repeats once per block at every level.
+
+**Shaders.** GLSL 450 (Vulkan style) is compiled at startup with naga: parse, validate
+(`ValidationFlags::all()`, only `Capabilities::IMMEDIATES`), check against the pipeline's
+`PipelineInterface`, check the link between stages, write SPIR-V 1.0 with Y not flipped and
+`BoundsCheckPolicy::Restrict` for indices, buffers, image loads and binding arrays (the device
+has no `robustBufferAccess`). The same `PipelineInterface` builds the Vulkan vertex input,
+push-constant range and descriptor set layout, so shader check and pipeline cannot drift.
+
+What a shader pack may declare (anything else is a `RenderError::Shader` at startup):
+
+| | Chunk pipeline | Overlay pipeline |
+|---|---|---|
+| Vertex inputs | location 0 `uvec4` (xyz cells, w face index); location 1 `uint` (texture layer) | location 0 `vec2` (pixels); location 1 `vec4` (colour, unorm) |
+| Vertex built-ins | `gl_VertexIndex`, `gl_InstanceIndex` only | same |
+| Push constants | at most 112 bytes, vertex and fragment | at most 8 bytes, vertex only |
+| Descriptors | set 0, binding 0 `texture2DArray`, binding 1 `sampler`, fragment only; any subset | none |
+| Fragment inputs | each must be a vertex output at the same location with the same scalar or vector type | same |
+| Not checked | interpolation qualifiers, fragment outputs | same |
+
+Unused declarations count: a declared but unused resource that is not in the table is
+rejected. naga rejects a combined `sampler2DArray` uniform; sample with
+`texture(sampler2DArray(block_textures, block_sampler), vec3(uv, layer))`.
+
+Rules the checker cannot enforce but culling relies on: a chunk vertex shader must place
+vertices at `chunk_origin.xyz + position * chunk_origin.w` without moving them out of the
+tile box, and must not rotate or tilt faces. Otherwise frustum or per-direction culling drops
+visible geometry. The swapchain prefers `B8G8R8A8_UNORM`: shaders work in gamma space.
+
+## 5. Stats and timing
+
+`RenderStats` (`src/stats.rs`) covers meshes only; the overlay adds no counts.
+
+| Field | Meaning |
+|---|---|
+| `meshes_drawn` | meshes with at least one draw in the most recently recorded frame |
+| `draw_calls` | indexed draws in that frame (1 to 3 per mesh) |
+| `triangles` | sum of index counts / 3 over the draws actually issued (saturating `u64`) |
+| `triangles_per_level` | the same split by tile level, `[u64; LOD_LEVEL_COUNT]` (5 entries, 0 = chunks) |
+| `gpu_time` | `Option<Duration>` between the start and end timestamps of the newest finished, read frame |
+
+Limits:
+- Counts keep their previous values for calls that record nothing (minimized, rebuild,
+  out-of-date image).
+- `gpu_time` lags the counts by about `FRAMES_IN_FLIGHT` frames, is `None` until the first
+  read and forever on a queue without timestamps, and repeats the last value if a read fails.
+- `gpu_time` is an **upper bound**: the start timestamp is at `TOP_OF_PIPE` while colour
+  output waits for the swapchain image, and frames can overlap when the GPU is the bottleneck.
+  It includes the overlay and excludes presentation.
+
+## 6. Performance
+
+- **What is measured to matter: triangles drawn.** Frame time grew linearly with drawn
+  quads; every saving so far came from drawing fewer triangles (frustum culling, greedy
+  meshing, per-direction culling, LOD).
+- **Draw calls have not shown up as a cost.** Per-direction culling added about 43 percent
+  more draws, and `work` still fell. The driver cost per draw is not isolated. Overdraw has
+  not been measured.
+- Texture sampling, mipmaps and fog: no measurable GPU cost on the development machine.
+- `// HOT PATH:` spots: `record_frame`, `record_mesh`, `record_overlay`, `Frustum::may_see_box`,
+  `visible_ranges`, `placement`, `tile_box`, `CameraView::relative`, `frame_bytes`,
+  `origin_bytes`, `window_size_bytes`, `RenderStats::count_mesh` and `count_draw`,
+  `Retired::release`, `release_if_gpu_idle`, and on upload `mesh_bytes`, `write_vertices`,
+  `write_indices`, `indices_in_range`, `MeshHeight::of`.
+- Benchmarks: [frame time against chunk count](../benchmarks.md#frame-time-against-chunk-count-2026-11-24),
+  [greedy meshing frame time](../benchmarks.md#frame-time-with-greedy-meshing-2026-11-24-release-standing-still-same-setup),
+  [textures](../benchmarks.md#textured-blocks-2026-11-24-step-s7-of-decision-0013),
+  [fog and camera-relative drawing](../benchmarks.md#fog-and-camera-relative-drawing-2026-11-24-step-s1-of-decision-0015),
+  [per-direction culling](../benchmarks.md#per-direction-culling-2026-11-24-step-s2b-of-decision-0015),
+  [tiles and reversed Z](../benchmarks.md#tiles-and-reversed-z-in-the-renderer-2026-11-24-step-s5-of-decision-0015),
+  [LOD streaming](../benchmarks.md#lod-streaming-2026-11-25-step-s7-of-decision-0015).
+
+## 7. Decisions
+
+| Decision | Reason | ADR |
+|---|---|---|
+| Own engine on plain Vulkan 1.0 | old GPUs, full control | [0001](../decisions/0001-rust-vulkan-own-engine.md), [0002](../decisions/0002-first-vulkan-slice.md) |
+| GLSL compiled at runtime by naga, checked against the pipeline | shader packs without a C++ toolchain; bad packs fail with a message | [0003](../decisions/0003-runtime-shader-compilation.md) |
+| Host-visible buffers, 6-byte vertices, back-face culling | simplest upload path; best on unified memory | [0004](../decisions/0004-chunk-rendering.md) |
+| MAILBOX, FIFO fallback | FIFO hung during resizes on a test machine | [0005](../decisions/0005-present-mode-and-resize-deadlock.md) |
+| One buffer per mesh, origin as push constant, deferred freeing by fences | halves allocations; no stall per mesh change | [0007](../decisions/0007-many-chunk-meshes.md) |
+| Draw counts and timestamp GPU time | optimise by measurement | [0008](../decisions/0008-frame-statistics.md) |
+| Overlay as one batch of rectangles | renderer knows nothing about text | [0009](../decisions/0009-overlay-rectangles.md) |
+| Texture array, UVs from positions, separate image and sampler, CPU mips | one bind for all blocks; naga limits | [0013](../decisions/0013-resources-and-textures.md) |
+| Camera-relative drawing, fog, per-direction culling, tile meshes with cell size, reversed Z on `D32_SFLOAT` | precision and a far horizon at low cost | [0015](../decisions/0015-deep-world-and-far-horizon.md) |
+
+## 8. Limits and known gaps
+
+- **One allocation per mesh**, host-visible. About 3,080 live plus retired buffers were
+  measured at the maximum settings against the 4096 guaranteed. No sub-allocator.
+- **Free-time hitch.** `Retired::release` drops every eligible buffer at once, and every
+  retire (`remove_tile_mesh`, a replacing `set_tile_mesh`) polls the slot fences. At the maximum settings, a level-border crossing
+  (68 columns and 191 tiles removed) spent 20 to 24 ms in `remove_tile_mesh`, about 80 us per
+  mesh; whether freeing or polling dominates is not isolated. No batching.
+- Mesh upload runs on the calling thread; no staging, no transfer queue.
+- **No transparency**: the chunk pipeline is opaque, `chunk.frag` writes alpha 1, mips are
+  not premultiplied. **No lighting or shadows**: a fixed brightness per face (`FACE_SHADE`).
+- No occlusion culling, no front-to-back order, no indirect draws.
+- Shaders compile only in `create_renderer`; there is no shader reload.
+- The surface format is chosen once; if the surface stops offering it, the rebuild fails
+  with `RenderError::Unsupported`.
+- **Validation layer:** enabled only in debug builds and only if
+  `VK_LAYER_KHRONOS_validation` is installed; no debug messenger is set up. CI runs unit
+  tests only; no test creates a Vulkan device.
+- Fog colour is the constant `SKY_COLOR`; it cannot be set.
+- Errors from `render_frame` are not recoverable.
+
+## 9. How to test
+
+- `cargo test -p vox-render`: all unit tests and doc tests. None needs a GPU; they cover
+  push layouts, culling, depth mode, shader checks against the real files in
+  `assets/core/shaders/`, mip chains, overlay bytes, retirement and timestamp math.
+- `cargo clippy -p vox-render -- -D warnings` and `cargo fmt` before every commit.
+- Ignored timing test, CPU cost per mesh of the frustum test plus per-direction culling
+  (`face_culling.rs`, module `timing`):
+  `cargo test -p vox-render --release -- --ignored per_chunk_cpu_cost --nocapture`.
+  It prints ns per mesh for the frustum-only path and the full path over about 200 synthetic
+  surface chunks. It is a measurement, not a check.
+- Picture and frame-time checks need the game window; follow the window rules in
+  `CLAUDE.md` (`--background`, hidden console) and record results in
+  [benchmarks.md](../benchmarks.md).

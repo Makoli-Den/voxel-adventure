@@ -111,7 +111,8 @@ impl fmt::Display for ContentError {
             ),
             Self::InvalidName { file, block } => write!(
                 f,
-                "blocks file `{file}`: the block name `{block}` is not valid                  (use lowercase letters, digits, `_`, `.` and `-`, no `:` or `/`)"
+                "blocks file `{file}`: the block name `{block}` is not valid \
+                 (use lowercase letters, digits, `_`, `.` and `-`, no `:` or `/`)"
             ),
             Self::MissingFace { file, block, face } => write!(
                 f,

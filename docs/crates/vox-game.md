@@ -1,0 +1,350 @@
+# vox-game
+
+The executable. It wires the layers together: it builds the pack stack, resolves the mods,
+loads the content, opens the window, creates the renderer, streams the terrain around the camera
+and runs the event loop. It owns the game's `World`, the player's camera and body, block editing,
+the HUD and the pause menu.
+
+Rules that do not need a window live in pure modules with unit tests (`cli`, `controls`,
+`input_mode`, `physics`, `editing`, `selection`, `hud`, `metrics`, `pacing`, `view_distance`,
+`streaming::{area, lod, plan, scheduler, tracker}`). `main.rs` only applies their answers to the
+window, the renderer and the threads.
+
+## Modules
+
+| Module | What it holds |
+|---|---|
+| `main.rs` | `App` (all game state), the event loop, the frame, the startup and exit lines |
+| `cli` | `Options`, `parse`, `usage` |
+| `startup` | `assemble`: mods found, resolved and stacked with their packs; `Startup` |
+| `packs` | the built-in pack and mods folder, `pack_stack`, `load_shaders` |
+| `content` | `Content`: registry, `TerrainBlocks`, placeable blocks, textures |
+| `camera` | the flying camera and its projection |
+| `controls` | held keys and queued requests (edit, slot, wheel) |
+| `input_mode` | `InputMode` state machine: `AwaitingFocus`, `Playing`, `Paused` |
+| `physics` | `Body`, `Space`, `is_solid`, `is_liquid` |
+| `editing` | `plan`, `player_edit`, `apply_mod_edits`, `apply_streamed`, `EditedChunks` |
+| `selection` | `Selection`: the block the place key puts down |
+| `hud` | metrics panel, crosshair, pause menu as `OverlayRect`s |
+| `metrics` | `FrameHistory`, `Summary` (FPS and lows) |
+| `pacing` | `frame_interval`, `MAX_FRAME_TIME` |
+| `view_distance` | `effective_horizon`, `fog`, `far_plane` |
+| `mod_scripts` | console lines for mod statuses and messages |
+| `streaming` | `ChunkStreamer` and its parts (see [Streaming](#streaming)) |
+
+## Startup
+
+1. **Command line.** `cli::parse`. `--help` prints the usage and exits with success. A bad
+   argument prints the error and the usage and exits with code `EXIT_USAGE` (2).
+2. **Mods and packs** (`startup::assemble`), before any window:
+   - The built-in pack (`assets/`) must exist.
+   - `discover` runs on every mods folder: the `--mods` folders, or the built-in `mods/` when
+     none is given. All errors of all folders are collected.
+   - `resolve` puts the mods in load order against `MOD_API_VERSION`.
+   - `packs::pack_stack` stacks, bottom to top: `assets/`, each mod's `assets/` in load order,
+     each `--pack` in command-line order. A `--pack` that is not a directory gives a warning.
+   - For every mod in load order, `<id>:blocks.json` is looked up in the whole stack, so a
+     later mod or a pack may supply or replace it.
+   - Any error stops the game with every problem of the failing stage listed.
+3. **Log line** `Mods: base, ...`.
+4. **Shaders.** `packs::load_shaders` reads `core:shaders/chunk.vert`, `chunk.frag`,
+   `overlay.vert`, `overlay.frag` through the stack.
+5. **Content.** `Content::new` loads every blocks file in load order (block ids follow that
+   order), builds the texture array, and resolves the blocks the game needs by name
+   (`base:grass`, `dirt`, `stone`, `sand`, `gravel`, `snow`, `water`, `log`, `leaves`,
+   `bedrock`). A missing one stops the game. Placeable blocks are all blocks except air and
+   bedrock; `base:stone` (`PLACE_BLOCK_NAME`) is selected at start. Log line
+   `Content: N blocks, M textures`.
+6. **Mod scripts.** `ModHost::start` runs each entry script once, in load order. One status
+   line per scripted mod; a failing script disables only its mod (warning).
+7. **Event loop.** Created with `ControlFlow::Poll`. `App::new` builds the `Terrain`
+   (seed `WORLD_SEED` = 1) and places the camera above `vox_world::spawn_point`.
+8. **Window and renderer** (`App::start`, on the first `resumed`):
+   - the window opens; with `--background` it does not take the focus;
+   - `create_renderer`, then `set_block_textures` (the CPU copy is dropped afterwards);
+   - the horizon is clamped (`view_distance::effective_horizon`, see
+     [Horizon and fog](#horizon-and-fog)); a note is printed if it was lowered;
+   - fog and far plane are set from the view radius and the horizon;
+   - `ChunkStreamer::new` starts the workers. No chunk is loaded yet: the first frames stream
+     them in, nearest first.
+9. **Exit.** The run summary is printed however the loop ended. An error stored in
+   `App::error` exits with failure.
+
+## One frame
+
+`App::redraw`, on every `RedrawRequested`:
+
+1. **Camera and body** (`update_camera`), with the frame time capped at `MAX_FRAME_TIME`
+   (0.1 s):
+   - walking and not paused: `Body::step` with the walk direction and jump, the camera follows
+     the eye;
+   - flying: the camera moves at `MOVE_SPEED` (40 blocks/s), clamped to `FLY_FLOOR` (-512) and
+     `FLY_CEILING` (544); the body follows the eye;
+   - `--fly`: always flies sideways at `FLY_SPEED` (160 blocks/s); the run ends after the
+     given seconds.
+2. **Streaming** (`stream`): see [Applying a frame of streaming](#applying-a-frame-of-streaming).
+3. **Selection**: number key and wheel steps since the last frame.
+4. **Edit** (`edit`): at most one queued edit, see [Editing](#editing).
+5. **Mod messages** are printed to stderr, tagged with the mod id.
+6. **Render**: `render_frame`, then `stats()`.
+7. **Metrics**: the frame is recorded; the HUD is rebuilt every `REFRESH_INTERVAL` (500 ms).
+
+Between frames (`about_to_wait`): without the frame limit the next redraw is requested at once
+(`Poll`). With the limit (L key) the loop sleeps until the next frame: `pacing::frame_interval`
+is twice the monitor refresh (`FRAMES_PER_REFRESH`), at most `MAX_FRAMES_PER_SECOND` (240),
+60 Hz when unknown. A minimized window sleeps until the next event.
+
+Input mode (`input_mode`): Esc opens and closes the menu; losing the focus opens it; gaining the
+focus does not close it. `--background` and `--fly` start in `AwaitingFocus` (no capture, no
+menu) until the first focus. Opening the menu forgets held keys. While paused the walking body
+stands still and the world keeps drawing.
+
+## Streaming
+
+The unit of full detail is a **column**: all chunks with one `(x, z)`. Of a column only its
+**span** is generated and meshed: the chunk layers that can show a face
+(`vox_world::column_span`). Below the span everything is solid, above it everything is air.
+Far away the unit is a **tile** of level 1 to `MAX_LOD_LEVEL` (4); a tile keeps only its mesh.
+
+### What is wanted (`area`, `lod`, `plan`)
+
+- `area::wanted`: the circle of columns within the view radius, nearest first.
+- `lod::select_tiles`: a quadtree over the horizon disc. Root tiles are level 4. A tile splits
+  while it is closer than `radius * SPLIT_RATIO_PER_RADIUS_CHUNK + SNAP_SLACK_TILES` tiles of
+  its own size, measured from the camera snapped to that level's grid. Leaves of level 0 are
+  columns; coarser leaves are tiles. Neighbouring leaves differ by at most one level.
+- Every layer in `tile_layers_in(level)` of a selected tile is a tile of its own and a job of
+  its own (layers under the sea are skipped).
+- `Plan` merges both. **Coverage rule:** a column is kept while it is a level-0 leaf, or while
+  it is within `radius + UNLOAD_MARGIN` and no selected tile covers it. A tile is kept only
+  while it is selected. A plan is built only when the camera enters another column.
+- With horizon 0 there are no tiles, only the circle.
+
+### Who does the work (`scheduler`, `tracker`, `workers`, `job`)
+
+- `Tracker<K, V>` (one for columns, one for tiles): queue, in flight, ready, loaded. A key is
+  forgotten only when the plan stops keeping it. Results for keys no longer in flight are
+  dropped.
+- `Scheduler::next_jobs`: sends the nearer of the next column and the next tile, while
+  in-flight plus ready is below the cap (`JOBS_PER_WORKER` x workers). Ties go to the column.
+- `Scheduler::take_loaded`: hands out at most `MAX_UPLOADS_PER_FRAME` non-empty meshes per
+  frame, columns first, tiles get the rest. A column with more meshes than the budget is taken
+  alone. Empty meshes cost nothing and are never uploaded.
+- `Workers`: a `std`-only pool, one thread per core minus one (at least one). Each worker keeps
+  one scratch `ChunkMesh`. A dead worker is `StreamError::WorkerStopped`, which ends the game.
+- `job::build_column`: generates the span (and the same layers of the four side columns once),
+  meshes each layer with its neighbours: the span's own chunks above and below, the solid
+  bedrock stand-in under the span, air above it. Marked `// HOT PATH`.
+- `job::build_tile`: `generate_lod_chunk`, then `build_tile_mesh_into` with the solid stand-in
+  below. The cells are dropped on the worker. Marked `// HOT PATH`.
+
+### Applying a frame of streaming
+
+`App::stream`, in this order:
+
+1. `ChunkStreamer::update(camera chunk)` returns `Changes`.
+2. Meshes of removed columns (every layer) and removed tiles leave the renderer first, so their
+   memory is freed before uploads.
+3. `editing::apply_streamed`:
+   - removed columns: their span, their `EditedChunks` entries and **every** chunk of the
+     column (also chunks an edit created) leave the world;
+   - loaded columns: span inserted; each chunk inserted **unless the world already has one at
+     that position** (the present chunk wins). Those positions are returned as `kept`.
+4. Column meshes are uploaded except for `kept` positions; tile meshes are uploaded.
+5. `create_chunks_beside_edits`: for each column that just arrived, in every layer under its
+   span where a side neighbour holds an **edited** chunk, the column's own chunk is generated
+   and both are remeshed. This closes the wall of a tunnel dug across the border.
+
+### Horizon and fog
+
+- `effective_horizon` takes the smallest of: the `--horizon` request, `lod::max_horizon_for`
+  the view radius (mesh budget), and `DepthMode::max_horizon` of the renderer
+  (`D24_MAX_HORIZON` = 1024 blocks without a 32-bit float depth buffer, no limit with reversed
+  Z).
+- `max_horizon_for` bisects in steps of `HORIZON_STEP_BLOCKS` (256) for the largest horizon
+  whose `mesh_cost` stays under `MAX_LEAVES` (3000) with a `LEAF_COUNT_SAFETY_PERCENT` (5)
+  margin.
+- `fog`: the end is the farther of `(radius - sqrt 2) * 32` (at least `MIN_FOG_END`, 32 blocks)
+  and `horizon - HORIZON_INSET_BLOCKS` (about 22.6). The start is `FOG_START_FRACTION` (0.6)
+  of the end. The far plane is the fog end plus `FAR_PLANE_MARGIN` (1 block), so the renderer's
+  frustum test skips what the fog would hide anyway.
+
+### Streaming constants
+
+| Constant | Value | Where |
+|---|---|---|
+| `DEFAULT_VIEW_RADIUS` | 8 chunks | `cli` |
+| `MAX_VIEW_RADIUS` | 16 chunks | `cli` |
+| `DEFAULT_HORIZON_BLOCKS` | 2048 | `streaming::lod` |
+| `MAX_HORIZON_BLOCKS` | 4096 | `streaming::lod` |
+| `MAX_LEAVES` | 3000 meshes | `streaming::lod` |
+| `HORIZON_STEP_BLOCKS` | 256 | `streaming::lod` |
+| `SPLIT_RATIO_PER_RADIUS_CHUNK` | 0.5 | `streaming::lod` |
+| `SNAP_SLACK_TILES` | 0.375 | `streaming::lod` |
+| `MIN_BALANCED_RADIUS` / `MAX_VIEW_RADIUS_CHUNKS` | 1 / 30 (selection clamp) | `streaming::lod` |
+| `UNLOAD_MARGIN` | 1 chunk | `streaming::area` |
+| `JOBS_PER_WORKER` | 2 | `streaming` |
+| `MAX_UPLOADS_PER_FRAME` | 4 meshes | `streaming` |
+| `FOG_START_FRACTION` | 0.6 | `view_distance` |
+| `FAR_PLANE_MARGIN` | 1.0 block | `view_distance` |
+
+## Editing
+
+The left button queues a break, F queues a place. `Controls::take_edit` hands out one per frame,
+break before place. The ray is cast only when an edit is queued.
+
+1. **Ray**: from the eye along the look direction, up to `REACH` (6 blocks), through
+   `editing::ray_sees`: the world's block; air in a missing chunk **above** a loaded column's
+   span; the liquid counts as air (dig and build under water); anything else (below a span, an
+   unloaded column) ends the ray without a hit.
+2. **Plan** (`editing::plan`):
+   - Break writes air into the hit block, unless it is in the bedrock row
+     (`is_protected`: `y == WORLD_FLOOR_Y`, -512). A refused break does nothing at all.
+   - Place writes the selected block into the cell in front of the hit face, unless the cell is
+     outside the world height (`contains_block_y`), overlaps the player's box, or the ray
+     started inside a block.
+3. **Player write** (`player_edit`): `create_chunks_for_edit` first generates the missing
+   chunks the edit touches, only inside the world's layers and only in loaded columns. If the
+   cell already held the block, nothing happens and no event is sent. Otherwise the chunk is
+   recorded in `EditedChunks` and the changed chunks (up to `MAX_CHANGED_CHUNKS`, 4) go into
+   `StaleChunks`.
+4. **Mods**: `ModHost::block_event` with `BlockBroken` (the old block) or `BlockPlaced` (the new
+   block). Every handler sees the world after the player's write.
+5. **Mod writes** (`apply_mod_edits`), in order: a protected cell or a no-op write is skipped;
+   missing chunks are created as for the player; a write outside loaded columns is skipped.
+   Mod writes send no events.
+6. **Remesh**: every stale chunk once, with `streaming::remesh`. A missing neighbour is the solid
+   stand-in under a loaded span, air above it, and generated only in an unloaded column. An
+   empty mesh removes the chunk from the renderer.
+7. An edit that created chunks prints `Edit: N chunks created, M remeshed in X ms`.
+
+Edits are not saved. An unloaded column drops its chunks, edits included; it is generated again
+when it returns.
+
+## Physics
+
+`Body` is an axis-aligned box: `PLAYER_WIDTH` 0.6, `PLAYER_HEIGHT` 1.8, eye
+`EYE_BELOW_TOP` 0.2 under the top. It moves one axis at a time (Y, then X, then Z) with an exact
+sweep, stops `SKIN` (0.001) short of a solid block and slides along walls. A frame is split into
+sub-steps of at most 1/60 s.
+
+What `is_solid` says, in this order:
+- below `WORLD_FLOOR_Y`: solid;
+- a column that is not loaded: solid at every height (the edge of the loaded area is a wall);
+- at or above `WORLD_CEILING_Y` (512): air;
+- a loaded block: solid unless air or the liquid;
+- a missing chunk in a loaded column: solid at or below the span's top layer, air above.
+
+| Constant | Value |
+|---|---|
+| `GRAVITY` | 32 blocks/s^2 |
+| `JUMP_SPEED` | 9 blocks/s (peak about 1.2 blocks) |
+| `WALK_SPEED` | 5 blocks/s |
+| `TERMINAL_VELOCITY` | 50 blocks/s |
+| `LIQUID_FALL_SPEED` | 3 blocks/s |
+| `SWIM_SPEED` | 4 blocks/s |
+| `LIQUID_WALK_FACTOR` | 0.6 |
+
+Liquid (`base:water`): not solid. In it the body sinks at most `LIQUID_FALL_SPEED`, walks at
+`WALK_SPEED * LIQUID_WALK_FACTOR`, and Space swims up; with the head out of the water Space is a
+full jump, so the player can climb onto a bank. G switches to walking only when the box is free
+of solid blocks; flying is always allowed.
+
+## Command line
+
+| Option | Effect |
+|---|---|
+| `--background` | open the window without taking the focus; start in `AwaitingFocus` |
+| `--view-radius N` | full-detail radius in chunks, 0 to `MAX_VIEW_RADIUS` (16), default 8 |
+| `--horizon BLOCKS` | tile horizon, 0 to `MAX_HORIZON_BLOCKS` (4096), default 2048; 0 means no tiles; may be lowered at start |
+| `--fly SECONDS` | fly sideways at `FLY_SPEED` (160 blocks/s), then quit |
+| `--pack DIR` | layer a pack over the mods' assets; repeatable, a later one wins |
+| `--mods DIR` | load mods from DIR instead of `mods/`; repeatable; a mod id may appear in one folder only |
+| `-h`, `--help` | print the usage |
+
+`--pack` and `--mods` refuse an empty value or one starting with `--`.
+
+## Controls
+
+| Input | Playing | Menu open |
+|---|---|---|
+| W A S D | move | W/S select up/down |
+| Space | fly up; walking: jump, swim up | - |
+| Shift (either) | fly down; walking: nothing | - |
+| Mouse motion | look (`LOOK_SENSITIVITY` 0.0025 rad/px) | hover selects a button |
+| Left button | break (not the click that focused the window) | use the button under the cursor |
+| F | place the selected block | - |
+| 1-9, Numpad 1-9 | select placeable block 1 to 9 (ignored with Ctrl, Alt, Shift or Super held) | - |
+| Wheel | cycle placeable blocks, wheel down is forward | - |
+| G | toggle walking | - |
+| L | toggle the frame limit | - |
+| F3 | show or hide the metrics panel | - |
+| Esc | open the menu | close the menu |
+| Up / Down, Enter | - | select, use the button |
+
+The right button has no use.
+
+## HUD
+
+The panel (top left, F3 hides it) is refreshed every 500 ms over the last 10 s of frames
+(`LIVE_WINDOW`). The crosshair shows while playing; the menu replaces it while paused.
+
+| Line | Meaning |
+|---|---|
+| `FPS` | frames divided by the time they took (`measuring...` before the first frame) |
+| `1% low`, `0.1% low` | FPS over the slowest 1% and 0.1% of frames (at least one frame) |
+| `Frame` | average and worst interval between frames |
+| `Work` | average and worst time spent producing a frame, GPU wait included |
+| `GPU` | average GPU time, an upper bound (`<=`), or `n/a` |
+| `Drawn` | meshes drawn and triangles in the last frame |
+| `Columns` | columns loaded and still queued |
+| `Tiles` | tiles loaded and still queued |
+| `Limit` | frame limit on or off |
+| `Keys`, `Edit` | key reminders |
+| `Place` | the selected block (name without `mod:`) |
+
+Console: the first time nothing is queued, one line gives the fill time, mesh count and memory,
+average job and upload times and the worker count. At exit the run summary adds triangles per
+tile level, the horizon, loaded counts, mesh memory and how often columns or tiles were waiting
+after the first fill.
+
+## Performance mechanisms
+
+- Generation and meshing run on worker threads; the main thread only uploads.
+- Only the span of a column is generated, stored and meshed.
+- Far terrain is LOD tiles; the selection is capped by a mesh budget (`MAX_LEAVES`).
+- Jobs go nearest first; uploads are capped per frame; removals come before uploads.
+- Hysteresis (`UNLOAD_MARGIN`) stops rows from reloading at every chunk border.
+- Plans are rebuilt only when the camera changes column.
+- Workers reuse one scratch mesh; only the final exact-size copy is allocated.
+- Edits remesh each changed chunk once; `remesh` uses spans instead of generating neighbours.
+- `ModHost::block_event` costs nothing when no mod handles the event.
+- The far plane sits just past the fog end, so the renderer culls what fog hides.
+- The block ray is cast only when an edit was asked for.
+
+## Limits
+
+- Edits are not saved.
+- Inside the horizon columns have no hysteresis where tiles exist: crossing a level-1 border
+  swaps leaves, and the ground they cover shows holes until the new ones arrive. A column just
+  beyond the radius that a tile now covers is dropped at once, edits included.
+- A mesh built next to an unloaded column does not know later writes there: a seam can show at
+  the edge of the loaded area.
+- The built-in pack and mods folder are found from the source tree at build time
+  (`WORKSPACE_ROOT`); a copied executable does not find them.
+- Physics keeps sub-block precision to about 4000 blocks from the origin (`SKIN`).
+- `MAX_UPLOADS_PER_FRAME` is provisional until the upload cost is measured.
+
+## Tests
+
+- Unit tests in every pure module; streaming tests run real workers on a small radius
+  (`streaming::test_blocks::SEED` = 273).
+- `startup` and `content` tests use fixtures in `tests/fixtures/` (`mods/ruby`, `missing/lonely`,
+  `cycle/ping`, `cycle/pong`).
+- `tests/startup_errors.rs` runs the built binary with a missing dependency and checks it exits
+  with an error before a window opens.
+- No test opens a window.
+
+Why it is built this way: decisions 0010 (streaming), 0011 (editing), 0012 (physics),
+0013 (packs and content), 0014 (mods), 0015 (deep world, LOD, fog), 0016 (input and menu),
+0017 (landscape and water) in [`docs/decisions/`](../decisions/).

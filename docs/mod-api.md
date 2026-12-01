@@ -4,8 +4,8 @@ The API a mod script sees, version **1.0** (`vox.api_version`). Decision 0014 ex
 design; this page is the reference and changes in the same PR as the API. A new function, event
 or field is a minor version; removing or changing anything is a major version.
 
-Status: the game runs mod scripts and sends block events (steps S4 and S5 of decision 0014).
-Capabilities are granted by declaring them in `mod.json`; there is no grant screen yet (S6).
+The game runs mod scripts and sends them block events. Capabilities are granted by declaring
+them in `mod.json`; there is no grant screen.
 
 A complete example is `examples/mods/example_pillar`: placed stone grows into a small pillar,
 and breaking stone takes the stone above it down. Run it with
@@ -87,13 +87,15 @@ later call raises an error (`a destructed callback ... was called`).
 
 ### `world:get_block(x, y, z)`
 The name of the block at the world block position, such as `"core:air"` or `"base:stone"`, or
-`nil` if that chunk is not loaded (the world is only loaded around the player, and only a
-layer of it vertically). Needs the capability `world.read`.
+`nil` if that chunk is not loaded. The world is loaded only around the player, and vertically
+only the chunk layers near the surface plus the chunks a dig has reached: the open air above
+them and the rock below them read as `nil`, not as `"core:air"` or stone. Needs the capability
+`world.read`.
 
 ### `world:set_block(x, y, z, name)`
 Queues writing the block `name` at the position (see [Events](#events) for when it is
-applied). Returns `true`, or `false` if the chunk is not loaded (nothing is queued). Needs the
-capability `world.write`.
+applied). Returns `true`, or `false` if the chunk is not loaded, in the same sense as
+`get_block` (nothing is queued). Needs the capability `world.write`.
 
 ### Arguments
 Call both with a colon (`world:get_block`). Coordinates are integers from -2147483648 to
@@ -171,7 +173,7 @@ they read or write, one per element the table functions visit, at least one
 per repetition of `string.rep`, and for `table.sort` one per byte of every string element per
 comparison. A loop over a long string therefore runs out like any other loop.
 
-## Known gaps (residual risks, measured in step S7)
+## Known gaps (residual risks)
 
 These are not charged by their real cost. They cannot reach outside the mod, and the time limit
 stops a loop of them, but only at its next check, so one call can run longer than the limit
@@ -183,4 +185,4 @@ before the mod is disabled:
   metatable has a long `__name`, and copying many values through `...`, `select`, calls or
   host functions.
 
-All values are provisional and are fixed by measurement on a low-end device (step S7).
+All values are provisional until they are measured on a low-end device.

@@ -1,5 +1,7 @@
 # 0006. A world of many chunks
 
+Superseded in part by 0015 (the world now has a floor and a ceiling) and 0017 (the terrain rules).
+
 Status: accepted.
 
 ## Context
