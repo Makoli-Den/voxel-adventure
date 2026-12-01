@@ -329,8 +329,8 @@ void main() { broken }
         }
     }
 
-    /// The built-in `chunk.frag` computes the fog exactly as the Rust copy in `crate::view`'s
-    /// tests (`fog_amount`) does, which pins the meaning of the pushed fog values. Compared
+    /// The built-in `chunk.frag` computes the fog exactly as the Rust copy in `crate::view`
+    /// (`fog_amount`, behind `Fog::amount`) does, which pins the meaning of the pushed fog values. Compared
     /// with all whitespace removed, so formatting does not matter.
     #[test]
     fn built_in_chunk_fog_matches_the_documented_formula() {
@@ -341,7 +341,9 @@ void main() { broken }
             .collect();
         for expression in [
             "floatt=clamp((distance-frame.fog.x)*frame.fog.z,0.0,1.0);",
-            "returnt*t*(3.0-2.0*t);",
+            "floatedge=t*t*(3.0-2.0*t);",
+            "floathaze=1.0-exp2(-distance*distance*frame.fog.w);",
+            "return1.0-(1.0-haze)*(1.0-edge);",
             "mix(texel*v_shade,frame.fog_color.rgb,fog_amount(length(v_offset)))",
         ] {
             assert!(source.contains(expression), "chunk.frag lacks {expression}");

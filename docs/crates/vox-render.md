@@ -17,7 +17,7 @@ internals (object ownership, synchronisation, memory, texture upload) are on
 |---|---|---|
 | Tile meshes | packed quads `&[vox_world::ChunkQuad]` plus `face_quads` with a `vox_world::TilePos` | the mesher in `vox-world` (`ChunkMesh::pack_quads_into`, called by the game) |
 | Camera | `CameraView { view_projection, position }` | the game |
-| Fog | `Fog { start, end }` | the game |
+| Fog | `Fog { start, end, haze_half_distance }` | the game |
 | Overlay | `&[OverlayRect]` | the game (HUD, menus, text as rectangles) |
 | Block textures | `TextureLayers { size, layer_count, pixels }` | the game, from resource packs |
 | Shaders | `ShaderSources` (GLSL text plus a name per stage) | the game, from resource packs |
@@ -50,7 +50,7 @@ outlives the surface.
 | `set_tile_mesh(tile, &quads, face_quads)` | Adds or replaces the mesh of a chunk (`TilePos::chunk(pos)`, level 0) or a level-of-detail tile, given as packed 8-byte quads (`ChunkQuad`) grouped by face in `Face::ALL` order, `face_quads[i]` of each. Cells count **cells** of the tile, `0..=32` per axis at the corners; a cell is `vox_world::cell_size(level)` blocks. No quads removes the entry. Copies the quads on the calling thread into a free range of the mesh pool (section 4); the replaced range returns to the pool a few frames later. Waits for the GPU only when the pool is full (then it waits for idle, returns every retired range and tries once more). Errors: `RenderError::InvalidMesh` (`face_quads` not adding up to the quads, more than `MAX_MESH_QUADS` = 98,304 quads), `RenderError::OutOfMeshMemory` (no free range even after the wait, or a new tile beyond `MAX_MESHES` = 8,192), or a backend error from the wait. **On error the previous mesh is kept.** |
 | `remove_tile_mesh(tile)` | Removes the mesh if there is one and retires its pool range. Never waits, no driver call. |
 | `set_camera(&CameraView)` | `view_projection` is column-major (`glam::Mat4::to_cols_array_2d()`), **without translation** (camera at the origin), mapping to Vulkan clip space (Y down, depth 0..1) with the depth direction `depth_mode()` reports. `position` is the eye in blocks (`f32`). Default: identity at the origin. |
-| `set_fog(Fog)` | Faces fade into the sky colour between `start` and `end` blocks (radial distance). Off unless `Fog::is_enabled` (finite, `end > start`, finite inverse span). Default `Fog::OFF`. The overlay is never fogged. |
+| `set_fog(Fog)` | Faces fade into the sky colour with the radial distance: a haze, half at `haze_half_distance` blocks, plus an edge fade between `start` and `end`. The edge fade is off unless `Fog::is_enabled` (finite, `end > start`, finite inverse span); the haze is off unless `haze_half_distance` is positive with a finite, non-zero `1 / haze_half_distance^2`. `Fog::amount(distance)` gives the fraction the built-in shader fogs. Default `Fog::OFF`. The overlay is never fogged. |
 | `depth_mode()` | `DepthMode::Reversed` or `DepthMode::Standard`, fixed for the renderer's life. The game builds its projection to match and keeps its horizon within `DepthMode::max_horizon()`. |
 | `set_overlay(&[OverlayRect])` | Replaces the overlay. Window pixels from the top-left, drawn in slice order, blended by alpha, re-mapped every frame to the current size. Rectangles with width or height `<= 0` are skipped; an empty slice (or nothing with area) removes the overlay. Never waits. Errors: `RenderError::InvalidOverlay` (a non-finite coordinate or size, more than `u32::MAX / 6` rectangles, out of memory) or a backend error. **The previous overlay is kept on error.** |
 | `set_block_textures(&TextureLayers)` | Replaces the texture array. RGBA8, square power-of-two layers, base level only; the renderer builds the mips. **Waits for the GPU twice**: for its own upload fence, then for device idle before the swap. Meant for startup and pack reloads. Errors: `RenderError::InvalidTextures` (size not a power of two or above `TextureLayers::MAX_SIZE` = 256, layers 0 or above `TextureLayers::MAX_LAYERS` = 256 or the device limit, wrong pixel length, mip chain out of memory) before any GPU allocation; or a backend error. **The previous textures stay bound on error.** Until first called, a 2x2 magenta and black checker (`MISSING_SIZE`) is bound. |
@@ -124,17 +124,21 @@ once per frame):
 | Bytes | Constant | GLSL | Content |
 |---|---|---|---|
 | 0..64 | (offset 0) | `mat4` | view-projection without translation, column-major |
-| 64..80 | `FOG_OFFSET` | `vec4` | fog start, end, `1 / (end - start)`, 0; all zero when off |
+| 64..80 | `FOG_OFFSET` | `vec4` | edge start, end, `1 / (end - start)` (all three zero when the edge fade is off), `1 / haze_half_distance^2` (zero for no haze) |
 | 80..96 | `FOG_COLOR_OFFSET` | `vec4` | fog colour = `SKY_COLOR` |
 
 `PUSH_CONSTANT_SIZE` = 96, within `GUARANTEED_PUSH_CONSTANT_SIZE` = 128 (checked at compile
 time). The per-draw origin lives in the draws storage buffer (binding 3), not in push
 constants. The overlay range is 8 bytes (`vec2` image size), vertex stage only.
 
-**Fog.** The built-in `chunk.frag` computes `t = clamp((distance - fog.x) * fog.z, 0, 1)`,
-then `t * t * (3 - 2t)` (smoothstep), with `distance = length(v_offset)` (radial), and mixes
-towards `fog_color`. With fog off `fog.z` is 0, so the amount is 0 without a branch. Because
-the fog colour equals the clear colour, a fully fogged face looks like sky.
+**Fog.** The built-in `chunk.frag` computes, with `distance = length(v_offset)` (radial):
+- the edge: `t = clamp((distance - fog.x) * fog.z, 0, 1)`, then `edge = t * t * (3 - 2t)`
+  (smoothstep);
+- the haze: `haze = 1 - exp2(-distance * distance * fog.w)`;
+- the amount `1 - (1 - haze) * (1 - edge)`, mixed towards `fog_color`.
+
+With the edge fade off `fog.z` is 0 and without haze `fog.w` is 0, so each part is 0 without
+a branch. Because the fog colour equals the clear colour, a fully fogged face looks like sky.
 
 **Depth mode.** At startup the first depth format from `D32_SFLOAT`, `X8_D24_UNORM_PACK32`,
 `D24_UNORM_S8_UINT` that supports depth attachments is chosen (`DEPTH_CANDIDATES`).
@@ -286,6 +290,7 @@ Limits:
 | Overlay as one batch of rectangles | renderer knows nothing about text | [0009](../decisions/0009-overlay-rectangles.md) |
 | Texture array, UVs from positions, separate image and sampler, CPU mips | one bind for all blocks; naga limits | [0013](../decisions/0013-resources-and-textures.md) |
 | Camera-relative drawing, fog, per-direction culling, tile meshes with cell size, reversed Z on `D32_SFLOAT` | precision and a far horizon at low cost | [0015](../decisions/0015-deep-world-and-far-horizon.md) |
+| Fog as a light haze by distance plus a narrow edge fade | near terrain clear at every horizon, no visible edge | [0019](../decisions/0019-far-horizon.md) |
 
 ## 8. Limits and known gaps
 

@@ -1002,3 +1002,26 @@ even with the buddy blocks' rounding (at most twice the payload).
 **Not verified:** no Khronos validation layer is installed on this machine, so the step has no
 validation-layer run. The allocation count (4 for meshes) follows from the code, not from a
 driver query.
+
+## Haze and edge fade (2026-12-01, step 4d of decision 0019)
+
+The fog became a haze by distance (`HAZE_HALF_DISTANCE` = 6144 blocks) plus an edge fade over
+the last 15 percent before the fog end (`EDGE_FADE_FRACTION`), one `exp2` more per fragment.
+Command line: `vox-game.exe --background --route --view-radius 8 --horizon H`, H = 2048 and
+4096, release build, RTX 4070 SUPER, three runs each, alternating with a build of `main`.
+
+| Horizon | Chunk pass flying, `main` | Chunk pass flying, 4d | Turning, `main` | Turning, 4d |
+|---|---|---|---|---|
+| 2048 | 0.064-0.065 ms | 0.064 ms | 0.073-0.074 ms | 0.073 ms |
+| 4096 | 0.074-0.075 ms | 0.075-0.076 ms | 0.081-0.084 ms | 0.083-0.084 ms |
+
+The chunk pass is the same within the print resolution. Single worst frames of 23 ms (4d, 4096,
+flying), 41.7 ms (`main`, 4096, turning) and 469.5 ms (4d, 4096, turning) appeared once each;
+the other runs stayed at 2-10.5 ms. *Hypothesis, not isolated:* the machine, since the change is
+in the fragment shader only and the CPU work per frame did not change.
+
+**The value by eye.** Decision 0019 proposed 8192 blocks. From 300 blocks up at horizon 2048 that
+gave about 4 percent at the edge, and the terrain ran clear into the narrow edge fade; 6144
+(7 percent at 2048, 26 percent at 4096) hazes far mountains softly with no visible edge, and
+near terrain stays as clear as before. The start view looks the same as `main` (the near
+mountain is well inside both fogs).

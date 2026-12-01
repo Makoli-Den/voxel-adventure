@@ -60,15 +60,18 @@
 //! | byte   | content                                                         | GLSL   |
 //! |--------|-----------------------------------------------------------------|--------|
 //! | 0..64  | the camera's view-projection without its translation, column-major | `mat4` |
-//! | 64..80 | fog: `x` start, `y` end (blocks from the camera), `z` `1 / (end - start)`, `w` 0 | `vec4` |
+//! | 64..80 | fog: `x` edge start, `y` edge end (blocks from the camera), `z` `1 / (end - start)`, `w` `1 / haze_half_distance^2` | `vec4` |
 //! | 80..96 | fog colour, `rgb` the sky colour the frame is cleared to, `a` 1  | `vec4` |
 //!
 //! - **Fog:** the fraction of a fragment's colour replaced by the fog colour is
-//!   `smoothstep(start, end, distance)`, with `distance` the straight-line (radial) distance
-//!   from the camera, so the fog does not change when the camera turns. `z` saves the
-//!   division and is 0 while fog is off (`start` and `end` are 0 then): a shader that
-//!   computes `clamp((distance - x) * z, 0, 1)` needs no special case. Do not call GLSL
-//!   `smoothstep(x, y, ...)` directly, it is undefined while fog is off.
+//!   `1 - (1 - haze) * (1 - edge)`, with `distance` the straight-line (radial) distance from
+//!   the camera, so the fog does not change when the camera turns (`crate::Fog`).
+//!   - `edge = smoothstep(start, end, distance)`. `z` saves the division and is 0 while the
+//!     edge fade is off (`start` and `end` are 0 then): a shader that computes
+//!     `clamp((distance - x) * z, 0, 1)` needs no special case. Do not call GLSL
+//!     `smoothstep(x, y, ...)` directly, it is undefined while the edge fade is off.
+//!   - `haze = 1 - exp2(-distance * distance * w)`: half at `haze_half_distance`, 0 when `w`
+//!     is 0 (no haze).
 //! - **Fog colour:** equal to the clear colour, so a fully fogged face cannot be told from
 //!   the sky and the end of the loaded terrain is invisible.
 //!
