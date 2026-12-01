@@ -94,8 +94,9 @@ window, the renderer and the threads.
 5. **Mod messages** are printed to stderr, tagged with the mod id.
 6. **Render**: `render_frame`, then `stats()`.
 7. **Metrics**: the frame is recorded; the HUD is rebuilt every `REFRESH_INTERVAL` (500 ms).
-   With `--route` the first frame of each new route second prints the previous second's line,
-   and the game quits once the route time reaches `ROUTE_SECONDS`.
+   With `--route` the first frame of each new route second stores the previous second's line
+   (`App::route_lines`, printed at exit, see [HUD](#hud)), and the game quits once the route
+   time reaches `ROUTE_SECONDS`.
 
 Between frames (`about_to_wait`): without the frame limit the next redraw is requested at once
 (`Poll`). With the limit (L key) the loop sleeps until the next frame: `pacing::frame_interval`
@@ -375,7 +376,9 @@ The panel (top left, F3 hides it) is refreshed every 500 ms over the last 10 s o
 | `Keys`, `Edit` | key reminders |
 | `Place` | the selected block (name without `mod:`) |
 
-Console: with `--route`, one line per route second: FPS, average frame interval and the
+Console: with `--route`, one line per route second, all printed at exit before the run summary
+(a write to a redirected standard output blocked a frame for 76-242 ms every few seconds, which
+the route measured as its own stalls): FPS, average frame interval and the
 second's worst one, average `work`, average renderer recording time
 (`RenderStats::cpu_record_time`), average GPU time with its chunk-pass and overlay parts (over
 the frames that had one), and the meshes and triangles of the second's last frame. The first

@@ -1047,3 +1047,29 @@ level borders is 0.7565 blocks against 1.2945 (a cap of 1: 0.6635, a cap of 4: 0
 Worst flying frames were 2.6 to 9.4 ms in all runs except single frames of 337 ms and 470 ms
 (2 of 5 runs of 4c3 at 2048) and 231 ms (1 of 3 runs of `main` at 4096); the 4d section above
 saw the same kind of spike on both builds. *Hypothesis, not isolated:* the machine.
+
+## Route stalls: the console line (2026-12-01, step 4f of decision 0019)
+
+Single frames of 230-474 ms appeared in route runs on `main` and on branches since phase 3 (see
+the sections above). A temporary probe (reverted) timed every part of a frame (camera,
+streaming update, removals, `apply_streamed`, uploads, `render_frame` split into fence wait,
+acquire, recording, submit and present, then the metrics and HUD) and kept the frames over
+6 ms in memory, printed at exit. Release build, RTX 4070 SUPER, `--background --route
+--view-radius 8 --horizon H`, hidden console, 12 runs at 2048 and 4096.
+
+- **Cause: the route's `println!`.** Every frame over 30 ms but one spent its time in the
+  `println!` of the per-second `Route` line: 76, 103, 105, 235, 235 and 242 ms, about every
+  6 s within a run (11.7, 17.7, 31.8 s). Standard output is redirected to a file, and the
+  write blocked the main thread. Streaming, uploads and `render_frame` stayed under 1 ms on
+  those frames. An earlier probe that printed with `eprintln!` itself caused thousands of
+  such frames.
+- **Fix:** the route keeps its lines in memory (`App::route_lines`) and prints them at exit,
+  before the run summary.
+- **After the fix**, 6 runs (3 at 2048, 3 at 4096): worst flying frame 7.3-8.2 ms, worst
+  frame of the whole run 8.7-9.8 ms, against 3 of 6 probed runs with a 76-242 ms frame
+  before.
+- **Not ours:** the remaining frames of 6-8 ms (170 in 6 runs) wait in
+  `vkAcquireNextImageKHR` (7.8-8.0 ms), the driver or the compositor handing out the next
+  swapchain image to an uncapped background window. One frame of 35 ms was spent outside
+  `redraw` (31 ms between two frames, in the event loop or the OS). The 9-12 ms frame at
+  about 0.45 s is the first `render_frame` calls of the hold.
