@@ -62,23 +62,25 @@ impl CameraView {
     }
 }
 
-/// Distance fog, as [`crate::Renderer::set_fog`] takes it: faces fade into the sky colour
-/// with the straight-line distance from the camera, in blocks. Two parts combine:
+/// Distance fog, as [`crate::Renderer::set_fog`] takes it: faces fade into [`Self::color`]
+/// with the straight-line distance from the camera, in blocks. The renderer also clears the
+/// background with that colour, so a fully fogged face looks exactly like what is behind it.
+/// Two parts combine:
 ///
 /// - **Edge fade:** `edge = smoothstep(start, end, distance)`, none before [`Self::start`],
 ///   all of it from [`Self::end`] on. It hides where the drawn terrain ends.
 /// - **Haze:** `haze = 1 - exp2(-(distance / haze_half_distance)^2)`, half the colour at
 ///   [`Self::haze_half_distance`]. It depends on the distance only, not on the horizon.
 ///
-/// The fraction of the colour replaced by the sky is `1 - (1 - haze) * (1 - edge)`.
+/// The fraction of the colour replaced by the fog colour is `1 - (1 - haze) * (1 - edge)`.
 ///
 /// ```
 /// use vox_render::Fog;
 ///
-/// let fog = Fog { start: 100.0, end: 200.0, haze_half_distance: 0.0 };
+/// let fog = Fog { start: 100.0, end: 200.0, haze_half_distance: 0.0, color: Fog::SKY_COLOR };
 /// assert!(fog.is_enabled());
 /// assert!(!Fog::OFF.is_enabled());
-/// assert!(!Fog { start: 200.0, end: 100.0, haze_half_distance: 0.0 }.is_enabled());
+/// assert!(!Fog { start: 200.0, end: 100.0, ..Fog::OFF }.is_enabled());
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fog {
@@ -91,14 +93,22 @@ pub struct Fog {
     /// is a positive finite number whose `1 / haze_half_distance^2` is a positive finite
     /// number too. Independent of the edge fade: haze alone is allowed.
     pub haze_half_distance: f32,
+    /// The colour faces fade into and the background is cleared with, linear RGB from 0 to 1.
+    pub color: [f32; 3],
 }
 
 impl Fog {
-    /// No fog: the renderer's state until [`crate::Renderer::set_fog`] is called.
+    /// The light blue of the open sky: the colour of [`Self::OFF`], for a fog seen from the
+    /// air.
+    pub const SKY_COLOR: [f32; 3] = [0.53, 0.81, 0.92];
+
+    /// No fog, in front of the sky: the renderer's state until [`crate::Renderer::set_fog`]
+    /// is called.
     pub const OFF: Self = Self {
         start: 0.0,
         end: 0.0,
         haze_half_distance: 0.0,
+        color: Self::SKY_COLOR,
     };
 
     /// Whether the edge fade does anything: both distances are finite numbers and `end` lies
@@ -119,6 +129,14 @@ impl Fog {
         [self.start, self.end, (self.end - self.start).recip(), haze]
     }
 
+    /// The fog colour `vec4` of the chunk push constants and the colour clear value: the same
+    /// value, so fully fogged pixels equal the background. Alpha is 1, which the water's
+    /// blend relies on to keep the image opaque.
+    pub(crate) fn color_values(&self) -> [f32; 4] {
+        let [r, g, b] = self.color;
+        [r, g, b, 1.0]
+    }
+
     /// `1 / haze_half_distance^2`, or 0 when that is not a positive finite number.
     fn haze_inverse_square(&self) -> f32 {
         let inverse = (self.haze_half_distance * self.haze_half_distance).recip();
@@ -126,14 +144,14 @@ impl Fog {
         if valid { inverse } else { 0.0 }
     }
 
-    /// The fraction of a colour the built-in `chunk.frag` replaces by the sky at `distance`
+    /// The fraction of a colour the built-in `chunk.frag` replaces by the fog colour at `distance`
     /// blocks from the camera, from 0 (none) to 1 (all), so callers can check their fog
     /// without a GPU.
     ///
     /// ```
     /// use vox_render::Fog;
     ///
-    /// let fog = Fog { start: 100.0, end: 200.0, haze_half_distance: 1000.0 };
+    /// let fog = Fog { start: 100.0, end: 200.0, haze_half_distance: 1000.0, ..Fog::OFF };
     /// assert_eq!(fog.amount(0.0), 0.0);
     /// assert_eq!(fog.amount(200.0), 1.0);
     /// ```
@@ -165,7 +183,7 @@ mod tests {
     const EDGE_ONLY: Fog = Fog {
         start: 100.0,
         end: 300.0,
-        haze_half_distance: 0.0,
+        ..Fog::OFF
     };
 
     /// Distance of the far plane of the test cameras, in blocks.
@@ -272,6 +290,7 @@ mod tests {
             start: 1000.0,
             end: 2000.0,
             haze_half_distance: 4000.0,
+            ..Fog::OFF
         }
         .push_values();
         assert_eq!(fog_amount(values, 0.0), 0.0);
@@ -302,32 +321,32 @@ mod tests {
             Fog {
                 start: 300.0,
                 end: 100.0,
-                haze_half_distance: 0.0,
+                ..Fog::OFF
             },
             Fog {
                 start: f32::NAN,
                 end: 100.0,
-                haze_half_distance: 0.0,
+                ..Fog::OFF
             },
             Fog {
                 start: f32::NEG_INFINITY,
                 end: 100.0,
-                haze_half_distance: 0.0,
+                ..Fog::OFF
             },
             Fog {
                 start: 0.0,
                 end: f32::INFINITY,
-                haze_half_distance: 0.0,
+                ..Fog::OFF
             },
             Fog {
                 start: -f32::MAX,
                 end: f32::MAX,
-                haze_half_distance: 0.0,
+                ..Fog::OFF
             },
             Fog {
                 start: 0.0,
                 end: f32::MIN_POSITIVE / 8.0,
-                haze_half_distance: 0.0,
+                ..Fog::OFF
             },
         ];
         for fog in broken {
@@ -335,6 +354,17 @@ mod tests {
             assert_eq!(fog.push_values(), [0.0; 4], "{fog:?}");
             assert_eq!(fog_amount(fog.push_values(), 1.0e9), 0.0, "{fog:?}");
         }
+    }
+
+    #[test]
+    fn the_fog_colour_is_pushed_and_cleared_opaque() {
+        let fog = Fog {
+            color: [0.1, 0.2, 0.3],
+            ..EDGE_ONLY
+        };
+        assert_eq!(fog.color_values(), [0.1, 0.2, 0.3, 1.0]);
+        let [r, g, b] = Fog::SKY_COLOR;
+        assert_eq!(Fog::OFF.color_values(), [r, g, b, 1.0]);
     }
 
     #[test]

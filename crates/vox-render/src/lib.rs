@@ -113,12 +113,13 @@ pub trait Renderer {
     /// identity matrix at the world origin is used.
     fn set_camera(&mut self, camera: &CameraView);
 
-    /// Sets the distance fog of the next frames, see [`Fog`]: chunk faces fade into the sky
-    /// colour, which the frame is cleared to: a haze by distance plus an edge fade between
+    /// Sets the distance fog of the next frames, see [`Fog`]: chunk faces fade into
+    /// [`Fog::color`], which the frame is cleared to: a haze by distance plus an edge fade between
     /// `start` and `end` blocks from the camera, so terrain that ends at `end` has no visible
     /// edge. An edge fade that is not [`Fog::is_enabled`] (for example `end <= start`) is off,
     /// and so is a haze distance that is not positive; [`Fog::OFF`] is the state until this is
-    /// called. The overlay is never fogged.
+    /// called. The overlay is never fogged. Cheap (it only stores the value), so it may be
+    /// called every frame.
     fn set_fog(&mut self, fog: Fog);
 
     /// How this renderer maps distance to depth; fixed for its whole life. The game builds

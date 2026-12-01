@@ -30,7 +30,7 @@ window, the renderer and the threads.
 | `metrics` | `FrameHistory`, `Summary` (FPS and lows) |
 | `route` | `Route`: the `--route` benchmark flight and its per-second figure lines |
 | `pacing` | `frame_interval`, `MAX_FRAME_TIME` |
-| `view_distance` | `effective_horizon`, `fog`, `far_plane` |
+| `view_distance` | `effective_horizon`, `fog`, `eye_fog`, `far_plane` |
 | `mod_scripts` | console lines for mod statuses and messages |
 | `streaming` | `ChunkStreamer` and its parts (see [Streaming](#streaming)) |
 
@@ -211,8 +211,13 @@ keys (`Plan::branches`), so a stale tile of level 7 costs a few lookups, not one
   and `horizon - HORIZON_INSET_BLOCKS` (about 22.6). The edge fade covers the last
   `EDGE_FADE_FRACTION` (0.15) before the end. A haze by distance alone, the same at every
   horizon, hides half a colour at `HAZE_HALF_DISTANCE` (6144 blocks): about 7 percent at
-  2,048 blocks and 26 percent at 4,096. The far plane is the fog end plus `FAR_PLANE_MARGIN` (1 block), so the renderer's
+  2,048 blocks and 26 percent at 4,096. The colour is `Fog::SKY_COLOR`. The far plane is the fog end plus `FAR_PLANE_MARGIN` (1 block), so the renderer's
   frustum test skips what the fog would hide anyway.
+- `eye_fog`, every frame in `update_camera`: when the block at the eye's cell is the liquid,
+  the fog keeps its edge fade but takes `UNDERWATER_FOG_COLOR` (`[0.06, 0.20, 0.32]`) and a
+  haze half at `UNDERWATER_HAZE_HALF_DISTANCE` (12 blocks); otherwise it is the air fog. The
+  renderer clears with the fog colour, so under water the sky is water too. No hysteresis: the
+  eye's cell changes exactly at the drawn surface.
 
 ### Settings
 

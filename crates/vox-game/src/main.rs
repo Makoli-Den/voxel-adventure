@@ -307,8 +307,8 @@ struct App {
     /// The horizon in blocks the game streams tiles to: the option, lowered for the mesh
     /// budget and the depth buffer when the renderer starts (0: no tiles).
     horizon: i32,
-    /// The fog, set from the view radius and the horizon: it ends where the drawn terrain may
-    /// end.
+    /// The fog in the air, set from the view radius and the horizon: it ends where the drawn
+    /// terrain may end. Under water the renderer gets [`view_distance::eye_fog`] instead.
     fog: Fog,
     /// Distance of the camera's far plane in blocks, just beyond the fog end.
     far_plane: f32,
@@ -548,8 +548,10 @@ impl App {
             return;
         };
         let view = self.camera_view(size.width, size.height);
+        let fog = view_distance::eye_fog(self.fog, &self.world, self.liquid, view.position);
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_camera(&view);
+            renderer.set_fog(fog);
         }
     }
 
