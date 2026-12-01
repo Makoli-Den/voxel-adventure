@@ -33,9 +33,11 @@ pub struct RenderStats {
     /// A mesh (chunk or tile) in view whose faces all look away from the camera
     /// (per-direction culling) gets no draw and is not counted.
     pub meshes_drawn: usize,
-    /// Draw calls of meshes (chunk or tile) in that frame: one to three per mesh, one for each
-    /// contiguous run of the face directions that can face the camera (per-direction
-    /// culling); the overlay's draw is not counted.
+    /// Draw calls of meshes (chunk or tile) in that frame, as the GPU API sees them: one
+    /// indirect call for the whole frame on a device with multi-draw indirect, otherwise one
+    /// direct call per draw command (one to three per mesh, one for each contiguous run of the
+    /// face directions that can face the camera; per-direction culling). The overlay's draw is
+    /// not counted.
     pub draw_calls: usize,
     /// Triangles in that frame: the sum over its draws of the index count divided by
     /// three (the meshes are triangle lists), saturating at `u64::MAX`. Only the face
@@ -67,6 +69,11 @@ pub struct RenderStats {
     /// The rest of [`Self::gpu_time`] after the last mesh draw: the overlay and the end of the
     /// render pass. `gpu_chunk_time + gpu_overlay_time == gpu_time`.
     pub gpu_overlay_time: Option<Duration>,
+    /// CPU time the renderer spent on the most recently recorded frame from culling to the end
+    /// of its command buffer: the frustum and per-direction tests, the draw list, writing it
+    /// for the GPU and recording the commands. Not the fence wait, the image acquisition or
+    /// the submit.
+    pub cpu_record_time: Duration,
 }
 
 impl RenderStats {
@@ -77,13 +84,12 @@ impl RenderStats {
         self.meshes_drawn += 1;
     }
 
-    /// Counts one indexed draw with `index_count` indices of a mesh of a tile of `level`
-    /// (0 for a chunk). A level above [`MAX_LOD_LEVEL`] counts as [`MAX_LOD_LEVEL`], as
-    /// `vox_world::TilePos` clamps it.
-    // HOT PATH: runs for every draw every frame; one increment and two saturating adds.
+    /// Counts the triangles of one draw command with `index_count` indices of a mesh of a tile
+    /// of `level` (0 for a chunk). A level above [`MAX_LOD_LEVEL`] counts as
+    /// [`MAX_LOD_LEVEL`], as `vox_world::TilePos` clamps it. The draw calls are counted apart,
+    /// once the submission path is known.
+    // HOT PATH: runs for every draw every frame; two saturating adds.
     pub(crate) fn count_draw(&mut self, level: u8, index_count: u32) {
-        // Cannot overflow: a mesh has at most a few draws, and the meshes live in memory.
-        self.draw_calls += 1;
         let triangles = u64::from(index_count / INDICES_PER_TRIANGLE);
         self.triangles = self.triangles.saturating_add(triangles);
         let entry = &mut self.triangles_per_level[usize::from(level.min(MAX_LOD_LEVEL))];
@@ -106,7 +112,7 @@ mod tests {
     }
 
     #[test]
-    fn each_draw_counts_a_call_and_its_triangles_and_chunks_count_apart() {
+    fn each_draw_counts_its_triangles_and_chunks_count_apart() {
         let mut stats = RenderStats::default();
         stats.count_mesh();
         stats.count_draw(0, 6); // one quad
@@ -114,7 +120,7 @@ mod tests {
         stats.count_draw(0, 12); // two quads of a cube
         stats.count_draw(0, 6); // a third quad, apart from the other two
         assert_eq!(stats.meshes_drawn, 2);
-        assert_eq!(stats.draw_calls, 3);
+        assert_eq!(stats.draw_calls, 0, "counted by the renderer per path");
         assert_eq!(stats.triangles, 8);
         assert_eq!(stats.triangles_per_level, [8, 0, 0, 0, 0]);
     }

@@ -5,29 +5,32 @@
 //! positions count cells (`0..=32` per axis) and the vertex shader multiplies them by the cell
 //! size pushed in the origin's `w`. On X and Z the box is the whole tile, `32 * cell size`
 //! blocks ([`TilePos::extent`]). On Y it is the mesh's own height, taken once at upload from
-//! its vertices ([`MeshHeight`]): terrain fills only a thin band of a 512-block tile, and a
+//! its quads' corners ([`MeshHeight`]): terrain fills only a thin band of a 512-block tile, and a
 //! tile box that tall would pass the frustum test (and draw its tops from below) far more
 //! often than the terrain it holds. Level 0 (chunks) uses the same rule, so a chunk's box is
 //! as tall as its faces too. Pure math with no graphics API, so it is unit tested.
 
-use vox_world::{CHUNK_SIZE, ChunkVertex, TilePos, cell_size};
+use vox_world::{CHUNK_SIZE, ChunkQuad, TilePos, cell_size};
 
 use crate::view::CameraView;
 
-/// The lowest and highest vertex `y` of a mesh, in cells of its tile.
+/// The lowest and highest corner `y` of a mesh, in cells of its tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MeshHeight {
-    /// The lowest vertex `y`, in cells.
+    /// The lowest corner `y`, in cells.
     low: u8,
-    /// The highest vertex `y`, in cells.
+    /// The highest corner `y`, in cells.
     high: u8,
 }
 
 impl MeshHeight {
-    /// The height of a mesh with `vertices`, or `None` without vertices (nothing to draw).
-    pub(crate) fn of(vertices: &[ChunkVertex]) -> Option<Self> {
+    /// The height of a mesh made of `quads`, or `None` without quads (nothing to draw). The
+    /// corners come from [`ChunkQuad::corners`], the arithmetic the vertex shader repeats.
+    pub(crate) fn of(quads: &[ChunkQuad]) -> Option<Self> {
         // HOT PATH: runs for every mesh upload; one linear pass, cheap next to the copy.
-        let mut heights = vertices.iter().map(|vertex| vertex.position[1]);
+        let mut heights = quads
+            .iter()
+            .flat_map(|quad| quad.corners().map(|corner| corner[1]));
         let first = heights.next()?;
         Some(heights.fold(
             Self {
@@ -105,27 +108,24 @@ pub(crate) const FULL_HEIGHT: MeshHeight = MeshHeight {
 
 #[cfg(test)]
 mod tests {
-    use vox_world::{ChunkPos, MAX_LOD_LEVEL, TextureLayer};
+    use vox_world::{ChunkPos, Face, MAX_LOD_LEVEL, TextureLayer};
 
     use super::*;
 
-    fn vertex(y: u8) -> ChunkVertex {
-        ChunkVertex {
-            position: [3, y, 7],
-            face: 2,
-            texture: TextureLayer(0),
-        }
+    fn quad(y: u8, height: u8, face: Face) -> ChunkQuad {
+        ChunkQuad::new([3, y, 7], 2, height, face, TextureLayer(0))
     }
 
     #[test]
-    fn the_height_is_the_lowest_and_highest_vertex_y() {
-        let vertices = [vertex(12), vertex(9), vertex(25), vertex(10)];
+    fn the_height_is_the_lowest_and_highest_corner_y() {
+        // A top face lies on the upper side of its cell; a side spans its height in y.
+        let quads = [quad(12, 1, Face::PosY), quad(9, 3, Face::PosX)];
         assert_eq!(
-            MeshHeight::of(&vertices),
-            Some(MeshHeight { low: 9, high: 25 })
+            MeshHeight::of(&quads),
+            Some(MeshHeight { low: 9, high: 13 })
         );
         assert_eq!(
-            MeshHeight::of(&[vertex(4)]),
+            MeshHeight::of(&[quad(4, 1, Face::NegY)]),
             Some(MeshHeight { low: 4, high: 4 })
         );
         assert_eq!(MeshHeight::of(&[]), None);

@@ -8,7 +8,7 @@
 //! Every check compares against the pipeline's own [`PipelineInterface`] from
 //! `crate::interface`. Checked: descriptor resources (every buffer, image or sampler the
 //! module declares, used or not, must be one the interface lists, at its set and binding,
-//! of its kind, in its stage), push constants (only
+//! of its kind, in its stage; storage buffers read-only), push constants (only
 //! in the interface's stages, at most its size in bytes), vertex inputs (locations and
 //! exact types of the interface's attributes, built-ins limited to vertex and instance
 //! index), and every fragment input location against a vertex output of the same scalar
@@ -18,8 +18,8 @@
 
 use naga::proc::Layouter;
 use naga::{
-    AddressSpace, Binding, BuiltIn, EntryPoint, GlobalVariable, Handle, ImageClass, ImageDimension,
-    Module, Scalar, ScalarKind, ShaderStage, Type, TypeInner,
+    AddressSpace, ArraySize, Binding, BuiltIn, EntryPoint, GlobalVariable, Handle, ImageClass,
+    ImageDimension, Module, Scalar, ScalarKind, ShaderStage, StorageAccess, Type, TypeInner,
 };
 
 use crate::interface::{PipelineInterface, ResourceKind, Stage};
@@ -131,7 +131,12 @@ fn check_resource(
             provided.stage.name()
         ));
     }
-    if !is_kind(provided.kind, global.space, &module.types[global.ty].inner) {
+    if !is_kind(
+        module,
+        provided.kind,
+        global.space,
+        &module.types[global.ty].inner,
+    ) {
         return Err(format!(
             "descriptor resource `{name}` at set {set}, binding {index} must be declared as `{}`",
             provided.kind.glsl_type()
@@ -161,10 +166,21 @@ fn provided_resources(interface: &PipelineInterface) -> String {
     format!("the pipeline provides {}", list.join("; "))
 }
 
-/// Whether a global in `space` with type `inner` is exactly a resource of `kind`.
-fn is_kind(kind: ResourceKind, space: AddressSpace, inner: &TypeInner) -> bool {
+/// Whether a global in `space` with type `inner` is exactly a resource of `kind`. A storage
+/// buffer must be read-only and its block a single runtime-sized array (`T name[];`): the
+/// SPIR-V writer clamps an index into such an array by the length of the bound range
+/// (`BoundsCheckPolicy::Restrict`), so reads stay inside it. A fixed-size array or another
+/// member could reach past the range, so those are refused; the element type is not compared.
+fn is_kind(module: &Module, kind: ResourceKind, space: AddressSpace, inner: &TypeInner) -> bool {
+    if kind == ResourceKind::StorageBuffer {
+        let read_only = space
+            == AddressSpace::Storage {
+                access: StorageAccess::LOAD,
+            };
+        return read_only && is_one_runtime_array(module, inner);
+    }
     if space != AddressSpace::Handle {
-        return false; // buffers: no pipeline provides one
+        return false; // a buffer where an image or a sampler is bound
     }
     match kind {
         ResourceKind::SampledImage2DArray => matches!(
@@ -179,7 +195,25 @@ fn is_kind(kind: ResourceKind, space: AddressSpace, inner: &TypeInner) -> bool {
             }
         ),
         ResourceKind::Sampler => matches!(inner, TypeInner::Sampler { comparison: false }),
+        ResourceKind::StorageBuffer => false, // handled above
     }
+}
+
+/// Whether `inner` is a struct whose only member is a runtime-sized array.
+fn is_one_runtime_array(module: &Module, inner: &TypeInner) -> bool {
+    let TypeInner::Struct { members, .. } = inner else {
+        return false;
+    };
+    let [member] = members.as_slice() else {
+        return false;
+    };
+    matches!(
+        module.types[member.ty].inner,
+        TypeInner::Array {
+            size: ArraySize::Dynamic,
+            ..
+        }
+    )
 }
 
 /// Push constants exist only in the interface's stages, and only as many bytes as it has.
@@ -252,6 +286,11 @@ fn check_attribute(
     declared: Option<Shape>,
 ) -> Result<(), String> {
     let Some(attribute) = interface.attribute(location) else {
+        if interface.attributes.is_empty() {
+            return Err(format!(
+                "vertex input at location {location} does not exist; the pipeline has no vertex inputs"
+            ));
+        }
         let provided: Vec<String> = interface
             .attributes
             .iter()

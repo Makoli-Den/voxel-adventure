@@ -120,7 +120,8 @@ impl FaceTextures { pub fn from_layers(layers: Vec<[TextureLayer; Face::COUNT]>)
 - Packed quads: `pack_quads` derives the `ChunkQuad`s from the vertices, in the quad order of
   `vertices` (so grouped by face, `face_quads` applies). Tests check, for chunk meshes and tile
   meshes at every level, that `corners()` equals the four vertices and that face and layer match.
-  The mesher still writes vertices and indices; the renderer switches to the packed form later.
+  The mesher still writes vertices and indices; the game packs them at upload
+  (`pack_quads_into`) and the renderer takes only the packed form (decision 0018).
 - Mesher: the `_into` forms clear and refill `mesh`, keeping its capacity. A missing neighbour
   counts as air, so a chunk meshed before its neighbour arrives must be meshed again.
   `face_index_range` is valid only for meshes of this mesher (or hand-built ones with consistent

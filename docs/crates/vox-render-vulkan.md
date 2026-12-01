@@ -9,8 +9,12 @@ is for someone changing the backend.
 - The only place in the project where `unsafe` is allowed (`#![allow(unsafe_code)]` in
   `vulkan/mod.rs`). Every block has a `// SAFETY:` comment; every `unsafe fn` has a
   `# Safety` section.
-- Target: plain Vulkan 1.0 (`API_VERSION`). No device features are enabled; the only device
-  extension is `VK_KHR_swapchain`.
+- Target: plain Vulkan 1.0 (`API_VERSION`). Required device extensions
+  (`REQUIRED_EXTENSIONS`): `VK_KHR_swapchain` and `VK_KHR_storage_buffer_storage_class` (naga
+  writes the chunk shader's storage buffers in that SPIR-V storage class; core in Vulkan 1.1,
+  enabled by name because the instance asks for 1.0). The only optional features enabled are
+  `multiDrawIndirect` and `drawIndirectFirstInstance`, each only where the device has it
+  (`draw_features`); they choose the `DrawPath`.
 - Objects are built with null handles first, so a failed step lets `Drop` destroy what
   exists (destroying a null handle is a no-op).
 - `NO_TIMEOUT` (`u64::MAX`) is used for every fence wait and image acquire.
@@ -20,7 +24,7 @@ is for someone changing the backend.
 | Module | Owns / does |
 |---|---|
 | `context.rs` | `Context` (entry, instance), `Surface`. Validation layer in debug builds if installed. |
-| `gpu.rs` | `Gpu`: picks the device, one queue for graphics and present, memory properties, `TimestampClock`, `TextureLimits`. |
+| `gpu.rs` | `Gpu`: picks the device, one queue for graphics and present, memory properties, `TimestampClock`, `TextureLimits`, `DrawPath`. |
 | `swapchain.rs` | `Swapchain`: images, views, one shared `DepthImage`, framebuffers. Format, present mode, extent, image count choice. |
 | `depth.rs` | `depth_setup` (format and `DepthMode`), `DepthImage`. |
 | `render_pass.rs` | `RenderPass`: one subpass, colour + depth, the frame-start dependency. |
@@ -28,30 +32,35 @@ is for someone changing the backend.
 | `interface.rs` | Vulkan vertex input, push range and descriptor bindings derived from `crate::interface`. |
 | `frames.rs` | `Frames`, `FrameSlot`, `FRAMES_IN_FLIGHT`, `slot_index`, GPU time reading. |
 | `retired.rs` | `Retired<T>` and the pure freeing policy. |
-| `buffer.rs`, `memory.rs` | `Buffer::with_data`, `memory::allocate`, `find_memory_type`. |
-| `mesh.rs`, `overlay.rs` | `GpuMesh`, `GpuOverlay`: serialise and upload. |
-| `texture.rs`, `one_time.rs` | `TextureArray`, `BlockTextureSet`, `OneTimeCommands`. |
+| `buffer.rs`, `memory.rs` | `Buffer::with_data`, `MappedBuffer` (mapped for life, `bytes_mut`), `memory::allocate`, `find_memory_type`. |
+| `mesh.rs` | `MeshPool` (the pool buffer, the buddy allocator, retired ranges) and `GpuMesh` (a pool range, face groups, height). |
+| `draws.rs` | `DrawBuffers`: per frame slot the origins and indirect commands of the frame. |
+| `chunk_sets.rs` | `ChunkSets`: the chunk descriptor set layout, one set per frame slot, the sampler. |
+| `overlay.rs` | `GpuOverlay`: one vertex buffer per overlay batch. |
+| `texture.rs`, `one_time.rs` | `TextureArray`, `OneTimeCommands`. |
 | `timestamps.rs` | Timestamp recording, `TimestampClock::elapsed` and `FrameTimes::read`. |
 | `renderer.rs` | `VulkanRenderer`: owns everything, the frame loop, the trait impl. |
 
 ## Startup order
 
 `VulkanRenderer::new`: `Context` -> `Surface` -> `Gpu` -> surface format -> depth format
-and `DepthMode` -> `RenderPass` -> `BlockTextureSet` (from `chunk::INTERFACE`) -> chunk
-`Pipeline` (shaders compiled and checked here) -> overlay `Pipeline` -> `Swapchain` (may be
-`None` if the window has no area) -> missing texture uploaded and bound -> `Frames` ->
-per-image semaphores.
+and `DepthMode` -> `RenderPass` -> `MeshPool` -> shared index buffer -> `DrawBuffers` ->
+`ChunkSets` (from `chunk::INTERFACE`; sampler and buffers written here) -> chunk `Pipeline`
+(shaders compiled and checked here) -> overlay `Pipeline` -> `Swapchain` (may be `None` if the
+window has no area) -> missing texture uploaded and bound -> `Frames` -> per-image semaphores.
 
 **Field order is drop order.** `VulkanRenderer` declares its fields so that each object is
 dropped before what it depends on: frames, meshes, overlay, retired buffers, swapchain,
-pipelines, texture set, texture array, render pass, `Gpu`, `Surface`, `Context`, then the
-window `Arc`. Do not reorder. `Drop for VulkanRenderer` waits for device idle first.
+pipelines, chunk sets, texture array, mesh pool, index buffer, draw buffers, draw list, render
+pass, `Gpu`, `Surface`, `Context`, then the window `Arc`. Do not reorder. `Drop for
+VulkanRenderer` waits for device idle first.
 
 ## Device and surface choices
 
 | Choice | Rule | Where |
 |---|---|---|
-| GPU | must offer the swapchain extension and a queue family with graphics and present; discrete beats integrated beats other (`score_device`) | `gpu.rs` |
+| GPU | must offer both `REQUIRED_EXTENSIONS` and a queue family with graphics and present; discrete beats integrated beats other (`score_device`) | `gpu.rs` |
+| Draw path | `MultiDrawIndirect` if the device has `multiDrawIndirect` and `drawIndirectFirstInstance`, else `DirectLoop` (`draw_list::draw_path`) | `gpu.rs` |
 | Queue | one queue, index 0 of the first family with graphics and present | `gpu.rs` |
 | Swapchain format | `B8G8R8A8_UNORM` if listed, else the first listed; a single `UNDEFINED` entry means any | `swapchain.rs` |
 | Present mode | `MAILBOX` if offered, else `FIFO`; MAILBOX does not wait for vsync, so the game caps its frame rate | `swapchain.rs` |
@@ -72,15 +81,16 @@ with `RenderError::Unsupported` if the surface no longer lists it.
   output wait and after the previous frame's depth tests, because **one depth image is shared
   by all frames in flight**. No explicit image barriers in the frame.
 - **Both pipelines:** triangle list, dynamic viewport and scissor (a resize does not rebuild
-  them), one sample, entry point `main`, one push range at offset 0, no pipeline cache.
+  them), one sample, entry point `main`, one push range at offset 0, no pipeline cache. The
+  chunk pipeline has no vertex input bindings (`vertex_bindings` is empty without attributes).
 
 | State | Chunk | Overlay |
 |---|---|---|
 | Cull mode | `BACK`, front face `COUNTER_CLOCKWISE` | `NONE` |
 | Depth | test and write, `LESS` (standard) or `GREATER` (reversed) | off |
 | Blend | opaque | non-premultiplied "over"; alpha `ONE, ONE_MINUS_SRC_ALPHA` keeps the image alpha 1 |
-| Descriptor set | `BlockTextureSet::layout()` at set 0 | none |
-| Push range | 112 bytes, vertex + fragment | 8 bytes, vertex |
+| Descriptor set | `ChunkSets::layout()` at set 0, the set of the frame's slot | none |
+| Push range | 96 bytes, vertex + fragment | 8 bytes, vertex |
 
 ## Frames in flight and synchronisation
 
@@ -97,42 +107,52 @@ with `RenderError::Unsupported` if the surface no longer lists it.
 - A swapchain rebuild waits for device idle, then replaces the swapchain (passing the old one
   as `old_swapchain`) and recreates the per-image semaphores.
 
-## Retirement of replaced buffers
+## Retirement of mesh ranges and overlay buffers
 
-`Retired<Buffer>` holds `(stamp, buffer)` pairs. `stamp` = frames submitted when the buffer
-was retired; only frames `0..stamp` can read it, because recording and submitting happen in
-one `render_frame` call. A buffer is freed when `can_free(stamp, completed)`, that is
-`completed >= stamp`.
+`Retired<T>` holds `(stamp, item)` pairs: `PoolRange`s in `MeshPool`, overlay `Buffer`s in the
+renderer. `stamp` = frames submitted when the item was retired; only frames `0..stamp` can read
+it, because recording and submitting happen in one `render_frame` call. An item is released
+when `can_free(stamp, completed)`, that is `completed >= stamp`: a range goes back to the buddy
+allocator (`release_with`), a buffer is dropped.
 
-| Moment | Frames proven finished | Function |
-|---|---|---|
-| After the slot fence wait in `render_frame` | `submitted + 1 - FRAMES_IN_FLIGHT` (saturating) | `completed_after_wait` |
-| After `device_wait_idle` (swapchain rebuild, `set_block_textures`) | all submitted | direct |
-| On every retire, if a non-blocking poll finds both slot fences signaled | all submitted | `completed_when_polled` via `release_if_gpu_idle` |
+| Moment | Frames proven finished | Function | Releases |
+|---|---|---|---|
+| After the slot fence wait in `render_frame` | `submitted + 1 - FRAMES_IN_FLIGHT` (saturating) | `completed_after_wait` | ranges and buffers |
+| After `device_wait_idle` (swapchain rebuild, `set_block_textures`, a full pool in `upload_mesh`) | all submitted | `release_all_retired` | ranges and buffers |
+| On an overlay retire, if a non-blocking poll finds both slot fences signaled | all submitted | `completed_when_polled` via `release_if_gpu_idle` | buffers |
 
-With two frames in flight, a mesh replaced between frames `s - 1` and `s` is freed at the start
-of frame `s + 1`. The poll keeps the list bounded while no frames are drawn (minimized window).
-`release` frees every eligible buffer in one pass; there is no per-frame limit.
+With two frames in flight, a mesh replaced between frames `s - 1` and `s` is released at the
+start of frame `s + 1`. Mesh retires do not poll fences (decision 0018): `remove_tile_mesh` is a
+map removal and a list push. While no frames are drawn (minimized window) retired ranges pile
+up; a full pool then waits for idle and releases them all. A range is written only after
+allocation, and a range is free only once every frame that could read it finished, so writing a
+new mesh while the GPU reads other ranges is safe without barriers (host-coherent memory, made
+visible by the next submit).
 
 ## Memory
 
 - `memory::allocate` makes one `vkAllocateMemory` per resource, from the first memory type
-  with the wanted flags. There is no sub-allocation and no allocator crate.
+  with the wanted flags. Meshes are sub-allocated from the pool by the buddy allocator
+  (`crate::pool_allocator`); there is no allocator crate.
 
 | Resource | Memory | Filled by |
 |---|---|---|
-| Mesh buffer (`GpuMesh`) | `HOST_VISIBLE` + `HOST_COHERENT` | map, copy, unmap (`Buffer::fill`) |
-| Overlay buffer (`GpuOverlay`) | same | same |
+| Mesh pool (`MeshPool`, 64 MiB, `STORAGE_BUFFER`) | `HOST_VISIBLE` + `HOST_COHERENT`, mapped for life | `write_quads` into the mesh's range |
+| Shared index buffer (2.25 MiB, `INDEX_BUFFER`) | same | map, copy, unmap (`Buffer::fill`), once |
+| Draw buffers (`DrawBuffers`, one per slot, `STORAGE_BUFFER` + `INDIRECT_BUFFER`) | same, mapped for life | `DrawList::write_origins` and `write_commands` after the slot's fence wait |
+| Overlay buffer (`GpuOverlay`) | same | map, copy, unmap (`Buffer::fill`) |
 | Texture staging buffer | same, `TRANSFER_SRC` | same; dropped after the upload fence |
 | Texture array | `DEVICE_LOCAL` | `vkCmdCopyBufferToImage` |
 | Depth image | `DEVICE_LOCAL` | cleared each frame |
 
-- Mesh buffer layout (`MeshLayout`): vertices at 0, `index_offset` = vertex bytes rounded up
-  to `INDEX_SIZE` (4), then little-endian `u32` indices. Usage `VERTEX_BUFFER | INDEX_BUFFER`.
-  Zero-byte buffers are refused (`RenderError::Unsupported`).
-- Upload checks, because the device has no `robustBufferAccess`: every index below the
-  vertex count, at most `u32::MAX` indices, `FaceGroups::from_mesh` sums match, and the
-  layout size does not overflow.
+- Draw buffer layout: `ORIGINS_BYTES` (`MAX_DRAWS` x 16) of origins from offset 0, bound as the
+  shader's `Draws` buffer with that range, then the commands from `COMMANDS_OFFSET`, 20 bytes
+  each. Zero-byte buffers are refused (`RenderError::Unsupported`).
+- Upload checks, because the device has no `robustBufferAccess`: `FaceGroups::new` sums match
+  the quads (so every draw range lies inside the mesh) and at most `MAX_MESH_QUADS` quads (so
+  every draw stays inside the shared index buffer). Quad contents need no check: the shader's
+  array indices are clamped (`BoundsCheckPolicy::Restrict`), so a bad face or layer cannot read
+  out of range.
 
 ## Texture upload
 
@@ -147,10 +167,10 @@ of frame `s + 1`. The poll keeps the list bounded while no frames are drawn (min
    its own fence. If the wait fails and a device wait also fails, the staging buffer, image and
    command objects are leaked rather than freed while possibly in use.
 
-`set_block_textures` then waits for device idle, points the set at the new view
-(`BlockTextureSet::point_at`), and drops the old array. The sampler and its binding are
-written once at creation and never change. The descriptor pool holds exactly one set
-(`MAX_SETS`).
+`set_block_textures` then waits for device idle, points every chunk set at the new view
+(`ChunkSets::point_at`), and drops the old array. The sampler, the pool and the draw buffers
+are written into the sets once at creation and never change. The descriptor pool holds exactly
+`FRAMES_IN_FLIGHT` sets.
 
 ## GPU timing
 
@@ -171,7 +191,8 @@ written once at creation and never change. The descriptor pool holds exactly one
 
 - No debug-utils messenger; validation output, when the layer is present, goes wherever the
   layer writes by default. No automated run under validation exists.
-- One allocation per buffer and image; host-visible vertex memory on discrete GPUs.
-- All eligible retired buffers are freed in one go; `remove_tile_mesh` polls fences per call.
+- Host-visible mesh pool and draw buffers, read over the bus on discrete GPUs; no staging.
+- No validation-layer run of the storage-buffer path on this machine (no Khronos layer
+  installed).
 - No pipeline cache; no shader or pipeline rebuild after startup; no format change handling.
 - Single queue; no transfer queue, no uploads from worker threads.

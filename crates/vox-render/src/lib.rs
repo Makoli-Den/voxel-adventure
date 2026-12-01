@@ -6,19 +6,13 @@
 
 mod chunk_push;
 mod depth_mode;
+mod draw_list;
 mod error;
 mod face_culling;
 mod frustum;
 mod interface;
 mod mipmap;
 mod overlay;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired into the renderer in step 3d of decision 0018"
-    )
-)]
 mod pool_allocator;
 mod shader;
 mod stats;
@@ -61,36 +55,42 @@ pub trait Renderer {
     fn device_name(&self) -> &str;
 
     /// Adds or replaces the mesh of the tile `tile`: a chunk (`TilePos::chunk(pos)`, level 0)
-    /// or a level-of-detail tile. An empty mesh (no indices) removes the entry.
+    /// or a level-of-detail tile, given as its packed quads ([`vox_world::ChunkQuad`], 8 bytes
+    /// each, as `vox_world::ChunkMesh::pack_quads` makes them) grouped by face direction in
+    /// [`vox_world::Face::ALL`] order, `face_quads[i]` quads of each. No quads removes the
+    /// entry.
     ///
-    /// Mesh coordinates count **cells** of the tile, `0..=32` per axis, each cell
+    /// Quad cells count **cells** of the tile, `0..=32` per axis at the corners, each cell
     /// [`vox_world::cell_size`]`(tile.level())` blocks (one block for a chunk): the renderer
-    /// places a vertex at `tile.origin() + position * cell size` and repeats the textures once
+    /// places a corner at `tile.origin() + position * cell size` and repeats the textures once
     /// per block, so a level-2 face one cell wide shows four texture repeats. Every tile of
-    /// every level is drawn by the same pipeline in the same loop.
+    /// every level is drawn by the same pipeline from the same pool.
     ///
     /// Every tile that has a mesh is drawn each frame unless its box lies entirely outside
     /// the camera's view (frustum culling). The box spans the whole tile on X and Z
-    /// ([`vox_world::TilePos::extent`] blocks) and on Y only the mesh's own vertices, taken
+    /// ([`vox_world::TilePos::extent`] blocks) and on Y only the mesh's own corners, taken
     /// once here, so the thin band of terrain in a tall tile is tested as such. Of a drawn
     /// mesh only the face directions the camera can be in front of are drawn (per-direction
-    /// culling): the quads must be grouped by direction as
-    /// [`vox_world::ChunkMesh::face_quads`] describes, which the greedy mesher does. A
-    /// replaced mesh's GPU memory is freed a few frames later, once no frame in flight can
-    /// use it, so this never waits for the GPU.
+    /// culling), which is why the quads must be grouped as `face_quads` says; the greedy
+    /// mesher does that. The quads are copied into one shared mesh pool; a replaced mesh's
+    /// range is returned to the pool a few frames later, once no frame in flight can read it,
+    /// so this does not wait for the GPU unless the pool is full.
     ///
     /// # Errors
-    /// Returns [`RenderError::InvalidMesh`] if the data is malformed (an index points
-    /// past the last vertex, or `face_quads` does not add up to the indices, six per
-    /// quad), or another error if the GPU cannot allocate or fill the
-    /// buffer. The tile's previous mesh is then kept.
+    /// Returns [`RenderError::InvalidMesh`] if `face_quads` does not add up to the quads or
+    /// there are more quads than a chunk can have (98,304, a checkerboard), and
+    /// [`RenderError::OutOfMeshMemory`] if the pool has no room left even after waiting for
+    /// the GPU, or if the tile is new and the renderer already holds 8,192 meshes. Another
+    /// error if waiting for the GPU fails. The tile's previous mesh is kept in every case.
     fn set_tile_mesh(
         &mut self,
         tile: vox_world::TilePos,
-        mesh: &vox_world::ChunkMesh,
+        quads: &[vox_world::ChunkQuad],
+        face_quads: [u32; vox_world::Face::COUNT],
     ) -> Result<(), RenderError>;
 
-    /// Removes the mesh of the tile `tile`, if there is one. Does nothing otherwise.
+    /// Removes the mesh of the tile `tile`, if there is one. Does nothing otherwise. Cheap:
+    /// the mesh's pool range is returned a few frames later, without a driver call.
     fn remove_tile_mesh(&mut self, tile: vox_world::TilePos);
 
     /// Sets the camera the next frames are drawn from, see [`CameraView`].

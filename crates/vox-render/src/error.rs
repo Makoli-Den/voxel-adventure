@@ -10,16 +10,21 @@ use std::{error::Error, fmt};
 pub enum RenderError {
     /// The graphics backend reported a failure. The details are in the wrapped error.
     Backend(Box<dyn Error + Send + Sync>),
-    /// No GPU supports everything the renderer needs.
+    /// No GPU supports everything the renderer needs: drawing and presenting to the window,
+    /// and the Vulkan extensions `VK_KHR_swapchain` and `VK_KHR_storage_buffer_storage_class`
+    /// (the storage buffers the chunk shader reads its quads from, decision 0018).
     NoSuitableGpu,
     /// The window surface lacks a capability the renderer requires.
     Unsupported(&'static str),
     /// A shader does not compile or does not fit its pipeline. The text names the shader
     /// (its [`crate::ShaderSource::name`]) and carries the compiler's or the check's message.
     Shader(String),
-    /// Mesh data from the caller is malformed, for example an index points past the
-    /// last vertex. The text says what is wrong.
+    /// Mesh data from the caller is malformed, for example the quads per face direction do
+    /// not add up to the quads. The text says what is wrong.
     InvalidMesh(&'static str),
+    /// The mesh pool has no free range large enough for a mesh, or the renderer already holds
+    /// its maximum number of meshes. The previous mesh of the tile is kept.
+    OutOfMeshMemory,
     /// Overlay data from the caller is malformed, for example a rectangle coordinate is
     /// NaN or infinite. The text says what is wrong.
     InvalidOverlay(&'static str),
@@ -34,10 +39,14 @@ impl fmt::Display for RenderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Backend(e) => write!(f, "graphics backend error: {e}"),
-            Self::NoSuitableGpu => write!(f, "no GPU with the required support was found"),
+            Self::NoSuitableGpu => write!(
+                f,
+                "no GPU with the required support was found (it must present to the window and offer the Vulkan extensions VK_KHR_swapchain and VK_KHR_storage_buffer_storage_class)"
+            ),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
             Self::Shader(details) => write!(f, "shader error in {details}"),
             Self::InvalidMesh(what) => write!(f, "invalid mesh: {what}"),
+            Self::OutOfMeshMemory => write!(f, "the mesh pool is full"),
             Self::InvalidOverlay(what) => write!(f, "invalid overlay: {what}"),
             Self::InvalidTextures(what) => write!(f, "invalid textures: {what}"),
         }
@@ -52,6 +61,7 @@ impl Error for RenderError {
             | Self::Unsupported(_)
             | Self::Shader(_)
             | Self::InvalidMesh(_)
+            | Self::OutOfMeshMemory
             | Self::InvalidOverlay(_)
             | Self::InvalidTextures(_) => None,
         }
@@ -64,8 +74,8 @@ mod tests {
 
     #[test]
     fn invalid_mesh_names_the_problem() {
-        let text = RenderError::InvalidMesh("an index points past the last vertex").to_string();
-        assert_eq!(text, "invalid mesh: an index points past the last vertex");
+        let text = RenderError::InvalidMesh("too many quads").to_string();
+        assert_eq!(text, "invalid mesh: too many quads");
     }
 
     #[test]

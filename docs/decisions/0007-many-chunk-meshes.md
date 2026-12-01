@@ -1,5 +1,7 @@
 # 0007. Drawing many chunk meshes
 
+Superseded by 0018.
+
 Status: accepted; the push constants were changed by decision 0015 S1 (112 bytes for the vertex and fragment stages, origins relative to the camera, fog).
 
 ## Context

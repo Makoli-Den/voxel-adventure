@@ -1,6 +1,6 @@
 //! The mesh pool's sub-allocator: a buddy allocator over quad ranges (decision 0018, point 3).
 //!
-//! All chunk and tile meshes will live in one storage buffer, the mesh pool. This module only
+//! All chunk and tile meshes live in one storage buffer, the mesh pool. This module only
 //! decides which range of that pool a mesh gets; it knows nothing about Vulkan or memory, so
 //! it is plain arithmetic and fully unit tested. Blocks are powers of two from
 //! [`MIN_BLOCK_QUADS`] to [`MAX_BLOCK_QUADS`] quads, split on allocation and merged with their
@@ -11,11 +11,11 @@
 //! slot's fence wait (decision 0018, point 4). This module trusts that timing.
 
 /// Bytes of one packed quad (`ChunkQuad`: two `u32` words, decision 0018, point 1).
-const QUAD_BYTES: u64 = 8;
+const QUAD_BYTES: u64 = vox_world::ChunkQuad::BYTES as u64;
 
 /// Size of the mesh pool: 8 M quads, about 5 times the 12.5 MiB the maximum settings need,
 /// and under the 128 MiB `maxStorageBufferRange` every device has (decision 0018).
-const MESH_POOL_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MESH_POOL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Quads the mesh pool holds.
 pub(crate) const MESH_POOL_QUADS: u32 = (MESH_POOL_BYTES / QUAD_BYTES) as u32;
@@ -172,6 +172,7 @@ impl PoolAllocator {
     }
 
     /// Current usage.
+    #[cfg(test)]
     pub(crate) fn stats(&self) -> PoolStats {
         self.stats
     }

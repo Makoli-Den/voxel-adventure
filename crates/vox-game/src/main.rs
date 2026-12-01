@@ -44,7 +44,7 @@ use vox_render::{
     CameraView, DepthMode, Fog, RenderError, RenderStats, Renderer, ShaderSources, TextureLayers,
     create_renderer,
 };
-use vox_world::{BlockId, BlockRegistry, ChunkMesh, TilePos, World, raycast_with};
+use vox_world::{BlockId, BlockRegistry, ChunkMesh, ChunkQuad, TilePos, World, raycast_with};
 use winit::application::ApplicationHandler;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
@@ -99,6 +99,49 @@ const CAMERA_START_PITCH: f32 = -0.35;
 const MOVE_SPEED: f32 = 40.0;
 /// How far the camera turns per pixel of mouse motion, in radians.
 const LOOK_SENSITIVITY: f32 = 0.0025;
+
+/// Hands meshes to the renderer as packed quads (decision 0018).
+#[derive(Debug, Default)]
+struct MeshUploader {
+    /// Reused for the packed quads of every mesh.
+    quads: Vec<ChunkQuad>,
+    /// Whether a full mesh pool has been reported; it is reported once per run.
+    pool_full_reported: bool,
+}
+
+impl MeshUploader {
+    /// Hands `mesh` to the renderer as the mesh of `tile`. An empty mesh removes the tile's
+    /// entry. A full mesh pool is not fatal: the tile keeps its previous mesh (or stays
+    /// without one), see [`Self::tolerate_full_pool`].
+    fn upload(
+        &mut self,
+        renderer: &mut Box<dyn Renderer>,
+        tile: TilePos,
+        mesh: &ChunkMesh,
+    ) -> Result<(), RenderError> {
+        self.quads.clear();
+        mesh.pack_quads_into(&mut self.quads);
+        let result = renderer.set_tile_mesh(tile, &self.quads, mesh.face_quads);
+        self.tolerate_full_pool(result)
+    }
+
+    /// Turns `RenderError::OutOfMeshMemory` into success, printing it to stderr the first time:
+    /// a missing piece of terrain is better than ending the game. Other errors pass through.
+    fn tolerate_full_pool(&mut self, result: Result<(), RenderError>) -> Result<(), RenderError> {
+        match result {
+            Err(RenderError::OutOfMeshMemory) => {
+                if !std::mem::replace(&mut self.pool_full_reported, true) {
+                    eprintln!(
+                        "warning: {}; meshes that do not fit are skipped",
+                        RenderError::OutOfMeshMemory
+                    );
+                }
+                Ok(())
+            }
+            other => other,
+        }
+    }
+}
 
 /// Bytes in a mebibyte, for the memory figures of the log lines.
 const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
@@ -251,6 +294,8 @@ struct App {
     edited: EditedChunks,
     /// Reused for the mesh of every chunk rebuilt after an edit.
     edit_scratch: ChunkMesh,
+    /// Packs every mesh handed to the renderer.
+    uploader: MeshUploader,
     camera: Camera,
     /// The horizon in blocks the game streams tiles to: the option, lowered for the mesh
     /// budget and the depth buffer when the renderer starts (0: no tiles).
@@ -344,6 +389,7 @@ impl App {
             liquid: content.terrain.water,
             edited: EditedChunks::default(),
             edit_scratch: ChunkMesh::default(),
+            uploader: MeshUploader::default(),
             camera: Camera::new(
                 camera_start(WORLD_SEED),
                 CAMERA_START_YAW,
@@ -545,17 +591,18 @@ impl App {
         let uploading = Instant::now();
         let mut uploaded = 0;
         // An upload error is fatal (the caller exits the game), so the streamer's record of
-        // what is loaded need not be corrected when one fails halfway.
+        // what is loaded need not be corrected when one fails halfway. A full mesh pool is the
+        // exception: the mesh is skipped (`MeshUploader`) and the streamer counts it as loaded.
         for (pos, mesh) in changes
             .uploads
             .iter()
             .filter(|(pos, _)| !kept.contains(pos))
         {
-            renderer.set_tile_mesh(TilePos::chunk(*pos), mesh)?;
+            self.uploader.upload(renderer, TilePos::chunk(*pos), mesh)?;
             uploaded += 1;
         }
         for (tile, mesh) in &changes.tile_uploads {
-            renderer.set_tile_mesh(*tile, mesh)?;
+            self.uploader.upload(renderer, *tile, mesh)?;
             uploaded += 1;
         }
         if uploaded > 0 {
@@ -578,7 +625,8 @@ impl App {
                 pos,
                 &mut self.edit_scratch,
             ) {
-                renderer.set_tile_mesh(TilePos::chunk(pos), &self.edit_scratch)?;
+                let tile = TilePos::chunk(pos);
+                self.uploader.upload(renderer, tile, &self.edit_scratch)?;
             }
         }
         if let Some(line) = self.fill.line_once(streamer) {
@@ -671,7 +719,8 @@ impl App {
                 &mut self.edit_scratch,
             ) {
                 // An empty mesh removes the chunk's entry, so a chunk that was dug empty vanishes.
-                renderer.set_tile_mesh(TilePos::chunk(*pos), &self.edit_scratch)?;
+                let tile = TilePos::chunk(*pos);
+                self.uploader.upload(renderer, tile, &self.edit_scratch)?;
             }
         }
         let created = done.created + mod_created;
@@ -1401,5 +1450,35 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         None => ExitCode::SUCCESS,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_mesh_pool_is_skipped_and_reported_once() {
+        let mut uploader = MeshUploader::default();
+        assert!(
+            uploader
+                .tolerate_full_pool(Err(RenderError::OutOfMeshMemory))
+                .is_ok()
+        );
+        assert!(uploader.pool_full_reported);
+        assert!(
+            uploader
+                .tolerate_full_pool(Err(RenderError::OutOfMeshMemory))
+                .is_ok()
+        );
+        assert!(uploader.tolerate_full_pool(Ok(())).is_ok());
+    }
+
+    #[test]
+    fn other_upload_errors_still_end_the_game() {
+        let mut uploader = MeshUploader::default();
+        let result = uploader.tolerate_full_pool(Err(RenderError::InvalidMesh("broken")));
+        assert!(matches!(result, Err(RenderError::InvalidMesh(_))));
+        assert!(!uploader.pool_full_reported);
     }
 }

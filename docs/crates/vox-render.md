@@ -15,7 +15,7 @@ internals (object ownership, synchronisation, memory, texture upload) are on
 
 | Input | Type | Comes from |
 |---|---|---|
-| Tile meshes | `vox_world::ChunkMesh` with a `vox_world::TilePos` | the mesher in `vox-world` |
+| Tile meshes | packed quads `&[vox_world::ChunkQuad]` plus `face_quads` with a `vox_world::TilePos` | the mesher in `vox-world` (`ChunkMesh::pack_quads_into`, called by the game) |
 | Camera | `CameraView { view_projection, position }` | the game |
 | Fog | `Fog { start, end }` | the game |
 | Overlay | `&[OverlayRect]` | the game (HUD, menus, text as rectangles) |
@@ -28,14 +28,17 @@ internals (object ownership, synchronisation, memory, texture upload) are on
   `vox-world`. `glam` is a dev-dependency only.
 - `unsafe` is denied in the workspace and allowed only in `src/vulkan/`. Everything outside
   that folder is pure and unit tested without a GPU: `frustum.rs`, `face_culling.rs`,
-  `tile_box.rs`, `view.rs`, `chunk_push.rs`, `depth_mode.rs`, `texture.rs`, `mipmap.rs`,
-  `overlay.rs`, `stats.rs`, `interface/`, `shader/`.
+  `tile_box.rs`, `view.rs`, `chunk_push.rs`, `draw_list.rs`, `pool_allocator.rs`,
+  `depth_mode.rs`, `texture.rs`, `mipmap.rs`, `overlay.rs`, `stats.rs`, `interface/`,
+  `shader/`.
 
 ## 2. The `Renderer` trait
 
 Created by `create_renderer(window: Arc<W>, width, height, &ShaderSources)`. It picks a GPU,
 compiles and checks all four shaders once, and returns `Box<dyn Renderer>`. Errors: Vulkan
-missing, `RenderError::NoSuitableGpu`, `RenderError::Unsupported`, or `RenderError::Shader`
+missing, `RenderError::NoSuitableGpu` (no GPU presents to the window with the device extensions
+`VK_KHR_swapchain` and `VK_KHR_storage_buffer_storage_class`), `RenderError::Unsupported`, or
+`RenderError::Shader`
 naming the shader by `ShaderSource::name`. The renderer keeps the `Arc` so the window
 outlives the surface.
 
@@ -44,8 +47,8 @@ outlives the surface.
 | `resize(width, height)` | Physical pixels. Only records the size; the swapchain is rebuilt on the next frame. A zero side pauses drawing. |
 | `render_frame()` | Draws and presents one frame (section 3). **Waits** on the fence of the frame slot it reuses, so the CPU is at most `FRAMES_IN_FLIGHT` (2) frames ahead. A swapchain rebuild waits for the device to go idle. Returns `Ok` without drawing while minimized, while the swapchain cannot be rebuilt, or when the image is out of date. **Any error is final: drop the renderer.** Dropping waits for the GPU and is always safe. |
 | `device_name()` | The GPU name, or `"unknown GPU"` if the driver reports invalid text. |
-| `set_tile_mesh(tile, &mesh)` | Adds or replaces the mesh of a chunk (`TilePos::chunk(pos)`, level 0) or a level-of-detail tile. Positions count **cells** of the tile, `0..=32` per axis; a cell is `vox_world::cell_size(level)` blocks. A mesh with no indices removes the entry. Uploads on the calling thread into a new buffer; **never waits for the GPU**. The replaced buffer is freed a few frames later. Errors: `RenderError::InvalidMesh` (index past the last vertex, more than 2^32 indices, `face_quads` not adding up to the indices six per quad, mesh too large for memory), or a backend error if allocation fails. **On error the previous mesh is kept.** |
-| `remove_tile_mesh(tile)` | Removes the mesh if there is one. Never waits. |
+| `set_tile_mesh(tile, &quads, face_quads)` | Adds or replaces the mesh of a chunk (`TilePos::chunk(pos)`, level 0) or a level-of-detail tile, given as packed 8-byte quads (`ChunkQuad`) grouped by face in `Face::ALL` order, `face_quads[i]` of each. Cells count **cells** of the tile, `0..=32` per axis at the corners; a cell is `vox_world::cell_size(level)` blocks. No quads removes the entry. Copies the quads on the calling thread into a free range of the mesh pool (section 4); the replaced range returns to the pool a few frames later. Waits for the GPU only when the pool is full (then it waits for idle, returns every retired range and tries once more). Errors: `RenderError::InvalidMesh` (`face_quads` not adding up to the quads, more than `MAX_MESH_QUADS` = 98,304 quads), `RenderError::OutOfMeshMemory` (no free range even after the wait, or a new tile beyond `MAX_MESHES` = 8,192), or a backend error from the wait. **On error the previous mesh is kept.** |
+| `remove_tile_mesh(tile)` | Removes the mesh if there is one and retires its pool range. Never waits, no driver call. |
 | `set_camera(&CameraView)` | `view_projection` is column-major (`glam::Mat4::to_cols_array_2d()`), **without translation** (camera at the origin), mapping to Vulkan clip space (Y down, depth 0..1) with the depth direction `depth_mode()` reports. `position` is the eye in blocks (`f32`). Default: identity at the origin. |
 | `set_fog(Fog)` | Faces fade into the sky colour between `start` and `end` blocks (radial distance). Off unless `Fog::is_enabled` (finite, `end > start`, finite inverse span). Default `Fog::OFF`. The overlay is never fogged. |
 | `depth_mode()` | `DepthMode::Reversed` or `DepthMode::Standard`, fixed for the renderer's life. The game builds its projection to match and keeps its horizon within `DepthMode::max_horizon()`. |
@@ -53,7 +56,7 @@ outlives the surface.
 | `set_block_textures(&TextureLayers)` | Replaces the texture array. RGBA8, square power-of-two layers, base level only; the renderer builds the mips. **Waits for the GPU twice**: for its own upload fence, then for device idle before the swap. Meant for startup and pack reloads. Errors: `RenderError::InvalidTextures` (size not a power of two or above `TextureLayers::MAX_SIZE` = 256, layers 0 or above `TextureLayers::MAX_LAYERS` = 256 or the device limit, wrong pixel length, mip chain out of memory) before any GPU allocation; or a backend error. **The previous textures stay bound on error.** Until first called, a 2x2 magenta and black checker (`MISSING_SIZE`) is bound. |
 | `stats()` | A copy of `RenderStats` (section 5). Cheap. |
 
-Coordinates and units in one place: mesh positions in cells; tile origins and camera position
+Coordinates and units in one place: quad cells in cells; tile origins and camera position
 in blocks; overlay in window pixels; fog in blocks from the camera; texture size in pixels.
 
 ## 3. Frame anatomy
@@ -66,13 +69,33 @@ in blocks; overlay in window pixels; fog in blocks from the camera; texture size
 2. Take the current slot (`submitted % FRAMES_IN_FLIGHT`) and wait on its fence
    (`NO_TIMEOUT`).
 3. Read the GPU time of the frame that last used this slot, if it was measured.
-4. Free retired buffers that no unfinished frame can read (`retired::completed_after_wait`).
+4. Free retired overlay buffers and return retired mesh pool ranges that no unfinished frame
+   can read (`retired::completed_after_wait`), once per frame however many meshes changed.
 5. Acquire a swapchain image. `ERROR_OUT_OF_DATE_KHR` sets `needs_recreate` and returns `Ok`.
-6. `record_frame` (below).
+6. `build_draws` (below) fills the `DrawList`, `DrawBuffers::write` copies its origins and
+   commands into the slot's draw buffer, then `record_frame`. The time from culling to the end
+   of the command buffer is `RenderStats::cpu_record_time`.
 7. Submit: reset the fence right before `vkQueueSubmit`, wait on `image_available` at
    `COLOR_ATTACHMENT_OUTPUT`, signal the image's `render_finished` semaphore.
 8. `Frames::advance` (frame counter +1, slot flagged as measured).
 9. Present. Suboptimal or out of date sets `needs_recreate` for the next frame.
+
+`build_draws`, for every mesh in the `HashMap<TilePos, GpuMesh>` (no particular order, no
+sorting):
+- **Camera-relative placement** (`tile_box::placement`): the tile origin minus the camera
+  position, computed in `f64` and rounded once to `f32` (`CameraView::relative`). The box
+  spans the whole tile on X and Z (`CHUNK_SIZE` cells times the cell size) and on Y only the
+  mesh's lowest to highest corner (`MeshHeight`, taken at upload from `ChunkQuad::corners`).
+- **Frustum test** (`Frustum::may_see_box`): six planes extracted from the matrix
+  (Gribb-Hartmann), the far plane included; a non-finite plane never culls.
+- **Per-direction culling** (`face_culling::visible_ranges`): the mesh's quads are grouped by
+  face in `Face::ALL` order (`FaceGroups`, in quads). A direction is skipped when the whole box
+  lies behind its face planes (e.g. `+X` faces when `min.x > 0`). Neighbouring groups merge, so
+  a mesh needs at most `MAX_DRAWS_PER_MESH` (3) quad ranges. A mesh with no visible direction
+  gets no draw and is not counted.
+- Each range becomes one `DrawCommand` (`indexCount` = 6 per quad, `firstIndex` 0,
+  `vertexOffset` = 4 x the range's first quad in the pool, `instanceCount` 1, `firstInstance` =
+  the draw's number) and one origin `vec4` (origin relative to the camera, cell size in `w`).
 
 `record_frame`:
 
@@ -81,40 +104,32 @@ in blocks; overlay in window pixels; fog in blocks from the camera; texture size
 2. Begin the render pass: clear colour to `SKY_COLOR` = `[0.53, 0.81, 0.92, 1.0]`, depth to
    `DepthMode::far_depth()` (1.0 standard, 0.0 reversed). Set the dynamic viewport (depth
    `0..MAX_DEPTH`) and scissor to the full image.
-3. If any mesh exists: bind the chunk pipeline, bind the texture set at `RESOURCE_SET` (0),
-   push the whole 112-byte block once (`frame_bytes`), build a `Frustum` from the matrix.
-4. For every mesh in the `HashMap<TilePos, GpuMesh>` (no particular order, no sorting):
-   - **Camera-relative placement** (`tile_box::placement`): the tile origin minus the camera
-     position, computed in `f64` and rounded once to `f32` (`CameraView::relative`). The box
-     spans the whole tile on X and Z (`CHUNK_SIZE` cells times the cell size) and on Y only
-     the mesh's lowest to highest vertex (`MeshHeight`, taken at upload).
-   - **Frustum test** (`Frustum::may_see_box`): six planes extracted from the matrix
-     (Gribb-Hartmann), the far plane included; a non-finite plane never culls.
-   - **Per-direction culling** (`face_culling::visible_ranges`): the mesh's quads are grouped
-     by face in `Face::ALL` order (`FaceGroups`). A direction is skipped when the whole box
-     lies behind its face planes (e.g. `+X` faces when `min.x > 0`). Neighbouring groups merge,
-     so a mesh needs at most `MAX_DRAWS_PER_MESH` (3) ranged draws. A mesh with no visible
-     direction gets no draw and is not counted.
-   - `record_mesh`: push 16 bytes at `CHUNK_ORIGIN_OFFSET` (`origin_bytes`), bind the one
-     buffer as vertex buffer (offset 0) and index buffer (`index_offset`, `UINT32`), then one
-     `vkCmdDrawIndexed` per range.
-5. If the slot has a query pool, write the chunk-pass end timestamp (`BOTTOM_OF_PIPE`, inside
+3. If the draw list is not empty (`record_meshes`): bind the chunk pipeline, the slot's
+   descriptor set at `RESOURCE_SET` (0), the shared index buffer (`UINT32`), push the whole
+   96-byte block once (`frame_bytes`), then draw by the device's `DrawPath`:
+   - `MultiDrawIndirect` (the device has `multiDrawIndirect` and
+     `drawIndirectFirstInstance`): **one** `vkCmdDrawIndexedIndirect` over all commands in the
+     slot's draw buffer (stride `DRAW_COMMAND_BYTES` = 20).
+   - `DirectLoop` (either feature missing): one `vkCmdDrawIndexed` per command with the same
+     values; direct draws honour `firstInstance` without any feature.
+4. If the slot has a query pool, write the chunk-pass end timestamp (`BOTTOM_OF_PIPE`, inside
    the pass). Overlay, if any: bind the overlay pipeline, push the image size (8 bytes,
    `window_size_bytes`), one non-indexed draw of all rectangles.
-6. End the pass (it moves the image to the present layout), write the end timestamp
+5. End the pass (it moves the image to the present layout), write the end timestamp
    (`BOTTOM_OF_PIPE`), end the command buffer.
 
-**Chunk push constants** (`src/interface/chunk.rs`, one range for vertex and fragment):
+**Chunk push constants** (`src/interface/chunk.rs`, one range for vertex and fragment, pushed
+once per frame):
 
-| Bytes | Constant | GLSL | Content | Pushed |
-|---|---|---|---|---|
-| 0..64 | (offset 0) | `mat4` | view-projection without translation, column-major | once per frame |
-| 64..80 | `CHUNK_ORIGIN_OFFSET` | `vec4` | tile origin relative to camera (blocks) in `xyz`; cell size (`1.0` chunk, `2^level` tile) in `w` | once per mesh |
-| 80..96 | `FOG_OFFSET` | `vec4` | fog start, end, `1 / (end - start)`, 0; all zero when off | once per frame |
-| 96..112 | `FOG_COLOR_OFFSET` | `vec4` | fog colour = `SKY_COLOR` | once per frame |
+| Bytes | Constant | GLSL | Content |
+|---|---|---|---|
+| 0..64 | (offset 0) | `mat4` | view-projection without translation, column-major |
+| 64..80 | `FOG_OFFSET` | `vec4` | fog start, end, `1 / (end - start)`, 0; all zero when off |
+| 80..96 | `FOG_COLOR_OFFSET` | `vec4` | fog colour = `SKY_COLOR` |
 
-`PUSH_CONSTANT_SIZE` = 112, within `GUARANTEED_PUSH_CONSTANT_SIZE` = 128 (checked at compile
-time). The overlay range is 8 bytes (`vec2` image size), vertex stage only.
+`PUSH_CONSTANT_SIZE` = 96, within `GUARANTEED_PUSH_CONSTANT_SIZE` = 128 (checked at compile
+time). The per-draw origin lives in the draws storage buffer (binding 3), not in push
+constants. The overlay range is 8 bytes (`vec2` image size), vertex stage only.
 
 **Fog.** The built-in `chunk.frag` computes `t = clamp((distance - fog.x) * fog.z, 0, 1)`,
 then `t * t * (3 - 2t)` (smoothstep), with `distance = length(v_offset)` (radial), and mixes
@@ -132,30 +147,36 @@ The frustum extraction works unchanged for both.
 - `FRAMES_IN_FLIGHT` = 2 slots, each with a command buffer, an `image_available` semaphore,
   an `in_flight` fence (created signaled) and, if the queue writes timestamps, a query pool
   of `TIMESTAMPS_PER_FRAME` (3) queries. One `render_finished` semaphore per swapchain image.
-- **Retirement:** a replaced or removed mesh or overlay buffer goes to `Retired<Buffer>`,
-  stamped with the number of frames submitted so far, and is dropped once that many frames
-  are proven finished. Proof comes from the slot fence wait in `render_frame`, from any device
-  wait idle, and from a non-blocking poll of all slot fences on every retire.
+- **Retirement:** a replaced or removed mesh's pool range goes to the pool's
+  `Retired<PoolRange>`, a replaced overlay buffer to `Retired<Buffer>`, each stamped with the
+  number of frames submitted so far, and is released once that many frames are proven
+  finished. Proof comes from the slot fence wait in `render_frame` (once per frame) and from
+  any device wait idle; overlay retires also poll the slot fences without waiting.
 
 ## 4. Resources
 
-**Meshes and GPU memory.** One mesh is **one buffer with one device memory allocation**:
-vertices (`VERTEX_STRIDE` = 6 bytes: x, y, z, face as `u8`; texture layer as `u16`), zero
-padding to a multiple of 4, then `u32` indices. Memory is host-visible and host-coherent,
-filled by a mapped copy; no staging, no sub-allocation. The overlay is one more such buffer.
-The depth image and the texture array have their own device-local allocations. Vulkan only
-guarantees 4096 allocations (`maxMemoryAllocationCount`).
+**Meshes and GPU memory (decision 0018).** Every mesh lives in **one mesh pool**: a
+host-visible, host-coherent `STORAGE_BUFFER` of `MESH_POOL_BYTES` = 64 MiB, mapped for its
+whole life. A mesh is a range of 8-byte packed quads in it (`ChunkQuad`: cell x, y, z, width - 1,
+height - 1, face; texture layer; see `interface/chunk.rs`), so the meshes at the maximum
+settings take 15 to 17 MiB (measured). The vertex shader has no vertex inputs: it reads the quad with
+`gl_VertexIndex >> 2` and the corner with `& 3`. Next to the pool: one **shared index buffer**
+of `4q + {0, 1, 2, 0, 2, 3}` for `MAX_MESH_QUADS` = 98,304 quads (2.25 MiB, built once), and
+per frame slot one **draw buffer** (`DrawBuffers`) holding `MAX_DRAWS` = 24,576 origins (16
+bytes each, the shader's `Draws` buffer) and then as many indirect commands (20 bytes each),
+under 1 MiB. Mesh memory is 4 allocations however many meshes exist (pool, index buffer, two
+draw buffers), against about 3,080 with a buffer per mesh. The overlay is still one buffer per
+batch. The depth image and the texture array have their own device-local allocations.
 
-**Mesh pool allocator (not wired yet).** `pool_allocator.rs` holds the sub-allocator decision
-0018 plans for the mesh pool: a buddy allocator over quad ranges, with no graphics API.
-`PoolAllocator::allocate(quads)` returns a `PoolRange` (first quad, block size) or `None` when
-the count is above `MAX_BLOCK_QUADS` or no free block is large enough; `free(range)` merges the
-block with its free buddies and panics on a range that is not live. Blocks are powers of two
-from `MIN_BLOCK_QUADS` = 32 to `MAX_BLOCK_QUADS` = 131,072 quads; `MESH_POOL_QUADS` = 8 M
-quads (64 MiB of 8-byte quads). Free lists are linked through a per-slot array (one slot per
-32 quads), so both calls are O(log n) with no allocation: about 9 ns per allocation and 16 ns
-per free in release on the development machine (`pool_timing`, an ignored test).
-`stats()` reports live ranges and used quads, rounding waste included.
+**Mesh pool allocator.** `pool_allocator.rs` is a buddy allocator over quad ranges, with no
+graphics API. `PoolAllocator::allocate(quads)` returns a `PoolRange` (first quad, block size)
+or `None` when the count is above `MAX_BLOCK_QUADS` or no free block is large enough;
+`free(range)` merges the block with its free buddies and panics on a range that is not live.
+Blocks are powers of two from `MIN_BLOCK_QUADS` = 32 to `MAX_BLOCK_QUADS` = 131,072 quads;
+`MESH_POOL_QUADS` = 8 M quads. Free lists are linked through a per-slot array (one slot per 32
+quads), so both calls are O(log n) with no allocation: about 9 ns per allocation and 16 ns per
+free in release on the development machine (`pool_timing`, an ignored test). The pool is never
+grown or defragmented; a mesh that finds no range is `RenderError::OutOfMeshMemory`.
 
 **Block textures.** One `R8G8B8A8_UNORM` 2D array image, one layer per texture, device-local.
 `MipChain::build` makes the full chain on the CPU (2x2 box filter, rounded half up, layers never
@@ -175,21 +196,29 @@ What a shader pack may declare (anything else is a `RenderError::Shader` at star
 
 | | Chunk pipeline | Overlay pipeline |
 |---|---|---|
-| Vertex inputs | location 0 `uvec4` (xyz cells, w face index); location 1 `uint` (texture layer) | location 0 `vec2` (pixels); location 1 `vec4` (colour, unorm) |
+| Vertex inputs | none | location 0 `vec2` (pixels); location 1 `vec4` (colour, unorm) |
 | Vertex built-ins | `gl_VertexIndex`, `gl_InstanceIndex` only | same |
-| Push constants | at most 112 bytes, vertex and fragment | at most 8 bytes, vertex only |
-| Descriptors | set 0, binding 0 `texture2DArray`, binding 1 `sampler`, fragment only; any subset | none |
+| Push constants | at most 96 bytes, vertex and fragment | at most 8 bytes, vertex only |
+| Descriptors | set 0: binding 0 `texture2DArray` and binding 1 `sampler` (fragment); binding 2 `readonly buffer` (the quads) and binding 3 `readonly buffer` (the per-draw origins) (vertex); any subset | none |
 | Fragment inputs | each must be a vertex output at the same location with the same scalar or vector type | same |
 | Not checked | interpolation qualifiers, fragment outputs | same |
 
 Unused declarations count: a declared but unused resource that is not in the table is
-rejected. naga rejects a combined `sampler2DArray` uniform; sample with
-`texture(sampler2DArray(block_textures, block_sampler), vec3(uv, layer))`.
+rejected. A storage buffer must be `readonly` (vertex-stage writes need an optional feature)
+and its block exactly one runtime-sized array (`T name[];`): indices into it are clamped to the
+bound range, while a fixed-size array or another member could reach past it. The element type
+is not compared. naga writes storage buffers in the SPIR-V `StorageBuffer` class, which is why the
+renderer requires `VK_KHR_storage_buffer_storage_class` (pinned by a shader test). naga
+rejects a combined `sampler2DArray` uniform; sample with
+`texture(sampler2DArray(block_textures, block_sampler), vec3(uv, layer))`. A pack written for
+the old 6-byte vertex fails with "the pipeline has no vertex inputs".
 
 Rules the checker cannot enforce but culling relies on: a chunk vertex shader must place
-vertices at `chunk_origin.xyz + position * chunk_origin.w` without moving them out of the
-tile box, and must not rotate or tilt faces. Otherwise frustum or per-direction culling drops
-visible geometry. The swapchain prefers `B8G8R8A8_UNORM`: shaders work in gamma space.
+vertices at `origin.xyz + corner * origin.w` without moving them out of the tile box, and must
+not rotate or tilt faces. Otherwise frustum or per-direction culling drops visible geometry.
+A shader test unpacks every quad of real chunk meshes with the built-in `chunk.vert`'s
+arithmetic and tables and checks the corners, faces, layers and winding of the old vertices.
+The swapchain prefers `B8G8R8A8_UNORM`: shaders work in gamma space.
 
 ## 5. Stats and timing
 
@@ -198,12 +227,13 @@ visible geometry. The swapchain prefers `B8G8R8A8_UNORM`: shaders work in gamma 
 | Field | Meaning |
 |---|---|
 | `meshes_drawn` | meshes with at least one draw in the most recently recorded frame |
-| `draw_calls` | indexed draws in that frame (1 to 3 per mesh) |
-| `triangles` | sum of index counts / 3 over the draws actually issued (saturating `u64`) |
+| `draw_calls` | draw calls in that frame: 1 on the multi-draw indirect path (0 without meshes), one per command (1 to 3 per mesh) on the direct loop |
+| `triangles` | sum of index counts / 3 over the draw commands (saturating `u64`) |
 | `triangles_per_level` | the same split by tile level, `[u64; LOD_LEVEL_COUNT]` (5 entries, 0 = chunks) |
 | `gpu_time` | `Option<Duration>` between the start and end timestamps of the newest finished, read frame |
 | `gpu_chunk_time` | the part of that frame up to the end of the last mesh draw: clear, image wait, chunk and tile draws |
 | `gpu_overlay_time` | the rest: the overlay draw and the end of the render pass; the two parts add up to `gpu_time` |
+| `cpu_record_time` | CPU time of that frame from culling to the end of the command buffer (`build_draws`, writing the draw buffer, `record_frame`) |
 
 Limits:
 - Counts keep their previous values for calls that record nothing (minimized, rebuild,
@@ -222,14 +252,16 @@ Limits:
   quads; every saving so far came from drawing fewer triangles (frustum culling, greedy
   meshing, per-direction culling, LOD).
 - **Draw calls have not shown up as a cost.** Per-direction culling added about 43 percent
-  more draws, and `work` still fell. The driver cost per draw is not isolated. Overdraw has
-  not been measured.
+  more draws, and `work` still fell. Since decision 0018 a frame is one indirect call on the
+  development GPU. Overdraw has not been measured.
 - Texture sampling, mipmaps and fog: no measurable GPU cost on the development machine.
-- `// HOT PATH:` spots: `record_frame`, `record_mesh`, `record_overlay`, `Frustum::may_see_box`,
-  `visible_ranges`, `placement`, `tile_box`, `CameraView::relative`, `frame_bytes`,
-  `origin_bytes`, `window_size_bytes`, `RenderStats::count_mesh` and `count_draw`,
-  `Retired::release`, `release_if_gpu_idle`, and on upload `mesh_bytes`, `write_vertices`,
-  `write_indices`, `indices_in_range`, `MeshHeight::of`.
+- `// HOT PATH:` spots: `build_draws`, `record_frame`, `record_meshes`, `record_overlay`,
+  `DrawList::push`, `write_commands`, `write_origins`, `DrawBuffers::write`,
+  `Frustum::may_see_box`, `visible_ranges`, `placement`, `tile_box`, `CameraView::relative`,
+  `frame_bytes`, `window_size_bytes`, `RenderStats::count_mesh` and `count_draw`,
+  `Retired::release_with`, `MeshPool::release`, `remove_tile_mesh`, `release_if_gpu_idle`, the
+  allocator's `allocate` and `free`, and on upload `MeshPool::upload`, `write_quads`,
+  `MeshHeight::of`.
 - Benchmarks: [frame time against chunk count](../benchmarks.md#frame-time-against-chunk-count-2026-11-24),
   [greedy meshing frame time](../benchmarks.md#frame-time-with-greedy-meshing-2026-11-24-release-standing-still-same-setup),
   [textures](../benchmarks.md#textured-blocks-2026-11-24-step-s7-of-decision-0013),
@@ -237,7 +269,8 @@ Limits:
   [per-direction culling](../benchmarks.md#per-direction-culling-2026-11-24-step-s2b-of-decision-0015),
   [tiles and reversed Z](../benchmarks.md#tiles-and-reversed-z-in-the-renderer-2026-11-24-step-s5-of-decision-0015),
   [LOD streaming](../benchmarks.md#lod-streaming-2026-11-25-step-s7-of-decision-0015),
-  [frame budget on the route](../benchmarks.md#frame-budget-on-the-benchmark-route-2026-12-01-roadmap-phase-0).
+  [frame budget on the route](../benchmarks.md#frame-budget-on-the-benchmark-route-2026-12-01-roadmap-phase-0),
+  [draw model](../benchmarks.md#draw-model-mesh-pool-and-indirect-draws-2026-12-01-steps-3d-and-3e-of-decision-0018).
 
 ## 7. Decisions
 
@@ -245,9 +278,10 @@ Limits:
 |---|---|---|
 | Own engine on plain Vulkan 1.0 | old GPUs, full control | [0001](../decisions/0001-rust-vulkan-own-engine.md), [0002](../decisions/0002-first-vulkan-slice.md) |
 | GLSL compiled at runtime by naga, checked against the pipeline | shader packs without a C++ toolchain; bad packs fail with a message | [0003](../decisions/0003-runtime-shader-compilation.md) |
-| Host-visible buffers, 6-byte vertices, back-face culling | simplest upload path; best on unified memory | [0004](../decisions/0004-chunk-rendering.md) |
+| Host-visible buffers, back-face culling | simplest upload path; best on unified memory | [0004](../decisions/0004-chunk-rendering.md) |
 | MAILBOX, FIFO fallback | FIFO hung during resizes on a test machine | [0005](../decisions/0005-present-mode-and-resize-deadlock.md) |
-| One buffer per mesh, origin as push constant, deferred freeing by fences | halves allocations; no stall per mesh change | [0007](../decisions/0007-many-chunk-meshes.md) |
+| Deferred freeing by fences | no stall per mesh change | [0007](../decisions/0007-many-chunk-meshes.md) (superseded by 0018) |
+| Packed 8-byte quads pulled from one mesh pool, buddy allocator, per-draw origins in a storage buffer, one indirect draw with a direct-loop fallback | 6 times less mesh memory, freeing without driver calls, 4 mesh allocations | [0018](../decisions/0018-draw-model.md) |
 | Draw counts and timestamp GPU time | optimise by measurement | [0008](../decisions/0008-frame-statistics.md) |
 | Overlay as one batch of rectangles | renderer knows nothing about text | [0009](../decisions/0009-overlay-rectangles.md) |
 | Texture array, UVs from positions, separate image and sampler, CPU mips | one bind for all blocks; naga limits | [0013](../decisions/0013-resources-and-textures.md) |
@@ -255,16 +289,16 @@ Limits:
 
 ## 8. Limits and known gaps
 
-- **One allocation per mesh**, host-visible. About 3,080 live plus retired buffers were
-  measured at the maximum settings against the 4096 guaranteed. No sub-allocator.
-- **Free-time hitch.** `Retired::release` drops every eligible buffer at once, and every
-  retire (`remove_tile_mesh`, a replacing `set_tile_mesh`) polls the slot fences. At the maximum settings, a level-border crossing
-  (68 columns and 191 tiles removed) spent 20 to 24 ms in `remove_tile_mesh`, about 80 us per
-  mesh; whether freeing or polling dominates is not isolated. No batching.
+- **The mesh pool is fixed** at 64 MiB, host-visible (read over the bus on discrete GPUs),
+  never grown or defragmented. A full pool first waits for the GPU and returns retired ranges,
+  then fails with `RenderError::OutOfMeshMemory` (the game then skips that mesh and warns once).
+- **Devices without `VK_KHR_storage_buffer_storage_class` are not supported** (naga writes
+  that storage class; core since Vulkan 1.1).
 - Mesh upload runs on the calling thread; no staging, no transfer queue.
 - **No transparency**: the chunk pipeline is opaque, `chunk.frag` writes alpha 1, mips are
   not premultiplied. **No lighting or shadows**: a fixed brightness per face (`FACE_SHADE`).
-- No occlusion culling, no front-to-back order, no indirect draws.
+- No occlusion culling, no front-to-back order; culling and the draw commands are built on
+  the CPU every frame.
 - Shaders compile only in `create_renderer`; there is no shader reload.
 - The surface format is chosen once; if the surface stops offering it, the rebuild fails
   with `RenderError::Unsupported`.
@@ -278,8 +312,9 @@ Limits:
 
 - `cargo test -p vox-render`: all unit tests and doc tests. None needs a GPU; they cover
   push layouts, culling, depth mode, shader checks against the real files in
-  `assets/core/shaders/`, mip chains, overlay bytes, retirement, timestamp math and the pool allocator
-  (100,000 random operations against a reference model).
+  `assets/core/shaders/` (including the quad unpack against the old vertices), draw commands and
+  the index pattern, the draw path choice, mip chains, overlay bytes, retirement, timestamp math
+  and the pool allocator (100,000 random operations against a reference model).
 - `cargo clippy -p vox-render -- -D warnings` and `cargo fmt` before every commit.
 - Ignored timing test, CPU cost per mesh of the frustum test plus per-direction culling
   (`face_culling.rs`, module `timing`):

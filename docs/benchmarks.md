@@ -938,3 +938,67 @@ Meshes and triangles are the average of the per-second values (the last frame of
   machine). Bounded freeing is step 3e of the roadmap.
 - The 2048 standing overlay rounds below 0.01 ms while the 4096 one reads 0.01 ms; at this size
   the difference is noise, not explained.
+
+## Draw model: mesh pool and indirect draws (2026-12-01, steps 3d and 3e of decision 0018)
+
+Development machine (RTX 4070 SUPER), release builds of `main` before the step (5381028,
+exported with `git archive` and built apart, with only `route.rs` of this step copied in so its
+lines show the worst frame per second) and of this step. `vox-game --background --route
+--view-radius 8 --horizon H`, hidden console, the window as the game opens it, frame limit off,
+three rounds alternating 2048 and 4096, all `main` runs first, then all runs of this step, no
+other build meanwhile. "Flying" is route seconds 5 to 24; the worst flying frame is the largest
+per-second worst frame among them. Payload, fill and upload come from the fill line.
+
+| Figure | `main` 2048 | step 2048 | `main` 4096 | step 4096 |
+|---|---|---|---|---|
+| Worst flying frame (3 runs) | 17.1, 19.6, 15.6 ms | 8.1, 4.1, 7.8 ms | 18.6, 19.4, 18.6 ms | 8.1, 8.3, 7.8 ms |
+| Worst frame, whole run | 17.1, 19.6, 15.6 ms | 9.7, 9.8, 9.2 ms | 18.6, 19.4, 18.6 ms | 8.2, 9.4, 9.2 ms |
+| FPS, whole run | 2012-2018 | 4802-4933 | 1704-1709 | 4609-4645 |
+| Frame / work, flying (average) | 0.49 / 0.44 ms | 0.20 / 0.16 ms | 0.58 / 0.54 ms | 0.21 / 0.17 ms |
+| GPU chunk pass, flying | 0.42 ms | 0.065 ms | 0.51 ms | 0.075 ms |
+| GPU chunk pass, turning | 0.50 ms | 0.073 ms | 0.58 ms | 0.083 ms |
+| Mesh payload at the fill | 38.1 MiB | 6.4 MiB | 44.8 MiB | 7.5 MiB |
+| Fill to the horizon | 167-173 ms | 107-113 ms | 200-212 ms | 123-125 ms |
+| Average upload (packing included) | 0.076-0.080 ms | 0.019-0.020 ms | 0.076-0.080 ms | 0.016-0.019 ms |
+| Meshes at the fill | 1,166 | 1,166 | 1,396 | 1,396 |
+
+The triangles per level of the last frame are identical before and after (at 4096: 214,794 /
+37,980 / 43,290 / 65,912 / 39,754). The start
+view (`--view-radius 8 --horizon 2048`, a still taken without focus) differs in **0 pixels**
+outside the metrics panel; inside it only the figures differ.
+
+**Spikes.** Every flying second stays under the 11.1 ms of a 90 FPS frame in all six runs. The
+probe of the LOD streaming section had put 20-24 ms of a crossing into `remove_tile_mesh`
+(about 80 us per mesh). A temporary probe (reverted) on one 4096 run timed the removals of each
+streaming frame and the pool release after each fence wait: 1,170 to 1,389 `remove_tile_mesh`
+calls per crossing (every layer of every removed column, most without a mesh) took 31-65 us in
+all, 0.03-0.05 us per call; the release returned up to 244 ranges in at most 9 us
+(0.025-0.04 us per range, one outlier of 47 us for 83 ranges). Removal plus release is well under
+1 us per mesh. The remaining worst frames of 8-10 ms fall in the first seconds (the hold, while
+the first fill uploads) and at random seconds of the turn; *hypothesis, not isolated:* the fill
+and the machine, since no crossing happens then.
+
+**GPU chunk pass.** It fell about 6 times, from 0.42-0.58 ms to 0.065-0.083 ms, for the same
+triangles. *Hypothesis, not isolated:* the meshes live in host-visible memory that the GPU reads
+over the bus, and a quad is now 8 bytes instead of 48 (four 6-byte vertices and six indices); the
+span is an upper bound that also holds the wait for the swapchain image.
+
+**Indirect against the direct loop (step 3e).** The development GPU has `multiDrawIndirect` and
+`drawIndirectFirstInstance`, so a frame is one `vkCmdDrawIndexedIndirect` (`draw_calls` = 1). A
+temporary build (reverted) forced the direct loop, three runs at 4096: `cpu_record_time` (culling,
+draw list, writing it and recording) averaged 0.054-0.055 ms flying and 0.058-0.060 ms standing
+and turning, against 0.043-0.045 ms and 0.043-0.046 ms with the one indirect call. The chunk pass
+was the same (0.075 ms flying). One of these direct-loop runs had a 12.5 ms flying frame; the two
+others stayed at 3.1 and 8.3 ms.
+
+**Maximum settings.** One run with `--view-radius 16 --horizon 4096` (the game lowers the horizon
+to 1280 blocks for the mesh budget): 2,481 meshes and 15.4 MiB of payload at the fill, 16.9 MiB
+at the end, worst frame 10.0 ms (8.2 ms flying), chunk pass 0.12-0.15 ms. The decision's target
+of under 15 MiB at the maximum is **missed by about 2 MiB**: the payload is 6 times smaller by
+construction (8 bytes per quad against 48), but today's maximum holds more quads (about 100 MiB in
+the old format) than the 74.7 MiB measured for the decision. The 64 MiB pool keeps room for it
+even with the buddy blocks' rounding (at most twice the payload).
+
+**Not verified:** no Khronos validation layer is installed on this machine, so the step has no
+validation-layer run. The allocation count (4 for meshes) follows from the code, not from a
+driver query.
