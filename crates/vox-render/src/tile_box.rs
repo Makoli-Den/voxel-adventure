@@ -87,6 +87,20 @@ pub(crate) struct Placement {
     pub(crate) cell: [f32; 3],
 }
 
+impl Placement {
+    /// The squared distance from the camera (the origin) to the centre of the box, the key the
+    /// water draws are sorted by (decision 0020, point 5).
+    // HOT PATH: runs for every mesh with water in view every frame; a few multiply-adds.
+    pub(crate) fn distance_squared(&self) -> f32 {
+        (0..self.min.len())
+            .map(|axis| {
+                let centre = (self.min[axis] + self.max[axis]) / 2.0;
+                centre * centre
+            })
+            .sum()
+    }
+}
+
 /// The placement of the mesh of `tile` with `height` as seen from `camera`. The only place
 /// the renderer's per-mesh code derives origin, cell size and box, so they always agree.
 // HOT PATH: runs for every mesh every frame; three subtractions in f64 and the box math.
@@ -201,6 +215,18 @@ mod tests {
                 cell: [4.0, 2.0, 4.0],
             }
         );
+    }
+
+    #[test]
+    fn the_sort_distance_is_that_of_the_box_centre() {
+        let placed = Placement {
+            min: [-2.0, 10.0, 4.0],
+            max: [2.0, 14.0, 8.0],
+            origin: [-2.0, 0.0, 4.0],
+            cell: [1.0; 3],
+        };
+        // Centre (0, 12, 6).
+        assert_eq!(placed.distance_squared(), 180.0);
     }
 
     #[test]

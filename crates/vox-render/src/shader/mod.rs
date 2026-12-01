@@ -220,6 +220,153 @@ mod tests {
     fn real_shaders_compile_and_link() {
         assert_real_shaders_compile("chunk", &CHUNK);
         assert_real_shaders_compile("overlay", &OVERLAY);
+        // The water pipeline: chunk.vert with water.frag (decision 0020).
+        let shaders =
+            load_pipeline_shaders(&built_in("chunk.vert"), &built_in("water.frag"), &CHUNK)
+                .unwrap();
+        assert_is_spirv(&shaders.fragment);
+    }
+
+    #[test]
+    fn a_pack_vertex_shader_without_the_water_depth_fails_the_water_link() {
+        // A pack's chunk.vert from before decision 0020: no location 4.
+        let old_vertex = built_in("chunk.vert")
+            .text
+            .replace("layout(location = 4) flat out float v_water_depth;", "")
+            .replace(
+                "v_water_depth = float((quad.y >> 16) & 63u) * draw.cell.y;",
+                "",
+            );
+        let water = built_in("water.frag").text;
+        let text = link_error(&old_vertex, &water);
+        assert!(
+            text.contains("pack.frag") && text.contains("location 4"),
+            "{text}"
+        );
+        // The opaque pipeline does not read it, so it still links there.
+        let vertex = compile_glsl(&old_vertex, ShaderStage::Vertex, &CHUNK, "pack.vert").unwrap();
+        let fragment = compile_glsl(
+            &built_in("chunk.frag").text,
+            ShaderStage::Fragment,
+            &CHUNK,
+            "chunk.frag",
+        )
+        .unwrap();
+        assert!(link(&vertex, &fragment).is_ok());
+    }
+
+    /// The `const float` named `name` in `source`, written `const float NAME = value;`.
+    fn float_constant(source: &str, name: &str) -> f32 {
+        let start = source
+            .find(&format!("const float {name} = "))
+            .unwrap_or_else(|| panic!("{name} is missing"));
+        let body = &source[start..];
+        body[body.find('=').unwrap() + 1..body.find(';').unwrap()]
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    /// The Rust copy of the built-in `water.frag`'s alpha (pinned line by line in
+    /// `built_in_water_alpha_matches_the_documented_formula`), with its own constants.
+    struct WaterAlpha {
+        surface: f32,
+        half_path: f32,
+        min_sine: f32,
+        underside: f32,
+    }
+
+    impl WaterAlpha {
+        fn of_built_in() -> Self {
+            let source = built_in("water.frag").text;
+            Self {
+                surface: float_constant(&source, "SURFACE_ALPHA"),
+                half_path: float_constant(&source, "WATER_HALF_PATH"),
+                min_sine: float_constant(&source, "MIN_SINE"),
+                underside: float_constant(&source, "UNDERSIDE_ALPHA"),
+            }
+        }
+
+        /// The alpha of a surface over `depth` blocks seen along `offset`, from above
+        /// (`front_facing`) or below.
+        fn alpha(&self, depth: f32, offset: [f32; 3], front_facing: bool) -> f32 {
+            if !front_facing {
+                return self.underside;
+            }
+            let length = offset.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let path = depth / (offset[1].abs() / length).max(self.min_sine);
+            self.surface.max(1.0 - (-path / self.half_path).exp2())
+        }
+    }
+
+    #[test]
+    fn built_in_water_alpha_matches_the_documented_formula() {
+        let source: String = built_in("water.frag")
+            .text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        for expression in [
+            "floatpath=depth/max(abs(offset.y)/length(offset),MIN_SINE);",
+            "returnmax(SURFACE_ALPHA,1.0-exp2(-path/WATER_HALF_PATH));",
+            "floatalpha=gl_FrontFacing?water_alpha(v_water_depth,v_offset):UNDERSIDE_ALPHA;",
+            "out_color=vec4(color,alpha);",
+            // The same fog as chunk.frag, on the colour only.
+            "floatt=clamp((distance-frame.fog.x)*frame.fog.z,0.0,1.0);",
+            "floatedge=t*t*(3.0-2.0*t);",
+            "floathaze=1.0-exp2(-distance*distance*frame.fog.w);",
+            "return1.0-(1.0-haze)*(1.0-edge);",
+            "mix(texel*v_shade,frame.fog_color.rgb,fog_amount(length(v_offset)))",
+        ] {
+            assert!(source.contains(expression), "water.frag lacks {expression}");
+        }
+        let vertex: String = built_in("chunk.vert")
+            .text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        // Word 1 bits 16..22, in cells, times the cell height: blocks.
+        assert!(vertex.contains("v_water_depth=float((quad.y>>16)&63u)*draw.cell.y;"));
+    }
+
+    /// Decision 0020, point 7: shallow water shows the bed, deep or grazing water turns
+    /// opaque, a "deep" quad is opaque at once, and the underside has a fixed alpha.
+    #[test]
+    fn water_depth_maps_to_alpha_as_decided() {
+        let water = WaterAlpha::of_built_in();
+        assert_eq!(
+            (
+                water.surface,
+                water.half_path,
+                water.min_sine,
+                water.underside
+            ),
+            (0.3, 4.0, 0.05, 0.5)
+        );
+        let down = [0.0, -10.0, 0.0];
+        // Straight down: the path is the depth; half hidden at the half path.
+        assert_eq!(water.alpha(water.half_path, down, true), 0.5);
+        // One block of water hides less than the floor, so the floor holds.
+        assert_eq!(water.alpha(1.0, down, true), water.surface);
+        assert_eq!(water.alpha(0.0, down, true), water.surface);
+        // Deeper is more opaque, never less.
+        let mut previous = 0.0;
+        for depth in 0..=16 {
+            let alpha = water.alpha(depth as f32, down, true);
+            assert!(alpha >= previous, "depth {depth}");
+            previous = alpha;
+        }
+        // At a shallow angle the same water hides more: sine 0.5 doubles the path.
+        let slanted = [3.0_f32.sqrt(), -1.0, 0.0];
+        assert!((water.alpha(2.0, slanted, true) - 0.5).abs() < 1e-6);
+        // A grazing view is capped by the least sine, not divided by zero.
+        let grazing = water.alpha(1.0, [100.0, 0.0, 0.0], true);
+        assert!((grazing - (1.0 - (-20.0_f32 / 4.0).exp2())).abs() < 1e-6);
+        // "Deep" (63 cells of a chunk) is opaque in 8-bit colour.
+        assert!(water.alpha(63.0, down, true) * 255.0 > 254.5);
+        // From below the depth does not count.
+        assert_eq!(water.alpha(63.0, down, false), water.underside);
+        assert_eq!(water.alpha(0.0, down, false), water.underside);
     }
 
     #[test]
@@ -427,6 +574,7 @@ void main() { broken }
         for (file_name, stage) in [
             ("chunk.vert", ShaderStage::Vertex),
             ("chunk.frag", ShaderStage::Fragment),
+            ("water.frag", ShaderStage::Fragment),
         ] {
             assert_eq!(
                 built_in_push_offsets(file_name, stage),

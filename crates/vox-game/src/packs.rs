@@ -28,6 +28,8 @@ const BUILT_IN_MODS: &str = "mods";
 const CHUNK_VERTEX_SHADER: &str = "core:shaders/chunk.vert";
 /// Resource id of the terrain fragment shader ([`ShaderSources::chunk_fragment`]).
 const CHUNK_FRAGMENT_SHADER: &str = "core:shaders/chunk.frag";
+/// Resource id of the water fragment shader ([`ShaderSources::water_fragment`]).
+const WATER_FRAGMENT_SHADER: &str = "core:shaders/water.frag";
 /// Resource id of the overlay vertex shader ([`ShaderSources::overlay_vertex`]).
 const OVERLAY_VERTEX_SHADER: &str = "core:shaders/overlay.vert";
 /// Resource id of the overlay fragment shader ([`ShaderSources::overlay_fragment`]).
@@ -87,7 +89,7 @@ pub fn pack_stack(
     (stack, missing)
 }
 
-/// Reads the four shaders from `stack`, each named by its resource id.
+/// Reads the five shaders from `stack`, each named by its resource id.
 ///
 /// # Errors
 /// [`ResourceError::NotFound`] naming the id of a shader no pack has, or
@@ -96,6 +98,7 @@ pub fn load_shaders(stack: &PackStack) -> Result<ShaderSources, ResourceError> {
     Ok(ShaderSources {
         chunk_vertex: load_shader(stack, CHUNK_VERTEX_SHADER)?,
         chunk_fragment: load_shader(stack, CHUNK_FRAGMENT_SHADER)?,
+        water_fragment: load_shader(stack, WATER_FRAGMENT_SHADER)?,
         overlay_vertex: load_shader(stack, OVERLAY_VERTEX_SHADER)?,
         overlay_fragment: load_shader(stack, OVERLAY_FRAGMENT_SHADER)?,
     })
@@ -149,6 +152,7 @@ mod tests {
         let shaders = load_shaders(&stack).unwrap();
         assert_eq!(shaders.chunk_vertex.name, CHUNK_VERTEX_SHADER);
         assert_eq!(shaders.chunk_fragment.name, CHUNK_FRAGMENT_SHADER);
+        assert_eq!(shaders.water_fragment.name, WATER_FRAGMENT_SHADER);
         assert_eq!(shaders.overlay_vertex.name, OVERLAY_VERTEX_SHADER);
         assert_eq!(shaders.overlay_fragment.name, OVERLAY_FRAGMENT_SHADER);
         assert!(shaders.chunk_vertex.text.contains("void main"));

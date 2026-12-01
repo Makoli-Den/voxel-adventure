@@ -16,12 +16,16 @@ pub struct ShaderSource {
 /// The shaders of every pipeline the renderer builds, passed to [`crate::create_renderer`].
 ///
 /// Each is compiled and checked against what its pipeline provides once, at startup.
+/// `chunk_vertex` is linked with both `chunk_fragment` and `water_fragment`, so it must write
+/// every input either reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderSources {
     /// Vertex stage of the terrain (chunk mesh) pipeline.
     pub chunk_vertex: ShaderSource,
     /// Fragment stage of the terrain (chunk mesh) pipeline.
     pub chunk_fragment: ShaderSource,
+    /// Fragment stage of the water pipeline, which shares `chunk_vertex` (decision 0020).
+    pub water_fragment: ShaderSource,
     /// Vertex stage of the overlay (screen rectangles) pipeline.
     pub overlay_vertex: ShaderSource,
     /// Fragment stage of the overlay (screen rectangles) pipeline.

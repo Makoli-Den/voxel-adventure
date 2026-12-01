@@ -121,7 +121,8 @@ impl MeshUploader {
     ) -> Result<(), RenderError> {
         self.quads.clear();
         mesh.pack_quads_into(&mut self.quads);
-        let result = renderer.set_tile_mesh(tile, &self.quads, mesh.face_quads);
+        // No water quads until the mesher writes them (decision 0020, step 5b).
+        let result = renderer.set_tile_mesh(tile, &self.quads, mesh.face_quads, 0);
         self.tolerate_full_pool(result)
     }
 
