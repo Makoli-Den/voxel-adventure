@@ -1,11 +1,9 @@
 //! Per-frame resources: command buffers, synchronization objects and timestamp queries.
 
-use std::time::Duration;
-
 use ash::vk;
 
 use super::gpu::Gpu;
-use super::timestamps::{FRAME_START_QUERY, TIMESTAMPS_PER_FRAME, TimestampClock};
+use super::timestamps::{FRAME_START_QUERY, FrameTimes, TIMESTAMPS_PER_FRAME, TimestampClock};
 use crate::RenderError;
 
 /// How many frames the CPU may prepare while the GPU is still drawing earlier ones.
@@ -21,7 +19,8 @@ pub struct FrameSlot {
     pub image_available: vk::Semaphore,
     /// Signaled when the GPU finished this frame; lets the CPU reuse the slot.
     pub in_flight: vk::Fence,
-    /// The frame's start and end timestamps; `None` if the queue cannot write them.
+    /// The frame's timestamps (start, chunk-pass end, end); `None` if the queue cannot
+    /// write them.
     pub timestamps: Option<vk::QueryPool>,
 }
 
@@ -97,14 +96,14 @@ impl Frames {
         self.submitted += 1;
     }
 
-    /// The GPU time of the last frame submitted in the current slot, if that frame was
+    /// The GPU times of the last frame submitted in the current slot, if that frame was
     /// measured and its time has not been taken yet. Each measurement is returned once.
     ///
     /// Call right after waiting on the current slot's fence: that proves the frame
     /// finished, so its results are available and reading them never waits. Called
     /// earlier, the results may not be ready and the measurement is dropped. After a
     /// completed fence wait that cannot happen: the `NOT_READY` arm below is only defensive.
-    pub fn take_gpu_time(&mut self) -> Result<Option<Duration>, RenderError> {
+    pub fn take_gpu_time(&mut self) -> Result<Option<FrameTimes>, RenderError> {
         let index = slot_index(self.submitted);
         let (Some(clock), Some(pool)) = (self.clock, self.slots[index].timestamps) else {
             return Ok(None);
@@ -127,10 +126,7 @@ impl Frames {
             )
         };
         match read {
-            Ok(()) => {
-                let [start, end] = ticks;
-                Ok(clock.elapsed(start, end))
-            }
+            Ok(()) => Ok(FrameTimes::read(&clock, &ticks)),
             Err(vk::Result::NOT_READY) => Ok(None),
             Err(error) => Err(error.into()),
         }

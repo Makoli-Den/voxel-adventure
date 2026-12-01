@@ -45,6 +45,9 @@ pub struct Options {
     /// Fly sideways at [`FLY_SPEED`] for this many seconds and then quit, for measuring
     /// how streaming behaves while the camera moves. `None` leaves the camera to the player.
     pub fly_seconds: Option<f32>,
+    /// Fly the fixed benchmark route (`route`), print a figure line per second and quit at
+    /// its end. Cannot be combined with `--fly`.
+    pub route: bool,
     /// Resource pack directories from `--pack`, in command-line order. They are layered over
     /// the built-in pack, each one above the previous, so a later pack overrides an earlier
     /// one file by file (decision 0013).
@@ -63,6 +66,7 @@ impl Default for Options {
             view_radius_given: false,
             horizon_given: false,
             fly_seconds: None,
+            route: false,
             packs: Vec::new(),
             mods: Vec::new(),
         }
@@ -82,7 +86,7 @@ pub enum Command {
 /// constants, so the text cannot disagree with what the parser accepts.
 pub fn usage() -> String {
     format!(
-        "Usage: vox-game [--background] [--view-radius N] [--horizon BLOCKS] [--fly SECONDS] [--pack DIR]... [--mods DIR]...
+        "Usage: vox-game [--background] [--view-radius N] [--horizon BLOCKS] [--fly SECONDS] [--route] [--pack DIR]... [--mods DIR]...
 
 Options:
   --background     open the window without taking the keyboard focus
@@ -91,6 +95,7 @@ Options:
                    (default {DEFAULT_HORIZON_BLOCKS}); 0 draws only the full-detail circle; may be
                    lowered to keep the mesh budget or for a 24-bit depth buffer
   --fly SECONDS    fly sideways automatically, then quit (for measuring)
+  --route          fly the fixed benchmark route, print figures every second, then quit
   --pack DIR       use the resource pack in DIR over the built-in one; repeatable, a later
                    pack overrides an earlier one
   --mods DIR       load the mods found in DIR instead of the built-in mods folder; repeatable,
@@ -114,6 +119,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 let value = args.next().ok_or("--fly needs a number of seconds")?;
                 options.fly_seconds = Some(parse_fly_seconds(&value)?);
             }
+            "--route" => options.route = true,
             "--view-radius" => {
                 let value = args.next().ok_or("--view-radius needs a number")?;
                 options.view_radius = parse_view_radius(&value)?;
@@ -135,6 +141,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "-h" | "--help" => return Ok(Command::Help),
             _ => return Err(format!("unknown option: {arg}")),
         }
+    }
+    if options.route && options.fly_seconds.is_some() {
+        return Err("--route and --fly both steer the camera; give only one".to_owned());
     }
     Ok(Command::Run(options))
 }
@@ -274,6 +283,20 @@ mod tests {
     }
 
     #[test]
+    fn route_is_recognized_and_excludes_fly() {
+        assert_eq!(
+            parse_all(&["--route", "--background"]),
+            Ok(Command::Run(Options {
+                route: true,
+                background: true,
+                ..Options::default()
+            }))
+        );
+        let error = parse_all(&["--route", "--fly", "3"]).unwrap_err();
+        assert!(error.contains("--route"), "{error}");
+    }
+
+    #[test]
     fn the_usage_states_the_radius_limits() {
         let text = usage();
         assert!(text.contains(&MAX_VIEW_RADIUS.to_string()));
@@ -289,6 +312,7 @@ mod tests {
         assert!(text.contains("--view-radius"));
         assert!(text.contains("--horizon"));
         assert!(text.contains("--fly"));
+        assert!(text.contains("--route"));
         assert!(text.contains("--pack"));
         assert!(text.contains("--mods"));
         assert!(text.contains("--help"));

@@ -3,7 +3,6 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -22,7 +21,7 @@ use super::render_pass::RenderPass;
 use super::retired::{self, Retired};
 use super::swapchain::{self, Swapchain};
 use super::texture::{BlockTextureSet, TextureArray};
-use super::timestamps;
+use super::timestamps::{self, FrameTimes};
 use crate::chunk_push::{frame_bytes, origin_bytes};
 use crate::face_culling::{DrawRanges, visible_ranges};
 use crate::frustum::Frustum;
@@ -88,10 +87,10 @@ pub struct VulkanRenderer {
     camera: CameraView,
     /// The fog, as given to [`Renderer::set_fog`].
     fog: Fog,
-    /// Draw counts of the most recently recorded frame; its `gpu_time` stays `None`.
+    /// Draw counts of the most recently recorded frame; its GPU times stay `None`.
     drawn: RenderStats,
-    /// GPU time of the most recent frame whose timestamps were read.
-    last_gpu_time: Option<Duration>,
+    /// GPU times of the most recent frame whose timestamps were read.
+    last_gpu_times: Option<FrameTimes>,
 }
 
 impl VulkanRenderer {
@@ -173,7 +172,7 @@ impl VulkanRenderer {
             camera: CameraView::IDENTITY,
             fog: Fog::OFF,
             drawn: RenderStats::default(),
-            last_gpu_time: None,
+            last_gpu_times: None,
         })
     }
 
@@ -210,7 +209,8 @@ impl VulkanRenderer {
     /// swapchain image `image_index` to the sky color and the depth buffer to the far
     /// plane of the depth mode, then the chunk and tile meshes are drawn, then the overlay over them. The render pass
     /// also moves the image to the present layout, so no barriers are needed. If the slot
-    /// has a query pool, a timestamp is written before the first and after the last command.
+    /// has a query pool, a timestamp is written before the first command, after the last mesh
+    /// draw and after the last command.
     ///
     /// Returns the draw counts of the recorded frame (meshes only, not the overlay).
     // HOT PATH: runs every frame. Everything lives on the stack, nothing is allocated; the
@@ -269,7 +269,8 @@ impl VulkanRenderer {
         // draw follows all mesh draws, see `record_overlay`. The query pool
         // is a timestamp pool with the frame's queries; it exists only if the queue writes
         // timestamps, and the fence wait proved the previous frame in this slot, its last
-        // user, finished. Its reset and both writes lie outside the render pass.
+        // user, finished. Its reset and the start and end writes lie outside the render pass;
+        // the chunk-pass end write lies inside it, which `vkCmdWriteTimestamp` allows.
         unsafe {
             device.begin_command_buffer(command_buffer, &begin_info)?;
             if let Some(pool) = slot.timestamps {
@@ -317,6 +318,9 @@ impl VulkanRenderer {
                         drawn.count_draw(tile.level(), range.count);
                     }
                 }
+            }
+            if let Some(pool) = slot.timestamps {
+                timestamps::record_chunks_end(device, command_buffer, pool);
             }
             if let Some(overlay) = &self.overlay {
                 self.record_overlay(command_buffer, overlay, extent);
@@ -519,8 +523,8 @@ impl Renderer for VulkanRenderer {
                 .wait_for_fences(&[slot.in_flight], true, NO_TIMEOUT)?;
         }
         // The wait proved the slot's previous frame finished, so its timing can be read.
-        if let Some(gpu_time) = self.frames.take_gpu_time()? {
-            self.last_gpu_time = Some(gpu_time);
+        if let Some(times) = self.frames.take_gpu_time()? {
+            self.last_gpu_times = Some(times);
         }
         // The wait proved which frames are finished; meshes only they used can go now.
         self.retired.release(retired::completed_after_wait(
@@ -617,7 +621,9 @@ impl Renderer for VulkanRenderer {
 
     fn stats(&self) -> RenderStats {
         RenderStats {
-            gpu_time: self.last_gpu_time,
+            gpu_time: self.last_gpu_times.map(|times| times.total),
+            gpu_chunk_time: self.last_gpu_times.map(|times| times.chunks),
+            gpu_overlay_time: self.last_gpu_times.map(|times| times.overlay),
             ..self.drawn
         }
     }

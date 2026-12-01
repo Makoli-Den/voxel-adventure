@@ -517,6 +517,19 @@ fn line(label: &str, value: impl std::fmt::Display) -> String {
     format!("{label:<LABEL_WIDTH$}{value}")
 }
 
+/// The GPU time of the chunk pass and the overlay of the latest measured frame (not averaged,
+/// so it flickers more than the `GPU` line), or `n/a`.
+pub(crate) fn pass_times(stats: &RenderStats) -> String {
+    match (stats.gpu_chunk_time, stats.gpu_overlay_time) {
+        (Some(chunks), Some(overlay)) => format!(
+            "chunks {:.2} ms, overlay {:.2} ms",
+            millis(chunks),
+            millis(overlay)
+        ),
+        _ => "n/a".to_owned(),
+    }
+}
+
 /// The short name of a block for the panel: the registry name without its `mod:` prefix, since
 /// the panel is narrow and the mod is rarely what the player wants to read.
 pub fn block_label(registry_name: &str) -> &str {
@@ -572,6 +585,7 @@ pub fn lines(
                     |gpu| format!("<= {:.2} ms", millis(gpu)),
                 ),
             ));
+            lines.push(line("Passes", pass_times(stats)));
             // The counts are only meaningful once frames have been drawn.
             lines.push(line(
                 "Drawn",
@@ -854,6 +868,21 @@ mod tests {
         };
         let text = lines(Some(&summary()), &stats, &StreamStats::default(), false).join("\n");
         assert!(text.contains("289 meshes, 1014652 triangles"), "{text}");
+        assert!(text.contains("Passes   n/a"), "{text}");
+    }
+
+    #[test]
+    fn the_pass_times_come_from_the_render_stats() {
+        let stats = RenderStats {
+            gpu_chunk_time: Some(Duration::from_micros(1_250)),
+            gpu_overlay_time: Some(Duration::from_micros(30)),
+            ..RenderStats::default()
+        };
+        let text = lines(Some(&summary()), &stats, &StreamStats::default(), false).join("\n");
+        assert!(
+            text.contains("Passes   chunks 1.25 ms, overlay 0.03 ms"),
+            "{text}"
+        );
     }
 
     #[test]

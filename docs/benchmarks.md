@@ -889,3 +889,52 @@ or band of sky is visible at the borders between levels. A count of pure sky-col
 below the horizon finds 6 single pixels at the start view, the same 6 at `--horizon 0` (sparkles
 at T-junctions of the greedy mesh, not new), and 16 (radius 8) and 34 (maximum) isolated single
 pixels from 300 blocks up, none forming a line or a hole.
+
+## Frame budget on the benchmark route (2026-12-01, roadmap phase 0)
+
+Development machine (RTX 4070 SUPER), release build, `vox-game --background --route --horizon H`
+with a hidden console, the window as the game opens it (about 800 x 600), default radius 8,
+seed 1, frame limit off. Three rounds, alternating 2048 and 4096. The route (`route.rs`) is
+5 s standing at the start pose, 20 s of level flight at 160 blocks/s, then one full turn in
+10 s. The figures are the per-second `Route` lines averaged over each part of the route; each
+cell is the median of the three runs, the brackets give the three values where they spread.
+
+**8192 was not measured:** `MAX_HORIZON_BLOCKS` caps `--horizon` at 4096, so the game refuses
+8192. Raising the cap is step 4f of the roadmap.
+
+| Horizon, part | FPS | Frame | Work (CPU, GPU wait included) | GPU total | Chunk pass | Overlay | Meshes | Triangles |
+|---|---|---|---|---|---|---|---|---|
+| 2048 standing | 2081 | 0.48 ms | 0.42 ms | 0.42 ms | 0.41 ms | < 0.01 ms | 362 | 246,808 |
+| 2048 flying | 2550 | 0.44 ms | 0.38 ms | 0.34 ms | 0.33 ms | 0.01 ms | 283 | 208,407 |
+| 2048 turning | 2723 | 0.38 ms (0.34-0.38) | 0.32 ms | 0.22 ms | 0.21 ms | 0.01 ms | 271 | 147,737 |
+| 4096 standing | 1782 (1691-1845) | 0.56 ms (0.54-0.59) | 0.50 ms | 0.50 ms | 0.49 ms | 0.01 ms | 432 | 287,296 |
+| 4096 flying | 2094 (1796-2167) | 0.52 ms (0.50-0.91) | 0.45 ms (0.45-0.78) | 0.41 ms | 0.40 ms | 0.01 ms | 344 | 246,686 |
+| 4096 turning | 2485 | 0.41 ms | 0.35 ms | 0.31 ms | 0.30 ms | 0.01 ms | 330 | 190,190 |
+
+Meshes and triangles are the average of the per-second values (the last frame of each second).
+
+| Whole run (run summary) | 2048 | 4096 |
+|---|---|---|
+| FPS | 2552 (2510, 2552, 2611) | 2153 (1988, 2153, 2190) |
+| 1% low | 342-485 | 150-348 |
+| Worst frame | 16.4, 35.8, 16.9 ms | 44.1, 474.0, 21.1 ms |
+| Tiles loaded at the end | 1,083 | 1,312 |
+| Triangles by level 0..4, last frame | 99,158 / 29,710 / 30,358 / 12,452 / 0 | 99,158 / 29,710 / 30,358 / 29,624 / 26,066 |
+
+**Where the 11.1 ms of a 90 FPS frame go.** At most 0.59 ms of it is used, about 5 percent:
+- *GPU, chunk pass:* the largest line everywhere, 0.21-0.49 ms. It grows with the triangles
+  drawn (147 k turning to 287 k standing). It is an upper bound: it includes the clear and the
+  wait for the swapchain image (see `RenderStats::gpu_chunk_time`).
+- *GPU, overlay:* about 0.01 ms; the HUD costs nothing measurable.
+- *CPU:* `work` is within 0.1 ms of the GPU time and includes the fence wait, so the CPU part
+  alone (camera, streaming, recording) is below about 0.1 ms on average; the difference between
+  `frame` and `work` (about 0.06 ms) is the HUD rebuild, the title and the event loop.
+- *Horizon 4096 against 2048:* levels 3 and 4 add 40 k triangles and 70 meshes at the start
+  view and 0.08 ms of chunk pass standing.
+- *Spikes, not averages, break the budget:* every run has worst frames above 11.1 ms while
+  flying (16-474 ms). Earlier probes put such frames at level-border crossings that free
+  hundreds of mesh buffers at once (see LOD streaming above); the 474 ms frame and the 4.07 ms
+  second around it in one 4096 run were not isolated (a hypothesis: the same cause, or the
+  machine). Bounded freeing is step 3e of the roadmap.
+- The 2048 standing overlay rounds below 0.01 ms while the 4096 one reads 0.01 ms; at this size
+  the difference is noise, not explained.

@@ -28,6 +28,7 @@ window, the renderer and the threads.
 | `hud` | metrics panel, crosshair, pause menu and settings page as `OverlayRect`s, with their hit boxes |
 | `settings` | `Settings` (view radius and horizon), `Slider` (range, step, value mapping), the settings file |
 | `metrics` | `FrameHistory`, `Summary` (FPS and lows) |
+| `route` | `Route`: the `--route` benchmark flight and its per-second figure lines |
 | `pacing` | `frame_interval`, `MAX_FRAME_TIME` |
 | `view_distance` | `effective_horizon`, `fog`, `far_plane` |
 | `mod_scripts` | console lines for mod statuses and messages |
@@ -83,13 +84,18 @@ window, the renderer and the threads.
    - flying: the camera moves at `MOVE_SPEED` (40 blocks/s), clamped to `FLY_FLOOR` (-512) and
      `FLY_CEILING` (544); the body follows the eye;
    - `--fly`: always flies sideways at `FLY_SPEED` (160 blocks/s); the run ends after the
-     given seconds.
+     given seconds;
+   - `--route`: the camera is a pure function of the time since the first frame (`route::pose`):
+     5 s standing at the start pose, 20 s of level flight along the start heading at
+     `FLY_SPEED` (3,200 blocks), 10 s of one full turn on the spot (`ROUTE_SECONDS` = 35).
 2. **Streaming** (`stream`): see [Applying a frame of streaming](#applying-a-frame-of-streaming).
 3. **Selection**: number key and wheel steps since the last frame.
 4. **Edit** (`edit`): at most one queued edit, see [Editing](#editing).
 5. **Mod messages** are printed to stderr, tagged with the mod id.
 6. **Render**: `render_frame`, then `stats()`.
 7. **Metrics**: the frame is recorded; the HUD is rebuilt every `REFRESH_INTERVAL` (500 ms).
+   With `--route` the first frame of each new route second prints the previous second's line,
+   and the game quits once the route time reaches `ROUTE_SECONDS`.
 
 Between frames (`about_to_wait`): without the frame limit the next redraw is requested at once
 (`Poll`). With the limit (L key) the loop sleeps until the next frame: `pacing::frame_interval`
@@ -291,6 +297,7 @@ of solid blocks; flying is always allowed.
 | `--view-radius N` | full-detail radius in chunks, 0 to `MAX_VIEW_RADIUS` (16), default 8; wins over the settings file |
 | `--horizon BLOCKS` | tile horizon, 0 to `MAX_HORIZON_BLOCKS` (4096), default 2048; 0 means no tiles; may be lowered at start; wins over the settings file |
 | `--fly SECONDS` | fly sideways at `FLY_SPEED` (160 blocks/s), then quit |
+| `--route` | fly the fixed benchmark route (see [One frame](#one-frame)), print a line per second, then quit; not with `--fly` |
 | `--pack DIR` | layer a pack over the mods' assets; repeatable, a later one wins |
 | `--mods DIR` | load mods from DIR instead of `mods/`; repeatable; a mod id may appear in one folder only |
 | `-h`, `--help` | print the usage |
@@ -331,6 +338,7 @@ The panel (top left, F3 hides it) is refreshed every 500 ms over the last 10 s o
 | `Frame` | average and worst interval between frames |
 | `Work` | average and worst time spent producing a frame, GPU wait included |
 | `GPU` | average GPU time, an upper bound (`<=`), or `n/a` |
+| `Passes` | GPU time of the chunk pass and of the overlay in the latest measured frame (not averaged), or `n/a` |
 | `Drawn` | meshes drawn and triangles in the last frame |
 | `Columns` | columns loaded and still queued |
 | `Tiles` | tiles loaded and still queued |
@@ -338,7 +346,9 @@ The panel (top left, F3 hides it) is refreshed every 500 ms over the last 10 s o
 | `Keys`, `Edit` | key reminders |
 | `Place` | the selected block (name without `mod:`) |
 
-Console: the first time nothing is queued, one line gives the fill time, mesh count and memory,
+Console: with `--route`, one line per route second: FPS, average frame interval, average
+`work`, average GPU time with its chunk-pass and overlay parts (over the frames that had one),
+and the meshes and triangles of the second's last frame. The first time nothing is queued, one line gives the fill time, mesh count and memory,
 average job and upload times and the worker count. At exit the run summary adds triangles per
 tile level, the horizon, loaded counts, mesh memory and how often columns or tiles were waiting
 after the first fill.

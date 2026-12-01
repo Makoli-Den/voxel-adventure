@@ -98,7 +98,8 @@ in blocks; overlay in window pixels; fog in blocks from the camera; texture size
    - `record_mesh`: push 16 bytes at `CHUNK_ORIGIN_OFFSET` (`origin_bytes`), bind the one
      buffer as vertex buffer (offset 0) and index buffer (`index_offset`, `UINT32`), then one
      `vkCmdDrawIndexed` per range.
-5. Overlay, if any: bind the overlay pipeline, push the image size (8 bytes,
+5. If the slot has a query pool, write the chunk-pass end timestamp (`BOTTOM_OF_PIPE`, inside
+   the pass). Overlay, if any: bind the overlay pipeline, push the image size (8 bytes,
    `window_size_bytes`), one non-indexed draw of all rectangles.
 6. End the pass (it moves the image to the present layout), write the end timestamp
    (`BOTTOM_OF_PIPE`), end the command buffer.
@@ -130,7 +131,7 @@ The frustum extraction works unchanged for both.
 **Per-frame resources and synchronisation** (details in the Vulkan page):
 - `FRAMES_IN_FLIGHT` = 2 slots, each with a command buffer, an `image_available` semaphore,
   an `in_flight` fence (created signaled) and, if the queue writes timestamps, a query pool
-  of `TIMESTAMPS_PER_FRAME` (2) queries. One `render_finished` semaphore per swapchain image.
+  of `TIMESTAMPS_PER_FRAME` (3) queries. One `render_finished` semaphore per swapchain image.
 - **Retirement:** a replaced or removed mesh or overlay buffer goes to `Retired<Buffer>`,
   stamped with the number of frames submitted so far, and is dropped once that many frames
   are proven finished. Proof comes from the slot fence wait in `render_frame`, from any device
@@ -190,15 +191,19 @@ visible geometry. The swapchain prefers `B8G8R8A8_UNORM`: shaders work in gamma 
 | `triangles` | sum of index counts / 3 over the draws actually issued (saturating `u64`) |
 | `triangles_per_level` | the same split by tile level, `[u64; LOD_LEVEL_COUNT]` (5 entries, 0 = chunks) |
 | `gpu_time` | `Option<Duration>` between the start and end timestamps of the newest finished, read frame |
+| `gpu_chunk_time` | the part of that frame up to the end of the last mesh draw: clear, image wait, chunk and tile draws |
+| `gpu_overlay_time` | the rest: the overlay draw and the end of the render pass; the two parts add up to `gpu_time` |
 
 Limits:
 - Counts keep their previous values for calls that record nothing (minimized, rebuild,
   out-of-date image).
+- The three GPU fields come from the same frame and are all `Some` or all `None`.
 - `gpu_time` lags the counts by about `FRAMES_IN_FLIGHT` frames, is `None` until the first
   read and forever on a queue without timestamps, and repeats the last value if a read fails.
 - `gpu_time` is an **upper bound**: the start timestamp is at `TOP_OF_PIPE` while colour
   output waits for the swapchain image, and frames can overlap when the GPU is the bottleneck.
-  It includes the overlay and excludes presentation.
+  It includes the overlay and excludes presentation. The same holds for `gpu_chunk_time`,
+  which carries the image wait; `gpu_overlay_time` starts after the mesh draws and has none.
 
 ## 6. Performance
 
@@ -220,7 +225,8 @@ Limits:
   [fog and camera-relative drawing](../benchmarks.md#fog-and-camera-relative-drawing-2026-11-24-step-s1-of-decision-0015),
   [per-direction culling](../benchmarks.md#per-direction-culling-2026-11-24-step-s2b-of-decision-0015),
   [tiles and reversed Z](../benchmarks.md#tiles-and-reversed-z-in-the-renderer-2026-11-24-step-s5-of-decision-0015),
-  [LOD streaming](../benchmarks.md#lod-streaming-2026-11-25-step-s7-of-decision-0015).
+  [LOD streaming](../benchmarks.md#lod-streaming-2026-11-25-step-s7-of-decision-0015),
+  [frame budget on the route](../benchmarks.md#frame-budget-on-the-benchmark-route-2026-12-01-roadmap-phase-0).
 
 ## 7. Decisions
 

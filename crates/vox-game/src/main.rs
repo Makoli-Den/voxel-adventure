@@ -21,6 +21,7 @@ mod mod_scripts;
 mod pacing;
 mod packs;
 mod physics;
+mod route;
 mod selection;
 mod settings;
 mod startup;
@@ -61,6 +62,7 @@ use input_mode::{InputMode, MenuButton, Outcome, Page, SettingsRow};
 use metrics::FrameHistory;
 use pacing::MAX_FRAME_TIME;
 use physics::{Body, Space, WalkInput};
+use route::Route;
 use selection::Selection;
 use settings::{Settings, Slider};
 use streaming::{ChunkStreamer, ColumnSpans, StreamStats, Terrain, area, remesh};
@@ -218,6 +220,8 @@ struct App {
     block_textures: Option<BlockTextures>,
     /// When the app was created, for the `--fly` autopilot's duration.
     run_started: Instant,
+    /// The benchmark route of `--route`, which steers the camera; `None` without it.
+    route: Option<Route>,
     window: Option<Arc<Window>>,
     renderer: Option<Box<dyn Renderer>>,
     /// The terrain every streaming job and every remesh generates from.
@@ -301,6 +305,13 @@ impl App {
     fn new(options: Options, shaders: ShaderSources, content: Content, mods: ModHost) -> Self {
         let input_mode = InputMode::new(input_mode::starts_awaiting(&options));
         // Without tiles until `start` knows what the renderer's depth buffer allows.
+        let route = options.route.then(|| {
+            Route::new(
+                camera_start(WORLD_SEED),
+                CAMERA_START_YAW,
+                CAMERA_START_PITCH,
+            )
+        });
         let settings_path = settings::file_path();
         let stored = Settings::load(&settings_path);
         let settings = stored.with_overrides(&options);
@@ -323,6 +334,7 @@ impl App {
             shaders,
             block_textures: Some(content.textures),
             run_started: Instant::now(),
+            route,
             window: None,
             renderer: None,
             streamer: None,
@@ -434,8 +446,11 @@ impl App {
     /// Moves the camera for the time since the last frame and hands it to the renderer.
     fn update_camera(&mut self, since_last_frame: Duration) {
         let dt = since_last_frame.as_secs_f32().min(MAX_FRAME_TIME);
-        // The autopilot always flies, whatever mode the player toggled.
-        if self.walking && self.options.fly_seconds.is_none() {
+        // The autopilots always fly, whatever mode the player toggled.
+        if let Some(route) = self.route.as_mut() {
+            self.camera = route.camera();
+            self.body = Body::from_eye(self.camera.position().to_array());
+        } else if self.walking && self.options.fly_seconds.is_none() {
             // Walking: the body decides where the eye is (decision 0012). While the menu is
             // open the body stands still, so the player does not fall (or keep walking)
             // while paused.
@@ -716,6 +731,10 @@ impl App {
         if let Err(error) = self.record_frame(interval, started.elapsed()) {
             self.fail(event_loop, error);
         }
+        // After recording, so the frame that ends the route completes its last second.
+        if self.route.as_ref().is_some_and(Route::finished) {
+            event_loop.exit();
+        }
     }
 
     /// Adds a finished frame to the metrics and refreshes the metrics panel now and then.
@@ -727,6 +746,13 @@ impl App {
         let gpu = self.render_stats.gpu_time;
         self.live_frames.push(interval, work, gpu);
         self.run_frames.push(interval, work, gpu);
+        if let Some(line) = self
+            .route
+            .as_mut()
+            .and_then(|route| route.record(interval, work, &self.render_stats))
+        {
+            println!("{line}");
+        }
 
         if self.last_frame.duration_since(self.last_report) >= metrics::REFRESH_INTERVAL {
             self.last_report = self.last_frame;
