@@ -146,6 +146,17 @@ filled by a mapped copy; no staging, no sub-allocation. The overlay is one more 
 The depth image and the texture array have their own device-local allocations. Vulkan only
 guarantees 4096 allocations (`maxMemoryAllocationCount`).
 
+**Mesh pool allocator (not wired yet).** `pool_allocator.rs` holds the sub-allocator decision
+0018 plans for the mesh pool: a buddy allocator over quad ranges, with no graphics API.
+`PoolAllocator::allocate(quads)` returns a `PoolRange` (first quad, block size) or `None` when
+the count is above `MAX_BLOCK_QUADS` or no free block is large enough; `free(range)` merges the
+block with its free buddies and panics on a range that is not live. Blocks are powers of two
+from `MIN_BLOCK_QUADS` = 32 to `MAX_BLOCK_QUADS` = 131,072 quads; `MESH_POOL_QUADS` = 8 M
+quads (64 MiB of 8-byte quads). Free lists are linked through a per-slot array (one slot per
+32 quads), so both calls are O(log n) with no allocation: about 9 ns per allocation and 16 ns
+per free in release on the development machine (`pool_timing`, an ignored test).
+`stats()` reports live ranges and used quads, rounding waste included.
+
 **Block textures.** One `R8G8B8A8_UNORM` 2D array image, one layer per texture, device-local.
 `MipChain::build` makes the full chain on the CPU (2x2 box filter, rounded half up, layers never
 mixed, no premultiplied alpha, gamma-space averaging), `log2(size) + 1` levels. The sampler:
@@ -267,13 +278,17 @@ Limits:
 
 - `cargo test -p vox-render`: all unit tests and doc tests. None needs a GPU; they cover
   push layouts, culling, depth mode, shader checks against the real files in
-  `assets/core/shaders/`, mip chains, overlay bytes, retirement and timestamp math.
+  `assets/core/shaders/`, mip chains, overlay bytes, retirement, timestamp math and the pool allocator
+  (100,000 random operations against a reference model).
 - `cargo clippy -p vox-render -- -D warnings` and `cargo fmt` before every commit.
 - Ignored timing test, CPU cost per mesh of the frustum test plus per-direction culling
   (`face_culling.rs`, module `timing`):
   `cargo test -p vox-render --release -- --ignored per_chunk_cpu_cost --nocapture`.
   It prints ns per mesh for the frustum-only path and the full path over about 200 synthetic
   surface chunks. It is a measurement, not a check.
+- Ignored timing test of the mesh pool allocator (`pool_allocator.rs`):
+  `cargo test -p vox-render --release -- --ignored pool_timing --nocapture`. It prints ns per
+  allocation and per free for 4,096 mesh-sized ranges on the full pool.
 - Picture and frame-time checks need the game window; follow the window rules in
   `CLAUDE.md` (`--background`, hidden console) and record results in
   [benchmarks.md](../benchmarks.md).
