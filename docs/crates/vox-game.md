@@ -153,7 +153,10 @@ Far away the unit is a **tile** of level 1 to `MAX_LOD_LEVEL` (4); a tile keeps 
 
 When the plan changes, every loaded key it no longer keeps is stale. Each stale key needs every
 key of the new plan that draws any of its ground (a column, or all layers of a tile). Stale
-keys that share a needed key form one **group** (`swap::groups`).
+keys that share a needed key form one **group** (`swap::groups`). The needed keys of a stale key
+come from `Plan::cover_keys_of`, which walks the plan's quadtree down only through nodes that hold
+keys (`Plan::branches`), so a stale tile of level 7 costs a few lookups, not one per column of its
+16,384.
 - A group stays as it is until all its new keys are finished (loaded or waiting for upload).
   Then they are uploaded and the stale keys removed in the same `Changes`, so the ground is
   never bare and never drawn by two levels.

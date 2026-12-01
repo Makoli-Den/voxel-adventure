@@ -78,6 +78,10 @@ pub struct Plan {
     /// The selected tile columns (the leaves of level 1 or more, at their selection's layer),
     /// which are what a column of chunks is covered by.
     leaf_set: HashSet<TilePos>,
+    /// The quadtree nodes of level 1 or more (at the selection's layer) that have a column of
+    /// `column_set` or a tile of `leaf_set` strictly inside: where [`Self::cover_keys_of`] must
+    /// look deeper.
+    branches: HashSet<TilePos>,
 }
 
 impl Plan {
@@ -114,10 +118,34 @@ impl Plan {
             tile_set: tiles.iter().map(|(_, tile)| *tile).collect(),
             leaf_set,
             tiles,
+            branches: HashSet::new(),
         };
         plan.columns = plan.wanted_columns(camera);
         plan.column_set = plan.columns.iter().map(|(_, column)| *column).collect();
+        plan.branches = plan.branch_nodes();
         plan
+    }
+
+    /// Every ancestor of every column and leaf tile of the plan, up to [`MAX_LOD_LEVEL`]. A walk
+    /// up stops at the first ancestor already there, whose own ancestors are there too, so the
+    /// cost is about one insert per key.
+    fn branch_nodes(&self) -> HashSet<TilePos> {
+        let mut branches = HashSet::new();
+        let columns = self.column_set.iter().map(|c| (0, c.x, c.z));
+        let tiles = self
+            .leaf_set
+            .iter()
+            .map(|t| (t.level(), t.pos().x, t.pos().z));
+        for (level, x, z) in columns.chain(tiles) {
+            for parent in level + 1..=MAX_LOD_LEVEL {
+                let shift = parent - level;
+                let pos = ChunkPos::new(x >> shift, TILE_LAYER, z >> shift);
+                if !branches.insert(TilePos::new(parent, pos)) {
+                    break;
+                }
+            }
+        }
+        branches
     }
 
     /// The radius's area and the level-0 leaves, without repeats and without any column the
@@ -184,6 +212,51 @@ impl Plan {
                 let pos = ChunkPos::new(column.x >> level, layer, column.z >> level);
                 Key::Tile(TilePos::new(level, pos))
             }));
+        }
+    }
+
+    /// Appends the keys of this plan that draw any ground of `key`'s footprint: the same keys as
+    /// [`Self::cover_keys`] for every column of it (some may repeat), found by walking down the
+    /// quadtree only where the plan has keys ([`Self::branch_nodes`]) instead of column by
+    /// column: a stale tile of level 7 is 16,384 columns.
+    pub fn cover_keys_of(&self, key: Key, keys: &mut Vec<Key>) {
+        let (origin, size) = key.footprint();
+        let level = size.trailing_zeros() as u8;
+        // A key of this plan at the footprint's own level or coarser draws all of it.
+        if level == 0
+            || self
+                .covering_level(origin)
+                .is_some_and(|found| found >= level)
+        {
+            self.cover_keys(origin, keys);
+        } else {
+            self.cover_below(level, origin.x >> level, origin.z >> level, keys);
+        }
+    }
+
+    /// Appends the keys strictly inside the quadtree node `(level, x, z)`, `level >= 1`.
+    fn cover_below(&self, level: u8, x: i32, z: i32, keys: &mut Vec<Key>) {
+        let node = TilePos::new(level, ChunkPos::new(x, TILE_LAYER, z));
+        if !self.branches.contains(&node) {
+            return;
+        }
+        let child = level - 1;
+        for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let (cx, cz) = (2 * x + dx, 2 * z + dz);
+            let pos = ChunkPos::new(cx, TILE_LAYER, cz);
+            if child == 0 {
+                let column = Column::new(cx, cz);
+                if self.column_set.contains(&column) {
+                    keys.push(Key::Column(column));
+                }
+            } else if self.leaf_set.contains(&TilePos::new(child, pos)) {
+                keys.extend(
+                    tile_layers_in(child)
+                        .map(|layer| Key::Tile(TilePos::new(child, ChunkPos::new(cx, layer, cz)))),
+                );
+            } else {
+                self.cover_below(child, cx, cz, keys);
+            }
         }
     }
 }
@@ -273,6 +346,36 @@ mod tests {
         );
         assert!(plan.covers(column));
         assert!(plan.keeps_tile(tile));
+    }
+
+    #[test]
+    fn cover_keys_of_a_footprint_are_the_cover_keys_of_its_columns() {
+        // The keys of a plan around another centre are stale keys of every level, some beyond
+        // the horizon of the first plan, some under finer or coarser leaves of it.
+        const HORIZON: i32 = 8192;
+        let plan = Plan::new(Column::new(0, 0), RADIUS, HORIZON);
+        for other in [Column::new(37, -5), Column::new(-300, 260)] {
+            let old = Plan::new(other, RADIUS, HORIZON);
+            let stale = old
+                .columns()
+                .iter()
+                .map(|(_, column)| Key::Column(*column))
+                .chain(old.tiles().iter().map(|(_, tile)| Key::Tile(*tile)));
+            for key in stale {
+                let mut fast = Vec::new();
+                plan.cover_keys_of(key, &mut fast);
+                let mut slow = Vec::new();
+                let (origin, size) = key.footprint();
+                for z in origin.z..origin.z + size {
+                    for x in origin.x..origin.x + size {
+                        plan.cover_keys(Column::new(x, z), &mut slow);
+                    }
+                }
+                let fast: HashSet<Key> = fast.into_iter().collect();
+                let slow: HashSet<Key> = slow.into_iter().collect();
+                assert_eq!(fast, slow, "{key:?}");
+            }
+        }
     }
 
     /// The meshes a plan can make: a column of chunks per level-0 leaf and a mesh per tile
