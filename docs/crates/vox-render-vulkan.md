@@ -31,7 +31,7 @@ is for someone changing the backend.
 | `buffer.rs`, `memory.rs` | `Buffer::with_data`, `memory::allocate`, `find_memory_type`. |
 | `mesh.rs`, `overlay.rs` | `GpuMesh`, `GpuOverlay`: serialise and upload. |
 | `texture.rs`, `one_time.rs` | `TextureArray`, `BlockTextureSet`, `OneTimeCommands`. |
-| `timestamps.rs` | Timestamp recording and `TimestampClock::elapsed`. |
+| `timestamps.rs` | Timestamp recording, `TimestampClock::elapsed` and `FrameTimes::read`. |
 | `renderer.rs` | `VulkanRenderer`: owns everything, the frame loop, the trait impl. |
 
 ## Startup order
@@ -156,11 +156,14 @@ written once at creation and never change. The descriptor pool holds exactly one
 
 - Enabled only if the queue family's `timestampValidBits` is non-zero and
   `timestampPeriod` is positive and finite (`TimestampClock::new`).
-- Per frame: reset both queries, write `FRAME_START_QUERY` at `TOP_OF_PIPE` before the render
-  pass, `FRAME_END_QUERY` at `BOTTOM_OF_PIPE` after it.
+- Per frame: reset the `TIMESTAMPS_PER_FRAME` (3) queries, write `FRAME_START_QUERY` at
+  `TOP_OF_PIPE` before the render pass, `CHUNKS_END_QUERY` at `BOTTOM_OF_PIPE` inside it after
+  the last mesh draw (before the overlay), and `FRAME_END_QUERY` at `BOTTOM_OF_PIPE` after it.
 - `Frames::advance` flags the slot as measured after a successful submit.
-  `Frames::take_gpu_time`, called right after that slot's fence wait, reads both results as
-  `TYPE_64` without the wait flag; `NOT_READY` yields `None`.
+  `Frames::take_gpu_time`, called right after that slot's fence wait, reads the three results as
+  `TYPE_64` without the wait flag; `NOT_READY` yields `None`. `FrameTimes::read` turns them into
+  the whole frame, the chunk pass (start to chunk end) and the overlay (chunk end to end);
+  one span that does not fit a `Duration` drops the whole measurement.
 - `TimestampClock::elapsed` masks the difference to the valid bits (wrap-safe) and multiplies
   by the period.
 

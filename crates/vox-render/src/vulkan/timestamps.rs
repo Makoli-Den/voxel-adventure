@@ -1,9 +1,10 @@
 //! GPU frame timing with timestamp queries (core Vulkan 1.0).
 //!
-//! Each frame slot owns a query pool with two timestamps: one written before the
-//! frame's first command, one after its last. [`TimestampClock`] turns the two raw
-//! counter values into a duration; it is pure arithmetic and unit tested. See
-//! decision 0008.
+//! Each frame slot owns a query pool with three timestamps: one written before the
+//! frame's first command, one after the last mesh draw (the end of the chunk pass) and one
+//! after its last command. [`TimestampClock`] turns two raw counter values into a duration
+//! and [`FrameTimes::read`] splits a frame into its passes; both are pure arithmetic and
+//! unit tested. See decision 0008.
 
 use std::time::Duration;
 
@@ -11,12 +12,19 @@ use ash::vk;
 
 /// The query that holds the timestamp written before the frame's commands.
 pub const FRAME_START_QUERY: u32 = 0;
+/// The query that holds the timestamp written after the last mesh draw: the end of the chunk
+/// pass and the start of the overlay.
+pub const CHUNKS_END_QUERY: u32 = 1;
 /// The query that holds the timestamp written after the frame's commands.
-pub const FRAME_END_QUERY: u32 = 1;
-/// Queries in each frame slot's pool: the start and the end timestamp.
+pub const FRAME_END_QUERY: u32 = 2;
+/// Queries in each frame slot's pool: the start, the chunk-pass end and the end timestamp.
 pub const TIMESTAMPS_PER_FRAME: u32 = FRAME_END_QUERY + 1;
-// The one reset of `0..TIMESTAMPS_PER_FRAME` must cover both queries, start before end.
-const _: () = assert!(FRAME_START_QUERY == 0 && FRAME_START_QUERY < FRAME_END_QUERY);
+// The one reset of `0..TIMESTAMPS_PER_FRAME` must cover every query, in the order written.
+const _: () = assert!(
+    FRAME_START_QUERY == 0
+        && FRAME_START_QUERY < CHUNKS_END_QUERY
+        && CHUNKS_END_QUERY < FRAME_END_QUERY
+);
 
 /// Width of the widest timestamp counter: a query result is a `u64`, and Vulkan allows
 /// `timestampValidBits` of 36 up to 64 (or 0 for "no timestamps").
@@ -66,6 +74,35 @@ impl TimestampClock {
     }
 }
 
+/// The GPU time of one frame, whole and split by pass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameTimes {
+    /// From the start to the end timestamp: the whole frame.
+    pub total: Duration,
+    /// From the start timestamp to the end of the last mesh draw: the clear, the wait for the
+    /// swapchain image and the chunk and tile draws.
+    pub chunks: Duration,
+    /// From the end of the last mesh draw to the end timestamp: the overlay draw and the end
+    /// of the render pass.
+    pub overlay: Duration,
+}
+
+impl FrameTimes {
+    /// Splits a frame's `ticks`, indexed by the `*_QUERY` constants, with `clock`; `None` if
+    /// a span does not fit a `Duration`.
+    pub fn read(
+        clock: &TimestampClock,
+        ticks: &[u64; TIMESTAMPS_PER_FRAME as usize],
+    ) -> Option<Self> {
+        let at = |query: u32| ticks[query as usize];
+        Some(Self {
+            total: clock.elapsed(at(FRAME_START_QUERY), at(FRAME_END_QUERY))?,
+            chunks: clock.elapsed(at(FRAME_START_QUERY), at(CHUNKS_END_QUERY))?,
+            overlay: clock.elapsed(at(CHUNKS_END_QUERY), at(FRAME_END_QUERY))?,
+        })
+    }
+}
+
 /// Resets the frame's timestamps and writes the start timestamp.
 ///
 /// # Safety
@@ -79,8 +116,8 @@ pub unsafe fn record_frame_start(
     pool: vk::QueryPool,
 ) {
     // SAFETY: the caller guarantees the recording state outside a render pass, the
-    // pool's type and size, and that no pending work uses it. The reset covers both
-    // queries and comes first, so both are unavailable when written, as Vulkan requires.
+    // pool's type and size, and that no pending work uses it. The reset covers every
+    // query and comes first, so each is unavailable when written, as Vulkan requires.
     unsafe {
         device.cmd_reset_query_pool(
             command_buffer,
@@ -97,6 +134,22 @@ pub unsafe fn record_frame_start(
     }
 }
 
+/// Writes the chunk-pass end timestamp once every earlier command of the frame (the mesh
+/// draws) has completed. Allowed inside the render pass.
+///
+/// # Safety
+/// The conditions of [`record_frame_start`] hold, except that the command buffer may be
+/// inside a render pass, and it was recorded earlier into the same `command_buffer` (so the
+/// query was reset and is still unwritten).
+pub unsafe fn record_chunks_end(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    pool: vk::QueryPool,
+) {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { write_after_earlier_commands(device, command_buffer, pool, CHUNKS_END_QUERY) };
+}
+
 /// Writes the end timestamp once every earlier command of the frame has completed.
 ///
 /// # Safety
@@ -107,14 +160,33 @@ pub unsafe fn record_frame_end(
     command_buffer: vk::CommandBuffer,
     pool: vk::QueryPool,
 ) {
-    // SAFETY: see the caller's contract; the end query was reset by `record_frame_start`
-    // and not written since.
+    // SAFETY: forwarded from this function's contract.
+    unsafe { write_after_earlier_commands(device, command_buffer, pool, FRAME_END_QUERY) };
+}
+
+/// Writes timestamp `query` at the bottom of the pipe, after every earlier command.
+///
+/// # Safety
+/// `command_buffer` is a primary command buffer of `device` in the recording state (inside
+/// or outside a render pass), from a pool whose queue family has non-zero
+/// `timestampValidBits`; `pool` is a timestamp pool of `device` with
+/// [`TIMESTAMPS_PER_FRAME`] queries; and `query` was reset earlier in the same command
+/// buffer by [`record_frame_start`] and not written since.
+unsafe fn write_after_earlier_commands(
+    device: &ash::Device,
+    command_buffer: vk::CommandBuffer,
+    pool: vk::QueryPool,
+    query: u32,
+) {
+    // SAFETY: see the caller's contract; `vkCmdWriteTimestamp` is valid in both render pass
+    // scopes (the render pass has no multiview), and the query is reset and unwritten as
+    // Vulkan requires.
     unsafe {
         device.cmd_write_timestamp(
             command_buffer,
             vk::PipelineStageFlags::BOTTOM_OF_PIPE,
             pool,
-            FRAME_END_QUERY,
+            query,
         );
     }
 }
@@ -140,6 +212,21 @@ mod tests {
         // 52.08 ns as an f32 is not exact; allow a nanosecond per thousand.
         let expected_ns = 52_080_000_f64;
         assert!((time.as_nanos() as f64 - expected_ns).abs() < expected_ns / 1e3);
+    }
+
+    #[test]
+    fn a_frame_splits_into_the_chunk_pass_and_the_overlay() {
+        let times = FrameTimes::read(&nanosecond_clock(), &[1_000, 4_000, 4_500]).unwrap();
+        assert_eq!(times.total, Duration::from_nanos(3_500));
+        assert_eq!(times.chunks, Duration::from_nanos(3_000));
+        assert_eq!(times.overlay, Duration::from_nanos(500));
+        assert_eq!(times.chunks + times.overlay, times.total);
+    }
+
+    #[test]
+    fn a_span_that_does_not_fit_gives_no_frame_times() {
+        let huge_period = TimestampClock::new(64, f32::MAX).unwrap();
+        assert_eq!(FrameTimes::read(&huge_period, &[0, 0, u64::MAX]), None);
     }
 
     #[test]
