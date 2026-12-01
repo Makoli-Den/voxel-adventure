@@ -179,8 +179,10 @@ Far away the unit is a **tile** of level 1 to `MAX_LOD_LEVEL` (4); a tile keeps 
   whose `mesh_cost` stays under `MAX_LEAVES` (3000) with a `LEAF_COUNT_SAFETY_PERCENT` (5)
   margin.
 - `fog`: the end is the farther of `(radius - sqrt 2) * 32` (at least `MIN_FOG_END`, 32 blocks)
-  and `horizon - HORIZON_INSET_BLOCKS` (about 22.6). The start is `FOG_START_FRACTION` (0.6)
-  of the end. The far plane is the fog end plus `FAR_PLANE_MARGIN` (1 block), so the renderer's
+  and `horizon - HORIZON_INSET_BLOCKS` (about 22.6). The edge fade covers the last
+  `EDGE_FADE_FRACTION` (0.15) before the end. A haze by distance alone, the same at every
+  horizon, hides half a colour at `HAZE_HALF_DISTANCE` (6144 blocks): about 7 percent at
+  2,048 blocks and 26 percent at 4,096. The far plane is the fog end plus `FAR_PLANE_MARGIN` (1 block), so the renderer's
   frustum test skips what the fog would hide anyway.
 
 ### Settings
@@ -230,7 +232,8 @@ a Back button:
 | `UNLOAD_MARGIN` | 1 chunk | `streaming::area` |
 | `JOBS_PER_WORKER` | 2 | `streaming` |
 | `MAX_UPLOADS_PER_FRAME` | 4 meshes | `streaming` |
-| `FOG_START_FRACTION` | 0.6 | `view_distance` |
+| `EDGE_FADE_FRACTION` | 0.15 | `view_distance` |
+| `HAZE_HALF_DISTANCE` | 6144 blocks | `view_distance` |
 | `FAR_PLANE_MARGIN` | 1.0 block | `view_distance` |
 
 ## Editing
@@ -401,4 +404,4 @@ after the first fill.
 
 Why it is built this way: decisions 0010 (streaming), 0011 (editing), 0012 (physics),
 0013 (packs and content), 0014 (mods), 0015 (deep world, LOD, fog), 0016 (input and menu),
-0017 (landscape and water) in [`docs/decisions/`](../decisions/).
+0017 (landscape and water), 0019 (far horizon, fog) in [`docs/decisions/`](../decisions/).

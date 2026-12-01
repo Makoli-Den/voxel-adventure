@@ -1,9 +1,10 @@
 //! How far the player sees: the horizon the game can afford, the fog and the camera's far plane,
-//! so the end of the drawn terrain is never visible (decision 0015, fog step and S7).
+//! so the end of the drawn terrain is never visible (decisions 0015, fog step and S7, and 0019).
 //!
 //! The terrain is drawn in full detail within the view radius and as level-of-detail tiles out to
-//! the horizon. The fog is complete before the nearest place where terrain may be missing, and
-//! the fog colour is the sky colour, so the edge of the terrain melts into the sky. The far plane
+//! the horizon. The fog is a light haze by distance alone plus a narrow edge fade that is
+//! complete before the nearest place where terrain may be missing, and the fog colour is the sky
+//! colour, so the edge of the terrain melts into the sky. The far plane
 //! lies just beyond the fog end: everything farther would be drawn fully fogged, that is
 //! invisible, so the renderer's frustum test may skip it.
 
@@ -31,11 +32,14 @@ const MISSING_TERRAIN_INSET_CHUNKS: f32 = SQRT_2;
 /// checks the bound against the real selection.
 const HORIZON_INSET_BLOCKS: f32 = CHUNK_SIZE_F32 * SQRT_2 / 2.0;
 
-/// Where the fog starts, as a fraction of where it ends: the value decision 0015 proposed,
-/// kept after looking at screenshots at radius 8 and 16 (the start view and from 200 blocks
-/// up): the nearer terrain stays crisp, and the fade over the last 40 percent shows no band
-/// and no visible edge. Other values were not compared.
-const FOG_START_FRACTION: f32 = 0.6;
+/// How much of the distance to the fog end the edge fade covers: it starts at
+/// `1 - EDGE_FADE_FRACTION` of the end. Decision 0019's value, checked by eye on screenshots.
+const EDGE_FADE_FRACTION: f32 = 0.15;
+
+/// Where the haze hides half of a colour, in blocks: decision 0019's value, checked by eye on
+/// screenshots at horizons 2048 and 4096 (start view and 300 blocks up). The same at every
+/// horizon, so the slider does not change the look of near terrain.
+const HAZE_HALF_DISTANCE: f32 = 6144.0;
 
 /// The smallest fog end, in blocks: one chunk. Below a view radius of 2 the bound of
 /// [`MISSING_TERRAIN_INSET_CHUNKS`] leaves no fog-free distance at all; the camera then sees
@@ -119,8 +123,9 @@ pub fn horizon_note(requested: i32, view_radius: i32, horizon: Horizon) -> Optio
     ))
 }
 
-/// The fog for a view radius in chunks and a horizon in blocks (0: no tiles): complete just
-/// before the nearest terrain that may be missing, starting at [`FOG_START_FRACTION`] of that.
+/// The fog for a view radius in chunks and a horizon in blocks (0: no tiles): the haze of
+/// [`HAZE_HALF_DISTANCE`] and an edge fade over the last [`EDGE_FADE_FRACTION`] before the
+/// nearest terrain that may be missing.
 ///
 /// The terrain drawn is the full-detail circle together with the disc of tiles, so the nearest
 /// missing terrain is at least as far as the farther of the two bounds.
@@ -133,8 +138,9 @@ pub fn fog(view_radius: i32, horizon: i32) -> Fog {
         radius_end
     };
     Fog {
-        start: FOG_START_FRACTION * end,
+        start: (1.0 - EDGE_FADE_FRACTION) * end,
         end,
+        haze_half_distance: HAZE_HALF_DISTANCE,
     }
 }
 
@@ -234,7 +240,7 @@ mod tests {
         let expected = lod::DEFAULT_HORIZON_BLOCKS as f32 - HORIZON_INSET_BLOCKS;
         assert!((far_fog.end - expected).abs() < 1e-3);
         assert!((HORIZON_INSET_BLOCKS - 22.627).abs() < 1e-3);
-        assert!((far_fog.start - FOG_START_FRACTION * expected).abs() < 1e-3);
+        assert!((far_fog.start - (1.0 - EDGE_FADE_FRACTION) * expected).abs() < 1e-3);
         assert!(far_plane(far_fog) > far_fog.end);
         // A horizon inside the full-detail circle does not pull the fog in.
         assert_eq!(fog(DEFAULT_VIEW_RADIUS, 50), fog(DEFAULT_VIEW_RADIUS, 0));
@@ -257,7 +263,36 @@ mod tests {
         let fog = fog(DEFAULT_VIEW_RADIUS, 0);
         let expected_end = (DEFAULT_VIEW_RADIUS as f32 - SQRT_2) * CHUNK_SIZE_F32;
         assert!((fog.end - expected_end).abs() < 1e-3);
-        assert!((fog.start - FOG_START_FRACTION * expected_end).abs() < 1e-3);
+        assert!((fog.start - (1.0 - EDGE_FADE_FRACTION) * expected_end).abs() < 1e-3);
+    }
+
+    /// Haze alone at `distance`: the fog without its edge fade.
+    fn haze_at(distance: f32) -> f32 {
+        Fog {
+            haze_half_distance: HAZE_HALF_DISTANCE,
+            ..Fog::OFF
+        }
+        .amount(distance)
+    }
+
+    #[test]
+    fn the_haze_is_light_at_2048_blocks_and_half_at_its_distance() {
+        assert!(haze_at(2048.0) <= 0.10, "{}", haze_at(2048.0));
+        assert!((haze_at(HAZE_HALF_DISTANCE) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_edge_fades_only_over_its_fraction_and_is_complete_at_the_end() {
+        for horizon in [0, lod::DEFAULT_HORIZON_BLOCKS, lod::MAX_HORIZON_BLOCKS] {
+            let fog = fog(DEFAULT_VIEW_RADIUS, horizon);
+            // Below the fade only the haze is left.
+            let below = (1.0 - EDGE_FADE_FRACTION) * fog.end * 0.999;
+            assert!(
+                (fog.amount(below) - haze_at(below)).abs() < 1e-6,
+                "h{horizon}"
+            );
+            assert_eq!(fog.amount(fog.end), 1.0, "h{horizon}");
+        }
     }
 
     #[test]

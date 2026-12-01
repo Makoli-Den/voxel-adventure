@@ -63,19 +63,22 @@ impl CameraView {
 }
 
 /// Distance fog, as [`crate::Renderer::set_fog`] takes it: faces fade into the sky colour
-/// between [`Self::start`] and [`Self::end`], measured in blocks as the straight-line
-/// distance from the camera.
+/// with the straight-line distance from the camera, in blocks. Two parts combine:
 ///
-/// The fraction of the colour replaced by the sky is `smoothstep(start, end, distance)`:
-/// none before `start`, all of it from `end` on, with a soft beginning and end.
+/// - **Edge fade:** `edge = smoothstep(start, end, distance)`, none before [`Self::start`],
+///   all of it from [`Self::end`] on. It hides where the drawn terrain ends.
+/// - **Haze:** `haze = 1 - exp2(-(distance / haze_half_distance)^2)`, half the colour at
+///   [`Self::haze_half_distance`]. It depends on the distance only, not on the horizon.
+///
+/// The fraction of the colour replaced by the sky is `1 - (1 - haze) * (1 - edge)`.
 ///
 /// ```
 /// use vox_render::Fog;
 ///
-/// let fog = Fog { start: 100.0, end: 200.0 };
+/// let fog = Fog { start: 100.0, end: 200.0, haze_half_distance: 0.0 };
 /// assert!(fog.is_enabled());
 /// assert!(!Fog::OFF.is_enabled());
-/// assert!(!Fog { start: 200.0, end: 100.0 }.is_enabled());
+/// assert!(!Fog { start: 200.0, end: 100.0, haze_half_distance: 0.0 }.is_enabled());
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fog {
@@ -84,6 +87,10 @@ pub struct Fog {
     /// Where the fog is complete, in blocks from the camera. Fog is off unless this is
     /// greater than [`Self::start`].
     pub end: f32,
+    /// Where the haze hides half of a colour, in blocks from the camera. No haze unless this
+    /// is a positive finite number whose `1 / haze_half_distance^2` is a positive finite
+    /// number too. Independent of the edge fade: haze alone is allowed.
+    pub haze_half_distance: f32,
 }
 
 impl Fog {
@@ -91,9 +98,10 @@ impl Fog {
     pub const OFF: Self = Self {
         start: 0.0,
         end: 0.0,
+        haze_half_distance: 0.0,
     };
 
-    /// Whether this fog does anything: both distances are finite numbers and `end` lies
+    /// Whether the edge fade does anything: both distances are finite numbers and `end` lies
     /// beyond `start` by a span whose inverse is finite too (the shader multiplies by it).
     pub fn is_enabled(&self) -> bool {
         let span = self.end - self.start;
@@ -101,13 +109,47 @@ impl Fog {
     }
 
     /// The fog `vec4` of the chunk push constants (`crate::interface::chunk`): start, end,
-    /// `1 / (end - start)` and 0, or all zeros when the fog is off.
+    /// `1 / (end - start)` (all three 0 when the edge fade is off) and
+    /// `1 / haze_half_distance^2` (0 when there is no haze).
     pub(crate) fn push_values(&self) -> [f32; 4] {
+        let haze = self.haze_inverse_square();
         if !self.is_enabled() {
-            return [0.0; 4];
+            return [0.0, 0.0, 0.0, haze];
         }
-        [self.start, self.end, (self.end - self.start).recip(), 0.0]
+        [self.start, self.end, (self.end - self.start).recip(), haze]
     }
+
+    /// `1 / haze_half_distance^2`, or 0 when that is not a positive finite number.
+    fn haze_inverse_square(&self) -> f32 {
+        let inverse = (self.haze_half_distance * self.haze_half_distance).recip();
+        let valid = self.haze_half_distance > 0.0 && inverse.is_finite() && inverse > 0.0;
+        if valid { inverse } else { 0.0 }
+    }
+
+    /// The fraction of a colour the built-in `chunk.frag` replaces by the sky at `distance`
+    /// blocks from the camera, from 0 (none) to 1 (all), so callers can check their fog
+    /// without a GPU.
+    ///
+    /// ```
+    /// use vox_render::Fog;
+    ///
+    /// let fog = Fog { start: 100.0, end: 200.0, haze_half_distance: 1000.0 };
+    /// assert_eq!(fog.amount(0.0), 0.0);
+    /// assert_eq!(fog.amount(200.0), 1.0);
+    /// ```
+    pub fn amount(&self, distance: f32) -> f32 {
+        fog_amount(self.push_values(), distance)
+    }
+}
+
+/// The fraction of a colour the built-in `chunk.frag` replaces by the fog colour, computed
+/// the same way from the pushed values, to pin down what the values mean. The shader's
+/// expression is pinned to this copy by a test in `shader/mod.rs`.
+fn fog_amount(values: [f32; 4], distance: f32) -> f32 {
+    let t = ((distance - values[0]) * values[2]).clamp(0.0, 1.0);
+    let edge = t * t * (3.0 - 2.0 * t);
+    let haze = 1.0 - (-distance * distance * values[3]).exp2();
+    1.0 - (1.0 - haze) * (1.0 - edge)
 }
 
 #[cfg(test)]
@@ -119,13 +161,12 @@ mod tests {
     use crate::tile_box::{FULL_HEIGHT, tile_box};
     use vox_world::{ChunkPos, TilePos};
 
-    /// The fraction of a colour the built-in `chunk.frag` replaces by the fog colour, written
-    /// the same way from the pushed values, to pin down what the values mean. The shader's
-    /// expression is pinned to this copy by a test in `shader/mod.rs`.
-    fn fog_amount(values: [f32; 4], distance: f32) -> f32 {
-        let t = ((distance - values[0]) * values[2]).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    }
+    /// An edge fade from 100 to 300 blocks without haze.
+    const EDGE_ONLY: Fog = Fog {
+        start: 100.0,
+        end: 300.0,
+        haze_half_distance: 0.0,
+    };
 
     /// Distance of the far plane of the test cameras, in blocks.
     const FAR: f32 = 500.0;
@@ -209,22 +250,42 @@ mod tests {
     }
 
     #[test]
-    fn fog_values_are_start_end_and_the_inverse_span() {
+    fn fog_values_are_start_end_the_inverse_span_and_the_haze() {
+        assert_eq!(EDGE_ONLY.push_values(), [100.0, 300.0, 0.005, 0.0]);
+        let hazy = Fog {
+            haze_half_distance: 1000.0,
+            ..EDGE_ONLY
+        };
+        assert_eq!(hazy.push_values(), [100.0, 300.0, 0.005, 1.0e-6]);
+        // Haze alone, without an edge fade.
+        let haze_only = Fog {
+            haze_half_distance: 1000.0,
+            ..Fog::OFF
+        };
+        assert_eq!(haze_only.push_values(), [0.0, 0.0, 0.0, 1.0e-6]);
+        assert!((fog_amount(haze_only.push_values(), 1000.0) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn haze_is_half_at_its_distance_and_combines_with_the_edge() {
         let values = Fog {
-            start: 100.0,
-            end: 300.0,
+            start: 1000.0,
+            end: 2000.0,
+            haze_half_distance: 4000.0,
         }
         .push_values();
-        assert_eq!(values, [100.0, 300.0, 0.005, 0.0]);
+        assert_eq!(fog_amount(values, 0.0), 0.0);
+        // Before the edge fade: haze alone, 1 - 2^(-1/16) at a quarter of its distance.
+        assert!((fog_amount(values, 1000.0) - 0.042_41).abs() < 1e-4);
+        // In the middle of the edge fade: 1 - (1 - haze) * (1 - 0.5).
+        let haze = 1.0 - (-(1500.0_f32 / 4000.0).powi(2)).exp2();
+        assert!((fog_amount(values, 1500.0) - (1.0 - (1.0 - haze) * 0.5)).abs() < 1e-6);
+        assert_eq!(fog_amount(values, 2000.0), 1.0);
     }
 
     #[test]
     fn fog_is_none_before_start_full_from_end_and_smooth_between() {
-        let values = Fog {
-            start: 100.0,
-            end: 300.0,
-        }
-        .push_values();
+        let values = EDGE_ONLY.push_values();
         assert_eq!(fog_amount(values, 0.0), 0.0);
         assert_eq!(fog_amount(values, 100.0), 0.0);
         assert_eq!(fog_amount(values, 200.0), 0.5);
@@ -241,32 +302,57 @@ mod tests {
             Fog {
                 start: 300.0,
                 end: 100.0,
+                haze_half_distance: 0.0,
             },
             Fog {
                 start: f32::NAN,
                 end: 100.0,
+                haze_half_distance: 0.0,
             },
             Fog {
                 start: f32::NEG_INFINITY,
                 end: 100.0,
+                haze_half_distance: 0.0,
             },
             Fog {
                 start: 0.0,
                 end: f32::INFINITY,
+                haze_half_distance: 0.0,
             },
             Fog {
                 start: -f32::MAX,
                 end: f32::MAX,
+                haze_half_distance: 0.0,
             },
             Fog {
                 start: 0.0,
                 end: f32::MIN_POSITIVE / 8.0,
+                haze_half_distance: 0.0,
             },
         ];
         for fog in broken {
             assert!(!fog.is_enabled(), "{fog:?}");
             assert_eq!(fog.push_values(), [0.0; 4], "{fog:?}");
             assert_eq!(fog_amount(fog.push_values(), 1.0e9), 0.0, "{fog:?}");
+        }
+    }
+
+    #[test]
+    fn haze_that_is_not_a_positive_finite_distance_is_off() {
+        let distances = [
+            0.0,
+            -5.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+        ];
+        for haze_half_distance in distances {
+            let fog = Fog {
+                haze_half_distance,
+                ..EDGE_ONLY
+            };
+            assert_eq!(fog.push_values()[3], 0.0, "{fog:?}");
         }
     }
 }
