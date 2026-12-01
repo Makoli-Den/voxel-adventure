@@ -159,7 +159,7 @@ The frustum extraction works unchanged for both.
 host-visible, host-coherent `STORAGE_BUFFER` of `MESH_POOL_BYTES` = 64 MiB, mapped for its
 whole life. A mesh is a range of 8-byte packed quads in it (`ChunkQuad`: cell x, y, z, width - 1,
 height - 1, face; texture layer; see `interface/chunk.rs`), so the meshes at the maximum
-settings take about 12.5 MiB. The vertex shader has no vertex inputs: it reads the quad with
+settings take 15 to 17 MiB (measured). The vertex shader has no vertex inputs: it reads the quad with
 `gl_VertexIndex >> 2` and the corner with `& 3`. Next to the pool: one **shared index buffer**
 of `4q + {0, 1, 2, 0, 2, 3}` for `MAX_MESH_QUADS` = 98,304 quads (2.25 MiB, built once), and
 per frame slot one **draw buffer** (`DrawBuffers`) holding `MAX_DRAWS` = 24,576 origins (16
