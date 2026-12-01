@@ -225,7 +225,8 @@ Limits:
   [fog and camera-relative drawing](../benchmarks.md#fog-and-camera-relative-drawing-2026-11-24-step-s1-of-decision-0015),
   [per-direction culling](../benchmarks.md#per-direction-culling-2026-11-24-step-s2b-of-decision-0015),
   [tiles and reversed Z](../benchmarks.md#tiles-and-reversed-z-in-the-renderer-2026-11-24-step-s5-of-decision-0015),
-  [LOD streaming](../benchmarks.md#lod-streaming-2026-11-25-step-s7-of-decision-0015).
+  [LOD streaming](../benchmarks.md#lod-streaming-2026-11-25-step-s7-of-decision-0015),
+  [frame budget on the route](../benchmarks.md#frame-budget-on-the-benchmark-route-2026-12-01-roadmap-phase-0).
 
 ## 7. Decisions
 
