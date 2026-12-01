@@ -228,7 +228,7 @@ Caves and cave culling; uniform or palette chunk storage; the two-stage generati
   the texture coordinates from it, so a texture repeats once per block at every level (a level-2
   quad `w` cells wide shows `4 * w` repeats; pinned by a shader test with the built-in tables).
   At level 0 `w` is 1.0 and the product is exact, so chunks are placed and textured exactly as
-  before.
+  before. *(Changed by 0018 and 0019: the cell size is a per-axis `cell` `vec4` of the draw entry, and `local = position * cell.xyz`.)*
 - **Mesh box (`vox-render/src/tile_box.rs`).** X and Z span the tile (`TilePos::extent()`
   blocks), Y the lowest to highest vertex, taken once at upload (`MeshHeight`) and scaled by the
   cell size. *Deviation:* (c) asks for this for tiles; it is used for chunks too (one rule, one

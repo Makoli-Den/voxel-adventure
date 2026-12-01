@@ -22,11 +22,15 @@ layout(push_constant) uniform Frame {
 layout(set = 0, binding = 2) readonly buffer Quads {
     uvec2 quads[];
 };
-// One entry per draw, chosen by gl_InstanceIndex. xyz: the corner (0, 0, 0) of the mesh's chunk
-// or tile relative to the camera, in blocks; w: the cell size in blocks (1.0 for a chunk,
-// 2^level for a level-of-detail tile).
+// One entry per draw, chosen by gl_InstanceIndex. origin.xyz: the corner (0, 0, 0) of the mesh's
+// chunk or tile relative to the camera, in blocks; cell.xyz: the size of one cell in blocks per
+// axis (1.0 for a chunk; a level-of-detail tile's cells may differ per axis). Both w are 0.
+struct Draw {
+    vec4 origin;
+    vec4 cell;
+};
 layout(set = 0, binding = 3) readonly buffer Draws {
-    vec4 origins[];
+    Draw draws[];
 };
 
 // Texture coordinates in blocks: one texture repeat per block (the sampler repeats).
@@ -93,16 +97,16 @@ void main() {
     // Four vertices per quad: the shared index buffer counts them from the quad's first vertex.
     uvec2 quad = quads[uint(gl_VertexIndex) >> 2];
     uint corner = uint(gl_VertexIndex) & 3u;
-    vec4 origin = origins[gl_InstanceIndex];
+    Draw draw = draws[gl_InstanceIndex];
     uvec3 cell = uvec3(quad.x, quad.x >> 5, quad.x >> 10) & 31u;
     uint face = min((quad.x >> 25) & 7u, 5u);
     float width = float((quad.x >> 15) & 31u);
     float height = float((quad.x >> 20) & 31u);
     vec3 size = vec3(1.0) + width * abs(FACE_U[face]) + height * abs(FACE_V[face]);
     vec3 position = vec3(cell) + FACE_CORNERS[face * 4u + corner] * size;
-    // The corner in blocks from the mesh's origin; exact (small integers times a power of two).
-    vec3 local = position * origin.w;
-    vec3 offset = local + origin.xyz;
+    // The corner in blocks from the mesh's origin; exact (small integers times powers of two).
+    vec3 local = position * draw.cell.xyz;
+    vec3 offset = local + draw.origin.xyz;
     gl_Position = frame.view_projection * vec4(offset, 1.0);
     v_offset = offset;
     v_uv = vec2(dot(local, FACE_U[face]), dot(local, FACE_V[face]));

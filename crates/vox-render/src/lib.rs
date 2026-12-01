@@ -61,9 +61,10 @@ pub trait Renderer {
     /// entry.
     ///
     /// Quad cells count **cells** of the tile, `0..=32` per axis at the corners, each cell
-    /// [`vox_world::cell_size`]`(tile.level())` blocks (one block for a chunk): the renderer
-    /// places a corner at `tile.origin() + position * cell size` and repeats the textures once
-    /// per block, so a level-2 face one cell wide shows four texture repeats. Every tile of
+    /// [`vox_world::cell_extent`]`(tile.level())` blocks per axis (one block for a chunk): the
+    /// renderer places a corner at `tile.origin() + position * cell extent`, axis by axis, and
+    /// repeats the textures once per block, so a face one cell of 4 blocks wide shows four
+    /// texture repeats. Every tile of
     /// every level is drawn by the same pipeline from the same pool.
     ///
     /// Every tile that has a mesh is drawn each frame unless its box lies entirely outside

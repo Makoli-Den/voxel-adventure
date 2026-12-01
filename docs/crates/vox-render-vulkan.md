@@ -34,7 +34,7 @@ is for someone changing the backend.
 | `retired.rs` | `Retired<T>` and the pure freeing policy. |
 | `buffer.rs`, `memory.rs` | `Buffer::with_data`, `MappedBuffer` (mapped for life, `bytes_mut`), `memory::allocate`, `find_memory_type`. |
 | `mesh.rs` | `MeshPool` (the pool buffer, the buddy allocator, retired ranges) and `GpuMesh` (a pool range, face groups, height). |
-| `draws.rs` | `DrawBuffers`: per frame slot the origins and indirect commands of the frame. |
+| `draws.rs` | `DrawBuffers`: per frame slot the draw entries and indirect commands of the frame. |
 | `chunk_sets.rs` | `ChunkSets`: the chunk descriptor set layout, one set per frame slot, the sampler. |
 | `overlay.rs` | `GpuOverlay`: one vertex buffer per overlay batch. |
 | `texture.rs`, `one_time.rs` | `TextureArray`, `OneTimeCommands`. |
@@ -139,13 +139,13 @@ visible by the next submit).
 |---|---|---|
 | Mesh pool (`MeshPool`, 64 MiB, `STORAGE_BUFFER`) | `HOST_VISIBLE` + `HOST_COHERENT`, mapped for life | `write_quads` into the mesh's range |
 | Shared index buffer (2.25 MiB, `INDEX_BUFFER`) | same | map, copy, unmap (`Buffer::fill`), once |
-| Draw buffers (`DrawBuffers`, one per slot, `STORAGE_BUFFER` + `INDIRECT_BUFFER`) | same, mapped for life | `DrawList::write_origins` and `write_commands` after the slot's fence wait |
+| Draw buffers (`DrawBuffers`, one per slot, `STORAGE_BUFFER` + `INDIRECT_BUFFER`) | same, mapped for life | `DrawList::write_entries` and `write_commands` after the slot's fence wait |
 | Overlay buffer (`GpuOverlay`) | same | map, copy, unmap (`Buffer::fill`) |
 | Texture staging buffer | same, `TRANSFER_SRC` | same; dropped after the upload fence |
 | Texture array | `DEVICE_LOCAL` | `vkCmdCopyBufferToImage` |
 | Depth image | `DEVICE_LOCAL` | cleared each frame |
 
-- Draw buffer layout: `ORIGINS_BYTES` (`MAX_DRAWS` x 16) of origins from offset 0, bound as the
+- Draw buffer layout: `ENTRIES_BYTES` (`MAX_DRAWS` x 32) of draw entries from offset 0, bound as the
   shader's `Draws` buffer with that range, then the commands from `COMMANDS_OFFSET`, 20 bytes
   each. Zero-byte buffers are refused (`RenderError::Unsupported`).
 - Upload checks, because the device has no `robustBufferAccess`: `FaceGroups::new` sums match

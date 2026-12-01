@@ -1,9 +1,9 @@
 //! The chunk pipeline's descriptor sets (decision 0013, "Descriptors"; decision 0018): one per
 //! frame in flight, each with the block textures and their sampler, the mesh pool and that
-//! frame's per-draw origins.
+//! frame's per-draw entries.
 //!
-//! The textures and the pool are the same in every set; only the origins differ, so a frame
-//! slot can rewrite its own origins while the other slot's frame still reads its own.
+//! The textures and the pool are the same in every set; only the entries differ, so a frame
+//! slot can rewrite its own entries while the other slot's frame still reads its own.
 
 use ash::vk;
 
@@ -19,10 +19,10 @@ use crate::interface::chunk::{
 pub struct SetBuffers<'a> {
     /// The mesh pool, bound whole.
     pub pool: vk::Buffer,
-    /// Per frame slot: the buffer whose first `origins_bytes` bytes are that slot's origins.
+    /// Per frame slot: the buffer whose first `entries_bytes` bytes are that slot's entries.
     pub draws: &'a [vk::Buffer; FRAMES_IN_FLIGHT],
-    /// Bytes of the origins region at the start of each draws buffer.
-    pub origins_bytes: vk::DeviceSize,
+    /// Bytes of the entries region at the start of each draws buffer.
+    pub entries_bytes: vk::DeviceSize,
 }
 
 /// The descriptor sets the chunk pipeline reads through, with their layout, their pool and the
@@ -127,7 +127,7 @@ impl ChunkSets {
     /// # Safety
     /// The sets must never have been bound. The buffers must have STORAGE_BUFFER usage, the
     /// pool must be at most `maxStorageBufferRange` (128 MiB on every device) and each draws
-    /// buffer at least `origins_bytes` long; all must outlive every frame that binds the sets.
+    /// buffer at least `entries_bytes` long; all must outlive every frame that binds the sets.
     unsafe fn write_fixed(&self, buffers: &SetBuffers<'_>) {
         let sampler_info = [vk::DescriptorImageInfo {
             sampler: self.sampler,
@@ -139,15 +139,15 @@ impl ChunkSets {
             offset: 0,
             range: vk::WHOLE_SIZE,
         }];
-        let origins_info = buffers.draws.map(|buffer| {
+        let entries_info = buffers.draws.map(|buffer| {
             [vk::DescriptorBufferInfo {
                 buffer,
                 offset: 0,
-                range: buffers.origins_bytes,
+                range: buffers.entries_bytes,
             }]
         });
         let mut writes = Vec::new();
-        for (set, origins) in self.sets.iter().zip(&origins_info) {
+        for (set, entries) in self.sets.iter().zip(&entries_info) {
             let write = vk::WriteDescriptorSet::default().dst_set(*set);
             writes.push(
                 write
@@ -165,7 +165,7 @@ impl ChunkSets {
                 write
                     .dst_binding(DRAWS_BINDING)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(origins),
+                    .buffer_info(entries),
             );
         }
         // SAFETY: the caller guarantees the sets are unused and the buffers fit; the sampler is

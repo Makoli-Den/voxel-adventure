@@ -1,4 +1,4 @@
-//! What the chunk pipeline provides to its shaders: the packed quads and per-draw origins in
+//! What the chunk pipeline provides to its shaders: the packed quads and per-draw entries in
 //! storage buffers, push constants and the block textures (decision 0018).
 //!
 //! # No vertex inputs
@@ -24,13 +24,19 @@
 //! The corner `c` of a quad lies at `cell + FACE_CORNERS[face][c] * size` cells, with `size` 1
 //! along the normal, the width along U and the height along V. The four corners of a face are
 //! `vox_world::Face::corners`, counter-clockwise seen from outside. Positions count **cells** of
-//! the mesh's tile, `0..=32` per axis: a cell is one block in a chunk (level 0) and `2^level`
-//! blocks in a level-of-detail tile (decision 0015). Unused bits are zero.
+//! the mesh's tile, `0..=32` per axis: a cell is one block in a chunk (level 0) and
+//! `vox_world::cell_extent(level)` blocks per axis in a level-of-detail tile (decisions 0015,
+//! 0019). Unused bits are zero.
 //!
-//! # Per-draw origins (binding 3)
-//! `readonly buffer Draws { vec4 origins[]; }`, indexed by `gl_InstanceIndex`: `xyz` the lowest
-//! corner of the draw's chunk or tile, `TilePos::origin()`, minus the camera position, in
-//! blocks; `w` the cell size in blocks (1.0 for a chunk, `2^level` for a tile, exact in `f32`).
+//! # Per-draw entries (binding 3)
+//! `struct Draw { vec4 origin; vec4 cell; };` and `readonly buffer Draws { Draw draws[]; }`,
+//! indexed by `gl_InstanceIndex`, 32 bytes per entry (std430):
+//! - `origin.xyz`: the lowest corner of the draw's chunk or tile, `TilePos::origin()`, minus the
+//!   camera position, in blocks; `w` 0.
+//! - `cell.xyz`: the size of one cell in blocks per axis, `vox_world::cell_extent(level)` (1.0
+//!   for a chunk, exact in `f32`); `w` 0. The axes may differ, so a shader must not assume a
+//!   cube.
+//!
 //! Written by the CPU every frame (decision 0015, camera-relative drawing), one buffer per frame
 //! in flight.
 //!
@@ -43,7 +49,7 @@
 //! The renderer skips meshes whose box lies outside the view. The box spans the whole tile on
 //! X and Z (32 cells) and on Y the mesh's lowest to highest corner (`crate::tile_box`), so a
 //! vertex shader must place every vertex where the renderer expects it:
-//! `origin.xyz + corner * origin.w` with no displacement. A shader pack that moves vertices
+//! `origin.xyz + corner * cell.xyz` with no displacement. A shader pack that moves vertices
 //! (waves, wind) must keep them within that box, or meshes will disappear at the screen edges.
 //!
 //! The renderer also skips, per mesh, the face directions the camera cannot be in front of
@@ -83,17 +89,17 @@
 //! repeats once per block at every level of detail:
 //!
 //! ```glsl
-//! vec3 local = position * origin.w;   // cells to blocks
+//! vec3 local = position * draw.cell.xyz;   // cells to blocks, per axis
 //! v_uv = vec2(dot(local, FACE_U[face]), dot(local, FACE_V[face]));
 //! ```
 //!
-//! `FACE_U` and `FACE_V` are unit axes per face. A greedy quad `w` cells wide on a tile of
-//! level `k` spans `w * 2^k` blocks and the same number of texture repeats; its corners land
-//! on whole numbers, as do tile origins, so the pattern lines up with full-detail chunks and
-//! tiles of other levels (repeat addressing). The mip level comes from the screen derivatives
-//! of `v_uv`, so a far tile samples the same small levels a far chunk would. The lines are
-//! pinned by tests in `shader/mod.rs`, which also check a level-2 quad and unpack every quad
-//! of real chunk meshes with the shader's tables.
+//! `FACE_U` and `FACE_V` are unit axes per face. A greedy quad `w` cells wide along an axis
+//! whose cells are `c` blocks spans `w * c` blocks and the same number of texture repeats; its
+//! corners land on whole numbers, as do tile origins, so the pattern lines up with full-detail
+//! chunks and tiles of other levels (repeat addressing). The mip level comes from the screen
+//! derivatives of `v_uv`, so a far tile samples the same small levels a far chunk would. The
+//! lines are pinned by tests in `shader/mod.rs`, which also check a quad with cells of
+//! 4 x 2 x 4 blocks and unpack every quad of real chunk meshes with the shader's tables.
 //!
 //! # Descriptor resources
 //! One descriptor set (set 0) per frame in flight; bindings 0 and 1 are the same in each:
@@ -103,7 +109,7 @@
 //! | 0       | fragment | the block texture array | `uniform texture2DArray block_textures;`   |
 //! | 1       | fragment | its sampler             | `uniform sampler block_sampler;`           |
 //! | 2       | vertex   | the packed quads        | `readonly buffer Quads { uvec2 quads[]; };` |
-//! | 3       | vertex   | the per-draw origins    | `readonly buffer Draws { vec4 origins[]; };` |
+//! | 3       | vertex   | the per-draw entries    | `readonly buffer Draws { Draw draws[]; };` |
 //!
 //! The block textures (decision 0013) are a 2D array image, one layer per texture, with a full
 //! mip chain down to 1x1, and a separate sampler that repeats, filters with `NEAREST` within a
@@ -120,7 +126,7 @@ use super::{
 };
 
 /// Floats in a GLSL `vec4`: the four homogeneous coordinates `x, y, z, w`.
-const VEC4_FLOATS: u32 = 4;
+pub(crate) const VEC4_FLOATS: u32 = 4;
 
 /// Bytes of a `vec4` of `f32`, tightly packed as std430 lays it out.
 pub(crate) const VEC4_SIZE: u32 = VEC4_FLOATS * F32_SIZE;
@@ -150,7 +156,7 @@ pub(crate) const BLOCK_SAMPLER_BINDING: u32 = 1;
 /// Binding of the mesh pool, the packed quads, in set [`RESOURCE_SET`].
 pub(crate) const QUADS_BINDING: u32 = 2;
 
-/// Binding of the per-draw origins in set [`RESOURCE_SET`].
+/// Binding of the per-draw entries in set [`RESOURCE_SET`].
 pub(crate) const DRAWS_BINDING: u32 = 3;
 
 /// Every descriptor resource, matching the table in the module docs.

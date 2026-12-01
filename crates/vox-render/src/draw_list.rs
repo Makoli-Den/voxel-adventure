@@ -1,12 +1,12 @@
-//! The chunk draws of one frame (decision 0018, point 3): one command and one origin per
-//! visible quad range, the shared index buffer the commands index, and the choice between one
+//! The chunk draws of one frame (decision 0018, point 3): one command and one entry (origin and
+//! cell size) per visible quad range, the shared index buffer the commands index, and the choice between one
 //! multi-draw indirect call and a loop of direct draws.
 //!
 //! Every draw reads the same pattern of indices, `4q + {0, 1, 2, 0, 2, 3}` from index 0, and
 //! moves it onto its quads with `vertexOffset` = 4 x its first quad in the mesh pool, so
 //! `gl_VertexIndex >> 2` is the quad and `& 3` the corner. `instanceCount` is 1 and
 //! `firstInstance` the draw's number, which the vertex shader reads back as `gl_InstanceIndex`
-//! to find the draw's origin. The same commands serve both submission paths.
+//! to find the draw's entry. The same commands serve both submission paths.
 //!
 //! Pure logic and byte packing with no graphics API, so it is unit tested.
 
@@ -14,7 +14,7 @@ use vox_world::{CHUNK_VOLUME, Face, INDICES_PER_QUAD, VERTICES_PER_QUAD};
 
 use crate::chunk_push::write_floats;
 use crate::face_culling::{MAX_DRAWS_PER_MESH, QuadRange};
-use crate::interface::chunk::VEC4_SIZE;
+use crate::interface::chunk::{VEC4_FLOATS, VEC4_SIZE};
 use crate::pool_allocator::MESH_POOL_QUADS;
 
 /// Most meshes the renderer holds at once; `set_tile_mesh` refuses a new tile beyond it. The
@@ -57,8 +57,15 @@ pub(crate) const INSTANCE_COUNT: u32 = 1;
 /// moves it onto its quads with `vertexOffset`.
 pub(crate) const FIRST_INDEX: u32 = 0;
 
-/// Bytes of one draw's origin, a `vec4` of the storage buffer.
-pub(crate) const DRAW_ORIGIN_BYTES: usize = VEC4_SIZE as usize;
+/// `vec4`s of one draw's entry in the storage buffer: the origin, then the cell size.
+const DRAW_ENTRY_VEC4S: usize = 2;
+
+/// Floats of one draw's entry.
+const DRAW_ENTRY_FLOATS: usize = DRAW_ENTRY_VEC4S * VEC4_FLOATS as usize;
+
+/// Bytes of one draw's entry: `struct Draw { vec4 origin; vec4 cell; }`, whose std430 stride is
+/// its size.
+pub(crate) const DRAW_ENTRY_BYTES: usize = DRAW_ENTRY_VEC4S * VEC4_SIZE as usize;
 
 const _: () = assert!(MAX_DRAWS <= GUARANTEED_MAX_DRAW_INDIRECT_COUNT);
 const _: () = assert!(MAX_MESH_QUADS * VERTICES_PER_QUAD as u32 <= GUARANTEED_MAX_INDEX_VALUE);
@@ -73,7 +80,7 @@ pub(crate) struct DrawCommand {
     pub(crate) index_count: u32,
     /// Four times the first quad drawn, counted in the mesh pool.
     pub(crate) vertex_offset: i32,
-    /// The draw's number: where its origin lies in the frame's origins.
+    /// The draw's number: where its entry lies in the frame's entries.
     pub(crate) first_instance: u32,
 }
 
@@ -101,8 +108,9 @@ impl DrawCommand {
 #[derive(Debug)]
 pub(crate) struct DrawList {
     commands: Vec<DrawCommand>,
-    /// Per draw: the tile's origin relative to the camera, and the cell size in `w`.
-    origins: Vec<[f32; 4]>,
+    /// Per draw: the tile's origin relative to the camera (`w` 0), then its cell size per axis
+    /// in blocks (`w` 0), the layout of [`DRAW_ENTRY_BYTES`].
+    entries: Vec<[f32; DRAW_ENTRY_FLOATS]>,
 }
 
 impl DrawList {
@@ -110,18 +118,18 @@ impl DrawList {
     pub(crate) fn new() -> Self {
         Self {
             commands: Vec::with_capacity(MAX_DRAWS),
-            origins: Vec::with_capacity(MAX_DRAWS),
+            entries: Vec::with_capacity(MAX_DRAWS),
         }
     }
 
     /// Forgets the previous frame's draws, keeping the memory.
     pub(crate) fn clear(&mut self) {
         self.commands.clear();
-        self.origins.clear();
+        self.entries.clear();
     }
 
     /// Adds the draw of `range` of a mesh whose quads start at `first_quad` in the pool,
-    /// placed at `origin` (relative to the camera) with cells of `cell_size` blocks. Ignored
+    /// placed at `origin` (relative to the camera) with cells of `cell` blocks per axis. Ignored
     /// once [`MAX_DRAWS`] draws are listed, which the mesh cap rules out.
     // HOT PATH: runs for every draw every frame; two pushes into reserved space.
     pub(crate) fn push(
@@ -129,13 +137,13 @@ impl DrawList {
         first_quad: u32,
         range: QuadRange,
         origin: [f32; 3],
-        cell_size: f32,
+        cell: [f32; 3],
     ) {
         if self.commands.len() == MAX_DRAWS {
             return;
         }
         let quad = first_quad + range.first;
-        let [x, y, z] = origin;
+        let ([x, y, z], [cx, cy, cz]) = (origin, cell);
         self.commands.push(DrawCommand {
             index_count: range.count * INDICES_PER_QUAD as u32,
             // Lossless: the pool's quads times four fit `i32` (checked above).
@@ -143,7 +151,7 @@ impl DrawList {
             // Lossless: below `MAX_DRAWS`.
             first_instance: self.commands.len() as u32,
         });
-        self.origins.push([x, y, z, cell_size]);
+        self.entries.push([x, y, z, 0.0, cx, cy, cz, 0.0]);
     }
 
     /// The commands, in drawing order.
@@ -159,11 +167,11 @@ impl DrawList {
         }
     }
 
-    /// Writes every origin into `out`, [`DRAW_ORIGIN_BYTES`] each, as far as both reach.
+    /// Writes every entry into `out`, [`DRAW_ENTRY_BYTES`] each, as far as both reach.
     // HOT PATH: once per frame, a linear write.
-    pub(crate) fn write_origins(&self, out: &mut [u8]) {
-        for (chunk, origin) in out.chunks_exact_mut(DRAW_ORIGIN_BYTES).zip(&self.origins) {
-            write_floats(chunk, *origin);
+    pub(crate) fn write_entries(&self, out: &mut [u8]) {
+        for (chunk, entry) in out.chunks_exact_mut(DRAW_ENTRY_BYTES).zip(&self.entries) {
+            write_floats(chunk, *entry);
         }
     }
 }
@@ -215,9 +223,13 @@ mod tests {
     fn caps_follow_the_decision() {
         assert_eq!(MAX_DRAWS, 24_576);
         assert_eq!(MAX_MESH_QUADS, 98_304);
-        // 36 bytes per draw: one slot's region stays under a mebibyte.
-        assert_eq!(DRAW_COMMAND_BYTES + DRAW_ORIGIN_BYTES, 36);
-        assert_eq!(MAX_DRAWS * 36, 884_736);
+        // 52 bytes per draw, 32 of them the entry (decision 0019, (b) 5).
+        assert_eq!(DRAW_ENTRY_BYTES, 32);
+        assert_eq!(MAX_DRAWS * DRAW_ENTRY_BYTES, 786_432);
+        assert_eq!(
+            MAX_DRAWS * (DRAW_COMMAND_BYTES + DRAW_ENTRY_BYTES),
+            1_277_952
+        );
     }
 
     #[test]
@@ -235,8 +247,13 @@ mod tests {
     fn a_draw_moves_the_pattern_onto_its_quads_and_numbers_itself() {
         let mut list = DrawList::new();
         let range = QuadRange { first: 3, count: 5 };
-        list.push(64, QuadRange { first: 0, count: 1 }, [1.0, 2.0, 3.0], 1.0);
-        list.push(128, range, [-4.0, 0.5, 8.0], 4.0);
+        list.push(
+            64,
+            QuadRange { first: 0, count: 1 },
+            [1.0, 2.0, 3.0],
+            [1.0; 3],
+        );
+        list.push(128, range, [-4.0, 0.5, 8.0], [4.0, 2.0, 4.0]);
         assert_eq!(
             list.commands()[1],
             DrawCommand {
@@ -249,19 +266,19 @@ mod tests {
         list.write_commands(&mut commands);
         let second: Vec<u32> = (5..10).map(|i| word(&commands, i)).collect();
         assert_eq!(second, [30, 1, 0, 131 * 4, 1]);
-        let mut origins = vec![0; 2 * DRAW_ORIGIN_BYTES];
-        list.write_origins(&mut origins);
-        let second: Vec<f32> = (4..8).map(|i| f32::from_bits(word(&origins, i))).collect();
-        assert_eq!(second, [-4.0, 0.5, 8.0, 4.0]);
+        let mut entries = vec![0; 2 * DRAW_ENTRY_BYTES];
+        list.write_entries(&mut entries);
+        let second: Vec<f32> = (8..16).map(|i| f32::from_bits(word(&entries, i))).collect();
+        assert_eq!(second, [-4.0, 0.5, 8.0, 0.0, 4.0, 2.0, 4.0, 0.0]);
     }
 
     #[test]
     fn clearing_keeps_the_room_and_restarts_the_numbers() {
         let mut list = DrawList::new();
-        list.push(0, QuadRange { first: 0, count: 1 }, [0.0; 3], 1.0);
+        list.push(0, QuadRange { first: 0, count: 1 }, [0.0; 3], [1.0; 3]);
         list.clear();
         assert!(list.commands().is_empty());
-        list.push(32, QuadRange { first: 0, count: 2 }, [0.0; 3], 1.0);
+        list.push(32, QuadRange { first: 0, count: 2 }, [0.0; 3], [1.0; 3]);
         assert_eq!(list.commands()[0].first_instance, 0);
         assert!(list.commands.capacity() >= MAX_DRAWS);
     }
@@ -270,7 +287,7 @@ mod tests {
     fn a_full_list_ignores_more_draws() {
         let mut list = DrawList::new();
         for _ in 0..=MAX_DRAWS {
-            list.push(0, QuadRange { first: 0, count: 1 }, [0.0; 3], 1.0);
+            list.push(0, QuadRange { first: 0, count: 1 }, [0.0; 3], [1.0; 3]);
         }
         assert_eq!(list.commands().len(), MAX_DRAWS);
     }
