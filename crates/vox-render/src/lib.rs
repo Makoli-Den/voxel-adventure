@@ -12,6 +12,14 @@ mod frustum;
 mod interface;
 mod mipmap;
 mod overlay;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "wired into the renderer in step 3d of decision 0018"
+    )
+)]
+mod pool_allocator;
 mod shader;
 mod stats;
 mod texture;
