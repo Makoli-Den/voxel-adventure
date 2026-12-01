@@ -15,6 +15,12 @@ pub const DEFAULT_VIEW_RADIUS: i32 = 8;
 /// about 2,100 tiles (decision 0015, budgets).
 pub const MAX_VIEW_RADIUS: i32 = 16;
 
+/// The smallest `--view-radius` (and radius setting), in chunks.
+pub const MIN_VIEW_RADIUS: i32 = 0;
+
+/// The smallest `--horizon` (and horizon setting), in blocks: 0 draws no tiles.
+pub const MIN_HORIZON_BLOCKS: i32 = 0;
+
 /// How fast the `--fly` autopilot moves the camera, in blocks per second: 5 chunks per
 /// second, several times the player's speed, so streaming is stressed.
 pub const FLY_SPEED: f32 = 160.0;
@@ -32,6 +38,10 @@ pub struct Options {
     /// radius, 0..=[`MAX_HORIZON_BLOCKS`]; 0 draws no tiles (only the full-detail circle). The
     /// game may lower it for the mesh budget or the depth buffer (`view_distance`).
     pub horizon: i32,
+    /// Whether `--view-radius` was given: it then wins over the settings file.
+    pub view_radius_given: bool,
+    /// Whether `--horizon` was given: it then wins over the settings file.
+    pub horizon_given: bool,
     /// Fly sideways at [`FLY_SPEED`] for this many seconds and then quit, for measuring
     /// how streaming behaves while the camera moves. `None` leaves the camera to the player.
     pub fly_seconds: Option<f32>,
@@ -50,6 +60,8 @@ impl Default for Options {
             background: false,
             view_radius: DEFAULT_VIEW_RADIUS,
             horizon: DEFAULT_HORIZON_BLOCKS,
+            view_radius_given: false,
+            horizon_given: false,
             fly_seconds: None,
             packs: Vec::new(),
             mods: Vec::new(),
@@ -105,10 +117,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--view-radius" => {
                 let value = args.next().ok_or("--view-radius needs a number")?;
                 options.view_radius = parse_view_radius(&value)?;
+                options.view_radius_given = true;
             }
             "--horizon" => {
                 let value = args.next().ok_or("--horizon needs a number of blocks")?;
                 options.horizon = parse_horizon(&value)?;
+                options.horizon_given = true;
             }
             "--pack" => {
                 let dir = args.next().ok_or("--pack needs a directory")?;
@@ -146,7 +160,7 @@ fn parse_dir(option: &str, value: &str) -> Result<PathBuf, String> {
 
 fn parse_view_radius(value: &str) -> Result<i32, String> {
     match value.parse::<i32>() {
-        Ok(radius) if (0..=MAX_VIEW_RADIUS).contains(&radius) => Ok(radius),
+        Ok(radius) if (MIN_VIEW_RADIUS..=MAX_VIEW_RADIUS).contains(&radius) => Ok(radius),
         _ => Err(format!(
             "--view-radius must be a whole number from 0 to {MAX_VIEW_RADIUS}, got: {value}"
         )),
@@ -155,7 +169,7 @@ fn parse_view_radius(value: &str) -> Result<i32, String> {
 
 fn parse_horizon(value: &str) -> Result<i32, String> {
     match value.parse::<i32>() {
-        Ok(blocks) if (0..=MAX_HORIZON_BLOCKS).contains(&blocks) => Ok(blocks),
+        Ok(blocks) if (MIN_HORIZON_BLOCKS..=MAX_HORIZON_BLOCKS).contains(&blocks) => Ok(blocks),
         _ => Err(format!(
             "--horizon must be a whole number of blocks from 0 to {MAX_HORIZON_BLOCKS}, got: {value}"
         )),
@@ -232,6 +246,17 @@ mod tests {
         assert!(run(&["--horizon", "2k"]).is_err());
         let error = parse_all(&["--horizon"]).unwrap_err();
         assert!(error.contains("--horizon"), "{error}");
+    }
+
+    #[test]
+    fn the_options_remember_which_distances_were_given() {
+        let given = |args: &[&str]| match parse_all(args) {
+            Ok(Command::Run(options)) => (options.view_radius_given, options.horizon_given),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(given(&[]), (false, false));
+        assert_eq!(given(&["--view-radius", "8"]), (true, false));
+        assert_eq!(given(&["--horizon", "2048"]), (false, true));
     }
 
     #[test]

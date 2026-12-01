@@ -6,7 +6,7 @@ and runs the event loop. It owns the game's `World`, the player's camera and bod
 the HUD and the pause menu.
 
 Rules that do not need a window live in pure modules with unit tests (`cli`, `controls`,
-`input_mode`, `physics`, `editing`, `selection`, `hud`, `metrics`, `pacing`, `view_distance`,
+`input_mode`, `physics`, `editing`, `selection`, `hud`, `settings`, `metrics`, `pacing`, `view_distance`,
 `streaming::{area, lod, plan, scheduler, tracker}`). `main.rs` only applies their answers to the
 window, the renderer and the threads.
 
@@ -25,7 +25,8 @@ window, the renderer and the threads.
 | `physics` | `Body`, `Space`, `is_solid`, `is_liquid` |
 | `editing` | `plan`, `player_edit`, `apply_mod_edits`, `apply_streamed`, `EditedChunks` |
 | `selection` | `Selection`: the block the place key puts down |
-| `hud` | metrics panel, crosshair, pause menu as `OverlayRect`s |
+| `hud` | metrics panel, crosshair, pause menu and settings page as `OverlayRect`s, with their hit boxes |
+| `settings` | `Settings` (view radius and horizon), `Slider` (range, step, value mapping), the settings file |
 | `metrics` | `FrameHistory`, `Summary` (FPS and lows) |
 | `pacing` | `frame_interval`, `MAX_FRAME_TIME` |
 | `view_distance` | `effective_horizon`, `fog`, `far_plane` |
@@ -57,12 +58,13 @@ window, the renderer and the threads.
    `Content: N blocks, M textures`.
 6. **Mod scripts.** `ModHost::start` runs each entry script once, in load order. One status
    line per scripted mod; a failing script disables only its mod (warning).
-7. **Event loop.** Created with `ControlFlow::Poll`. `App::new` builds the `Terrain`
-   (seed `WORLD_SEED` = 1) and places the camera above `vox_world::spawn_point`.
+7. **Event loop.** Created with `ControlFlow::Poll`. `App::new` reads the settings file
+   (see [Settings](#settings)), builds the `Terrain` (seed `WORLD_SEED` = 1) and places the
+   camera above `vox_world::spawn_point`.
 8. **Window and renderer** (`App::start`, on the first `resumed`):
    - the window opens; with `--background` it does not take the focus;
    - `create_renderer`, then `set_block_textures` (the CPU copy is dropped afterwards);
-   - the horizon is clamped (`view_distance::effective_horizon`, see
+   - the horizon of the settings is clamped (`view_distance::effective_horizon`, see
      [Horizon and fog](#horizon-and-fog)); a note is printed if it was lowered;
    - fog and far plane are set from the view radius and the horizon;
    - `ChunkStreamer::new` starts the workers. No chunk is loaded yet: the first frames stream
@@ -94,7 +96,7 @@ Between frames (`about_to_wait`): without the frame limit the next redraw is req
 is twice the monitor refresh (`FRAMES_PER_REFRESH`), at most `MAX_FRAMES_PER_SECOND` (240),
 60 Hz when unknown. A minimized window sleeps until the next event.
 
-Input mode (`input_mode`): Esc opens and closes the menu; losing the focus opens it; gaining the
+Input mode (`input_mode`): Esc opens and closes the menu (and goes back from its settings page); losing the focus opens it; gaining the
 focus does not close it. `--background` and `--fly` start in `AwaitingFocus` (no capture, no
 menu) until the first focus. Opening the menu forgets held keys. While paused the walking body
 stands still and the world keeps drawing.
@@ -168,6 +170,37 @@ Far away the unit is a **tile** of level 1 to `MAX_LOD_LEVEL` (4); a tile keeps 
   and `horizon - HORIZON_INSET_BLOCKS` (about 22.6). The start is `FOG_START_FRACTION` (0.6)
   of the end. The far plane is the fog end plus `FAR_PLANE_MARGIN` (1 block), so the renderer's
   frustum test skips what the fog would hide anyway.
+
+### Settings
+
+The Esc menu has three buttons: Resume, Settings, Quit. The settings page has two sliders and
+a Back button:
+
+| Row | Setting | Range | Step |
+|---|---|---|---|
+| Draw distance | horizon in blocks (`Settings::horizon`) | 0 to the largest horizon `effective_horizon` allows at the current radius and the renderer's depth mode | `HORIZON_STEP_BLOCKS` (256) |
+| Full detail | radius in chunks (`Settings::view_radius`) | 0 to `MAX_VIEW_RADIUS` (16) | 1 |
+
+- The horizon slider's top is `effective_horizon(MAX_HORIZON_BLOCKS, radius, depth limit)`:
+  4096 at most, lower at a large radius (mesh budget) and 1024 (`D24_MAX_HORIZON`) without a
+  32-bit float depth buffer. `Settings::horizon` is the horizon the player wants; the slider
+  shows and the game uses `Settings::shown_horizon` (the wanted one lowered to that top). A
+  larger radius lowers the shown horizon, a smaller one brings the wanted horizon back.
+  Moving the horizon slider starts from the shown value.
+- The lower bounds (`MIN_VIEW_RADIUS`, `MIN_HORIZON_BLOCKS`, both 0) live in `cli` and serve
+  the command line, the file and the sliders.
+- A change applies at once (`App::set_slider`): horizon, fog and far plane are recomputed and
+  `ChunkStreamer::set_view` makes the next `update` select the tiles again. What is loaded
+  and still wanted stays; the rest leaves as in any plan change. Leaving the settings page or
+  losing the focus ends a drag.
+- The file `settings.txt` sits next to the executable: `view_radius=N` and `horizon=N`, one
+  per line. A missing file, a missing key or a bad value gives the default (8 chunks, 2048
+  blocks); numbers are limited to the ranges the command line accepts. `--view-radius` and
+  `--horizon` win over the file for that run (`Options::view_radius_given`,
+  `horizon_given`).
+- It is written when the settings page is left (Back, Esc) and at exit, only if a slider
+  moved; a write error is a warning. Only the slider that moved is changed in the file
+  (`App::stored`), so a value given on the command line is never saved.
 
 ### Streaming constants
 
@@ -255,8 +288,8 @@ of solid blocks; flying is always allowed.
 | Option | Effect |
 |---|---|
 | `--background` | open the window without taking the focus; start in `AwaitingFocus` |
-| `--view-radius N` | full-detail radius in chunks, 0 to `MAX_VIEW_RADIUS` (16), default 8 |
-| `--horizon BLOCKS` | tile horizon, 0 to `MAX_HORIZON_BLOCKS` (4096), default 2048; 0 means no tiles; may be lowered at start |
+| `--view-radius N` | full-detail radius in chunks, 0 to `MAX_VIEW_RADIUS` (16), default 8; wins over the settings file |
+| `--horizon BLOCKS` | tile horizon, 0 to `MAX_HORIZON_BLOCKS` (4096), default 2048; 0 means no tiles; may be lowered at start; wins over the settings file |
 | `--fly SECONDS` | fly sideways at `FLY_SPEED` (160 blocks/s), then quit |
 | `--pack DIR` | layer a pack over the mods' assets; repeatable, a later one wins |
 | `--mods DIR` | load mods from DIR instead of `mods/`; repeatable; a mod id may appear in one folder only |
@@ -279,8 +312,10 @@ of solid blocks; flying is always allowed.
 | G | toggle walking | - |
 | L | toggle the frame limit | - |
 | F3 | show or hide the metrics panel | - |
-| Esc | open the menu | close the menu |
-| Up / Down, Enter | - | select, use the button |
+| Left / Right, A / D | - | settings page: move the selected slider one step |
+| Esc | open the menu | settings page: back; main page: close the menu |
+| Up / Down, Enter | - | select, use the button or row (Enter on Back goes back) |
+| Left button held | - | settings page: grab a slider and drag it; the value follows the cursor |
 
 The right button has no use.
 

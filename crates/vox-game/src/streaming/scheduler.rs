@@ -109,6 +109,17 @@ impl Scheduler {
         }
     }
 
+    /// Changes the radius and the horizon. The plan is rebuilt by the next [`Self::set_centre`],
+    /// which then returns what the new plan no longer keeps; what is already loaded and still
+    /// wanted stays.
+    pub fn set_view(&mut self, radius: i32, horizon: i32) {
+        if (radius, horizon) != (self.radius, self.horizon) {
+            self.radius = radius;
+            self.horizon = horizon;
+            self.centre = None;
+        }
+    }
+
     /// The jobs to send now, nearest first, while fewer than the cap are busy. Ties go to the
     /// column.
     pub fn next_jobs(&mut self) -> Vec<Job> {
@@ -302,6 +313,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn changing_the_view_reselects_at_the_same_centre_and_keeps_the_partition() {
+        let mut scheduler = Scheduler::new(RADIUS, HORIZON, BIG_CAP);
+        let mut game = Game::default();
+        let centre = Column::new(3, -2);
+        fill(&mut scheduler, &mut game, centre, BIG_CAP);
+        let before = game.tiles.len();
+
+        let smaller = HORIZON / 2;
+        scheduler.set_view(RADIUS, smaller);
+        fill(&mut scheduler, &mut game, centre, BIG_CAP);
+        assert!(game.tiles.len() < before, "a nearer horizon drops tiles");
+        assert_partition(&game, centre, smaller);
+
+        scheduler.set_view(RADIUS - 2, HORIZON);
+        fill(&mut scheduler, &mut game, centre, BIG_CAP);
+        assert_partition(&game, centre, HORIZON);
     }
 
     #[test]
