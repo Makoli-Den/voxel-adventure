@@ -645,6 +645,15 @@ pub(crate) mod tests {
                         ..EffectStages::default()
                     },
                 ),
+                effect(
+                    "beams",
+                    EffectStages {
+                        additive_vertex: Some(reference_shader("beams.vert")),
+                        additive_fragment: Some(reference_shader("beams.frag")),
+                        additive_instances: 3_200,
+                        ..EffectStages::default()
+                    },
+                ),
             ],
             defines: [
                 ("SHADOW_RESOLUTION", "2048"),
@@ -666,6 +675,10 @@ pub(crate) mod tests {
         assert!(plan.shadow.is_some());
         let reads_depth: Vec<bool> = plan.post.iter().map(|pass| pass.reads_depth).collect();
         assert_eq!(reads_depth, [true, false]);
+        assert_eq!(
+            plan.additive.as_ref().map(|(_, instances)| *instances),
+            Some(3_200)
+        );
     }
 
     /// The text between the `BEGIN <block>` and `END <block>` lines of a reference shader.

@@ -1261,3 +1261,27 @@ screen passes) outweighs the samples at this size. Quiet shots: soft darkening a
 every terrace step and under the trees, no grain after the blur; a darker line on the lower
 floor behind steps that face away (the hidden wall's corner, which baked voxel occlusion would
 darken too).
+
+`beams` (3,200 quads). "Dusk" runs with `day_minutes=1`: the flying seconds go from about 0.58
+to 0.9 of the day, through sunset into night, where long shadows make more quads partly lit:
+
+| Configuration | GPU frame | Chunk pass | Pack passes | Worst flying frame | FPS |
+|---|---|---|---|---|---|
+| all but `beams`, noon | 0.198, 0.197, 0.197 ms | 0.087, 0.084, 0.085 ms | 0.100, 0.103, 0.103 ms | 7.9, 8.3, 7.9 ms | 3220-3238 |
+| full pack, noon | 0.203, 0.202, 0.202 ms | 0.086, 0.086, 0.086 ms | 0.109, 0.108, 0.109 ms | 8.2, 7.5, 8.6 ms | 3138-3242 |
+| all but `beams`, dusk | 0.223, 0.223, 0.223 ms | 0.084, 0.083, 0.082 ms | 0.131, 0.131, 0.131 ms | 7.5, 8.2, 3.6 ms | 3045-3113 |
+| full pack, dusk | 0.224, 0.224, 0.227 ms | 0.083, 0.083, 0.084 ms | 0.132, 0.133, 0.135 ms | 8.4, 8.2, 8.1 ms | 3026-3110 |
+
+`beams` costs about 0.005 ms at noon and 0.002 ms at dusk: the vertex shader's 16 lookups per
+vertex, while quads that are not partly lit collapse and draw no pixels. Budget 0.5 ms. The full
+pack holds 3,100 to 3,200 FPS on the route at 800 x 600; its per-pixel parts (the SSAO passes,
+the lookups, the sky) would grow about 4.3 times at 1920 x 1080, which puts the whole frame
+near 0.5 ms by that estimate, not measured. Dusk costs more than noon in the pack passes (0.03
+ms), probably because the low sun's map takes in more chunks (not isolated).
+
+Flicker: quiet shots 0.25 s apart at sunset with `day_minutes=1` (the sun 20 times faster than
+the default day) change 9,000 to 17,000 pixels by more than 4 levels with `beams` and 4,000 to
+5,000 without: the shafts follow the moving sun in steps of up to about 3 levels, smaller than the
+shadows' own movement. With a standing sun nothing moves: the quads are fixed in the world and
+the map is snapped to texels. Not checked: a slow flight through a forest at sunset (no scene
+of that kind can be posed without input).

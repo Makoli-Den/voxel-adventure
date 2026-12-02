@@ -298,7 +298,7 @@ mod tests {
         assert!(skipped.is_empty(), "{skipped:?}");
         let ids: Vec<&str> = pack.effects.iter().map(|e| e.id.as_str()).collect();
         // The same effects as vox-render's `reference_pack`, which runs the shader check.
-        assert_eq!(ids, ["sky", "shadows", "ssao", "ssao_blur"]);
+        assert_eq!(ids, ["sky", "shadows", "ssao", "ssao_blur", "beams"]);
     }
 
     #[test]

@@ -225,6 +225,7 @@ runs it for one session. Each effect can be switched off on its own.
 | `shadows` | `shadow` | the sun's shadow map of the near chunks. The lookups (four filtered `shadow_compare` taps, a soft edge of about a fifth of a block) sit in the `sky` effect's terrain and water shaders, since two effects cannot both replace `chunk_fragment`: without `shadows` they read the engine's "all lit" map, so `shadows` needs `sky` to show and `sky` runs alone | same |
 | `ssao` | `post`, needs `scene_depth` | ambient occlusion from the depth alone: the point and its face normal (snapped to the block axes) are rebuilt from the depth, `ssao_samples` points in the half sphere of 1 block above the face are compared with the depth there. Darkens corners and the floor along walls, fades out from 64 to 96 blocks. The pattern turns with a 4 x 4 pixel pattern; the factor is applied and also stored in alpha | same |
 | `ssao_blur` | `post` | takes the grainy factor back out and applies its average over 4 x 4 pixels (four linear taps), which holds each turn of the pattern once, so the grain cancels. A separate effect because an effect has one post pass; without `ssao` the alpha is 1 and the picture passes through | same |
+| `beams` | `additive_vertex`, `additive_fragment`, 3,200 quads | shafts of sunlight after Vercidium's plane method: one quad per cell of a world grid around the camera (cells of 8 blocks, 160 x 64 x 160 blocks, most of it below the camera), 32 blocks long along the sun's direction through a hashed point of the cell, 2.5 wide, turned to face the camera. The vertex shader looks up 16 points around the quad in the shadow map; the quad shows by how partly lit they are (most at half), so only quads at a shadow's edge are drawn, and the fragment shader keeps the sunlit part. Quads fade near the camera, towards the grid's sides and towards the edge of the shadow map. The points are fixed in the world, so a quad does not change while the camera moves; his averaging over a second (transform feedback) is left out. Needs `shadows` | same |
 
 | Option | Values | Default | Meaning |
 |---|---|---|---|
@@ -240,6 +241,9 @@ How it is built:
   `chunk_lit.frag` and `water_lit.frag`. It moves the point 1.5 texels along the face normal
   and allows 0.032 blocks of depth bias against acne, and clamps the compared depth to 0..1 so
   the "all lit" map and the identity sun matrix give full light.
+- `beams.vert` reads the shadow map with `textureLod(sampler2DShadow(...), ..., 0.0)`: a vertex
+  shader has no derivatives for `texture`. naga types `gl_InstanceIndex` as unsigned, so it is
+  converted with `int(...)`.
 - The terrain shaders rebuild the face normal from the screen-space change of the position
   (`dFdx`, `dFdy`), so the built-in `chunk.vert` stays.
 - The noon look stays close to the game without a pack: the day horizon is the engine's fog
