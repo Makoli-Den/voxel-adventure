@@ -16,11 +16,11 @@ pub const DEFAULT_DAY_MINUTES: i32 = 20;
 pub const MAX_DAY_MINUTES: i32 = 24 * 60;
 /// The time of day of a new world: noon, the sun's highest point (the time of day of
 /// [`Sun::NOON`]).
-const START_TIME_OF_DAY: f32 = 0.5;
+const START_TIME_OF_DAY: f64 = 0.5;
 /// The time of day of sunrise, when the sun crosses the eastern horizon.
 const SUNRISE: f32 = 0.25;
-/// Seconds in a minute.
-const SECONDS_PER_MINUTE: f32 = 60.0;
+/// Seconds in a minute, for the clock's double-precision arithmetic.
+const SECONDS_PER_MINUTE: f64 = 60.0;
 /// How far the sun's path leans from straight overhead towards +Z, in radians (about 20
 /// degrees): at noon a block still casts a short shadow, which shows its shape.
 const SUN_PATH_TILT: f32 = 0.35;
@@ -28,8 +28,9 @@ const SUN_PATH_TILT: f32 = 0.35;
 /// The game's clock: the time of day, advanced by the real time that passes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DayClock {
-    /// From 0 to 1, 0 midnight, 0.5 noon.
-    time_of_day: f32,
+    /// From 0 to 1, 0 midnight, 0.5 noon. A double: at 1000 fps on a 1440 minute day a frame adds
+    /// about 1e-8, which an f32 loses to rounding near 0.5.
+    time_of_day: f64,
     /// Real minutes per day; 0 keeps the clock at noon.
     day_minutes: i32,
 }
@@ -48,15 +49,16 @@ impl DayClock {
         if self.day_minutes <= 0 {
             return;
         }
-        let day_seconds = self.day_minutes as f32 * SECONDS_PER_MINUTE;
-        self.time_of_day = (self.time_of_day + seconds / day_seconds).rem_euclid(1.0);
+        let day_seconds = f64::from(self.day_minutes) * SECONDS_PER_MINUTE;
+        self.time_of_day = (self.time_of_day + f64::from(seconds) / day_seconds).rem_euclid(1.0);
     }
 
     /// The sun as the renderer takes it.
     pub fn sun(&self) -> Sun {
+        let time_of_day = self.time_of_day as f32;
         Sun {
-            direction: sun_direction(self.time_of_day),
-            time_of_day: self.time_of_day,
+            direction: sun_direction(time_of_day),
+            time_of_day,
         }
     }
 }
@@ -102,7 +104,7 @@ mod tests {
     fn the_clock_starts_at_noon_and_wraps_after_a_day() {
         let mut clock = DayClock::new(DEFAULT_DAY_MINUTES);
         assert_eq!(clock.sun().time_of_day, Sun::NOON.time_of_day);
-        let day = DEFAULT_DAY_MINUTES as f32 * SECONDS_PER_MINUTE;
+        let day = DEFAULT_DAY_MINUTES as f32 * SECONDS_PER_MINUTE as f32;
         clock.advance(day / 4.0);
         assert!((clock.sun().time_of_day - 0.75).abs() < 1e-5);
         clock.advance(day / 2.0);
@@ -110,9 +112,23 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_day_still_advances_at_a_high_frame_rate() {
+        let mut clock = DayClock::new(MAX_DAY_MINUTES);
+        for _ in 0..1000 {
+            clock.advance(0.001);
+        }
+        let expected = 0.5 + 1.0 / f64::from(MAX_DAY_MINUTES * 60);
+        assert!(
+            (clock.time_of_day - expected).abs() < 1e-9,
+            "{}",
+            clock.time_of_day
+        );
+    }
+
+    #[test]
     fn zero_day_minutes_keep_it_noon() {
         let mut clock = DayClock::new(0);
         clock.advance(1_000.0);
-        assert_eq!(clock.sun().time_of_day, START_TIME_OF_DAY);
+        assert_eq!(clock.sun().time_of_day, Sun::NOON.time_of_day);
     }
 }

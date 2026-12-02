@@ -30,6 +30,7 @@ mod startup;
 mod streaming;
 mod view_distance;
 
+use std::any::Any;
 use std::collections::HashSet;
 use std::env;
 use std::error::Error;
@@ -832,9 +833,6 @@ impl App {
             .as_mut()
             .map(|renderer| renderer.render_frame());
         if let Some(Err(error)) = result {
-            if matches!(error, RenderError::DeviceLost) {
-                self.forget_pack_after_device_loss();
-            }
             self.fail(event_loop, error);
             return;
         }
@@ -985,7 +983,7 @@ impl App {
     ///
     /// # Errors
     /// [`RenderError::DeviceLost`] (the settings then say `shader_pack=none`, see
-    /// [`Self::forget_pack_after_device_loss`]). Any other renderer error only leaves the
+    /// [`Self::fail`]). Any other renderer error only leaves the
     /// built-in frame running, with a warning.
     fn apply_shader_pack(&mut self) -> Result<(), RenderError> {
         let Some(renderer) = self.renderer.as_mut() else {
@@ -1010,10 +1008,7 @@ impl App {
         let rows = shader_pack::rows(active.map(|pack| &pack.manifest)).len();
         match renderer.set_shader_pack(pack.as_ref()) {
             Ok(refused) => skipped.extend(refused),
-            Err(RenderError::DeviceLost) => {
-                self.forget_pack_after_device_loss();
-                return Err(RenderError::DeviceLost);
-            }
+            Err(RenderError::DeviceLost) => return Err(RenderError::DeviceLost),
             Err(error) => notes.push(format!(
                 "the shader pack cannot run ({error}); the built-in shaders run"
             )),
@@ -1403,11 +1398,26 @@ impl App {
         }
     }
 
-    /// Remembers the error and asks the event loop to stop.
-    fn fail(&mut self, event_loop: &ActiveEventLoop, error: impl Display) {
+    /// Remembers the error and asks the event loop to stop. Every error path ends here, so a
+    /// lost GPU device, wherever it surfaced, makes the settings forget the shader pack.
+    fn fail<E: Display + 'static>(&mut self, event_loop: &ActiveEventLoop, error: E) {
+        if is_device_lost(&error) {
+            self.forget_pack_after_device_loss();
+        }
         self.error = Some(error.to_string());
         event_loop.exit();
     }
+}
+
+/// Whether `error` is [`RenderError::DeviceLost`], plain or boxed (startup returns boxed errors).
+fn is_device_lost(error: &dyn Any) -> bool {
+    let boxed = error
+        .downcast_ref::<Box<dyn Error>>()
+        .and_then(|boxed| boxed.downcast_ref::<RenderError>());
+    matches!(
+        error.downcast_ref::<RenderError>().or(boxed),
+        Some(RenderError::DeviceLost)
+    )
 }
 
 impl ApplicationHandler for App {
@@ -1707,6 +1717,17 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lost_device_makes_the_settings_forget_the_pack() {
+        assert!(is_device_lost(&RenderError::DeviceLost));
+        let boxed: Box<dyn Error> = Box::new(RenderError::DeviceLost);
+        assert!(is_device_lost(&boxed));
+        assert!(!is_device_lost(&RenderError::OutOfMeshMemory));
+        let other: Box<dyn Error> = "other".into();
+        assert!(!is_device_lost(&other));
+        assert!(!is_device_lost(&"DeviceLost"));
+    }
 
     #[test]
     fn a_full_mesh_pool_is_skipped_and_reported_once() {

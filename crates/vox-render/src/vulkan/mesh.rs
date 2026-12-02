@@ -16,7 +16,8 @@ use super::retired::Retired;
 use crate::RenderError;
 use crate::draw_list::MAX_MESH_QUADS;
 use crate::face_culling::{FaceGroups, QuadRange};
-use crate::pool_allocator::{MESH_POOL_BYTES, MESH_POOL_QUADS, PoolAllocator, PoolRange};
+use crate::pool_allocator::{MESH_POOL_BYTES, MESH_POOL_QUADS};
+use crate::pool_allocator::{PoolAllocator, PoolRange, pool_quads_for_limit};
 use crate::tile_box::MeshHeight;
 
 /// Every mesh's packed quads in one storage buffer, and which of its ranges are in use.
@@ -28,13 +29,28 @@ pub struct MeshPool {
 }
 
 impl MeshPool {
-    /// Creates the pool buffer, all of it free.
+    /// Creates the pool buffer, all of it free. It is [`MESH_POOL_BYTES`] unless the device's
+    /// `maxStorageBufferRange` is smaller (the spec guarantees 128 MiB); then it shrinks to
+    /// that limit, with a warning, because the shaders bind the whole pool.
+    ///
+    /// # Errors
+    /// [`RenderError::OutOfMeshMemory`] if not even one largest block fits the limit.
     pub fn new(gpu: &Gpu) -> Result<Self, RenderError> {
-        // Lossless: the pool size is a constant far below `usize::MAX`.
-        let size = MESH_POOL_BYTES as usize;
+        let quads = pool_quads_for_limit(u64::from(gpu.max_storage_buffer_range()));
+        if quads == 0 {
+            return Err(RenderError::OutOfMeshMemory);
+        }
+        if quads < MESH_POOL_QUADS {
+            eprintln!(
+                "warning: the GPU's maxStorageBufferRange is {} bytes, below the {MESH_POOL_BYTES} the mesh pool wants; the pool shrinks to {quads} quads and far terrain may be missing",
+                gpu.max_storage_buffer_range()
+            );
+        }
+        // Lossless: the pool is at most `MESH_POOL_BYTES`, far below `usize::MAX`.
+        let size = quads as usize * ChunkQuad::BYTES;
         Ok(Self {
             buffer: MappedBuffer::new(gpu, vk::BufferUsageFlags::STORAGE_BUFFER, size)?,
-            allocator: PoolAllocator::new(MESH_POOL_QUADS),
+            allocator: PoolAllocator::new(quads),
             retired: Retired::new(),
         })
     }

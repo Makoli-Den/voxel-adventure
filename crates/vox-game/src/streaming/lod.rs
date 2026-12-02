@@ -63,6 +63,14 @@ pub const MIN_BALANCED_RADIUS: i32 = 0;
 /// replacement is uploaded.
 pub const MAX_LEAVES: usize = 6000;
 
+/// The renderer's cap on live meshes (`MAX_MESHES` of `vox-render`, which keeps it private;
+/// keep the two equal). A test of `plan` checks that the live meshes of the old and the new
+/// plan of a swap together stay below it. A mesh over the cap is refused and the swap rule
+/// keeps the old ground, so the worst outcome is late ground, not a hole. Measured worst case
+/// of that test: 7,506 live meshes.
+#[cfg(test)]
+pub const RENDERER_MAX_MESHES: usize = 8_192;
+
 /// The steps [`max_horizon_for`] moves the horizon in: half a root tile, so a horizon of a
 /// whole number of steps ends on a tile border of level 3.
 pub const HORIZON_STEP_BLOCKS: i32 = 256;

@@ -410,4 +410,43 @@ mod tests {
             }
         }
     }
+
+    /// The meshes a plan makes, as the keys the renderer holds them under.
+    fn plan_keys(plan: &Plan) -> HashSet<Key> {
+        let columns = plan.columns().iter().map(|(_, c)| Key::Column(*c));
+        let tiles = plan.tiles().iter().map(|(_, t)| Key::Tile(*t));
+        columns.chain(tiles).collect()
+    }
+
+    #[test]
+    fn a_swap_at_the_root_level_keeps_both_plans_inside_the_renderer_cap() {
+        // While a swap uploads, the meshes of the old plan and of the new one are alive
+        // together (the swap rule keeps old ground until the new keys are in). The worst case
+        // is a camera step the size of a root tile, 2^MAX_LOD_LEVEL columns: the plans then
+        // share only their far tiles. Checked at the settings that fill the budget most.
+        use crate::streaming::lod::{RENDERER_MAX_MESHES, max_horizon_for};
+        let root_columns = 1_i32 << MAX_LOD_LEVEL;
+        let largest = 16;
+        let mut worst = 0;
+        for (radius, horizon) in [
+            (largest, max_horizon_for(largest)),
+            (RADIUS, DEFAULT_HORIZON_BLOCKS),
+        ] {
+            for step in [1, root_columns / 2, root_columns, 2 * root_columns] {
+                for (dx, dz) in [(1, 0), (0, 1), (1, 1), (-1, 1)] {
+                    let from = Column::new(-37, 51);
+                    let to = Column::new(from.x + dx * step, from.z + dz * step);
+                    let mut live = plan_keys(&Plan::new(from, radius, horizon));
+                    live.extend(plan_keys(&Plan::new(to, radius, horizon)));
+                    worst = worst.max(live.len());
+                    assert!(
+                        live.len() <= RENDERER_MAX_MESHES,
+                        "radius {radius}, horizon {horizon}, step {step}: {} live",
+                        live.len()
+                    );
+                }
+            }
+        }
+        println!("worst live meshes during a swap: {worst}");
+    }
 }

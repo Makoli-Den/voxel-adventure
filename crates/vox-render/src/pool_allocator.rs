@@ -22,6 +22,17 @@ pub(crate) const MESH_POOL_BYTES: u64 = 128 * 1024 * 1024;
 /// Quads the mesh pool holds.
 pub(crate) const MESH_POOL_QUADS: u32 = (MESH_POOL_BYTES / QUAD_BYTES) as u32;
 
+/// The pool size for a device whose `maxStorageBufferRange` is `limit_bytes`: the wanted
+/// [`MESH_POOL_QUADS`], or the largest whole number of [`MAX_BLOCK_QUADS`] that fits the limit
+/// if that is smaller. The Vulkan spec guarantees 128 MiB, so the smaller size only happens on
+/// a device that breaks the spec; 0 quads means not even one block fits.
+pub(crate) fn pool_quads_for_limit(limit_bytes: u64) -> u32 {
+    let fitting =
+        limit_bytes / QUAD_BYTES / u64::from(MAX_BLOCK_QUADS) * u64::from(MAX_BLOCK_QUADS);
+    // Lossless: the minimum is at most `MESH_POOL_QUADS`, a `u32`.
+    fitting.min(u64::from(MESH_POOL_QUADS)) as u32
+}
+
 /// Smallest block, 256 bytes: a level-4 tile has 23 to 45 quads, so smaller blocks would
 /// only lengthen the free lists.
 pub(crate) const MIN_BLOCK_QUADS: u32 = 32;
@@ -304,6 +315,18 @@ mod tests {
             .filter(|s| s.state == SlotState::Free(top))
             .count();
         tops as u32 == pool.stats().pool_quads / MAX_BLOCK_QUADS
+    }
+
+    #[test]
+    fn the_pool_shrinks_to_a_device_limit_in_whole_blocks() {
+        assert_eq!(pool_quads_for_limit(MESH_POOL_BYTES), MESH_POOL_QUADS);
+        assert_eq!(pool_quads_for_limit(u64::MAX), MESH_POOL_QUADS);
+        let block_bytes = MAX_BLOCK_QUADS as u64 * QUAD_BYTES;
+        assert_eq!(
+            pool_quads_for_limit(MESH_POOL_BYTES / 2 + block_bytes - 1),
+            MESH_POOL_QUADS / 2
+        );
+        assert_eq!(pool_quads_for_limit(block_bytes - 1), 0);
     }
 
     #[test]
