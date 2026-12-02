@@ -1,5 +1,6 @@
 //! The player's view-distance settings: the two slider ranges, the value mapping of a slider,
-//! and the small text file they are kept in.
+//! and the small text file they are kept in, together with the length of a day and the shader
+//! pack choices (`shader_pack`).
 //!
 //! Pure, like the other rule modules: the window code only asks for the limits, applies a new
 //! value and reads or writes the file. The limits follow what the game can afford
@@ -16,6 +17,8 @@ use std::path::{Path, PathBuf};
 use crate::cli::{
     DEFAULT_VIEW_RADIUS, MAX_VIEW_RADIUS, MIN_HORIZON_BLOCKS, MIN_VIEW_RADIUS, Options,
 };
+use crate::day_cycle::{DEFAULT_DAY_MINUTES, MAX_DAY_MINUTES};
+use crate::shader_pack::PackSettings;
 use crate::streaming::lod::{DEFAULT_HORIZON_BLOCKS, HORIZON_STEP_BLOCKS, MAX_HORIZON_BLOCKS};
 use crate::view_distance;
 
@@ -25,8 +28,10 @@ pub const FILE_NAME: &str = "settings.txt";
 const VIEW_RADIUS_KEY: &str = "view_radius";
 /// The key of the horizon in the file.
 const HORIZON_KEY: &str = "horizon";
+/// The key of the real minutes per game day in the file.
+const DAY_MINUTES_KEY: &str = "day_minutes";
 /// Separates a key from its value in the file.
-const KEY_VALUE_SEPARATOR: char = '=';
+pub(crate) const KEY_VALUE_SEPARATOR: char = '=';
 /// A radius slider step, in chunks.
 const VIEW_RADIUS_STEP: i32 = 1;
 /// The horizon from which the horizon slider moves in [`HORIZON_COARSE_STEP_BLOCKS`]: up to
@@ -133,6 +138,8 @@ pub struct Settings {
     pub view_radius: i32,
     /// How far the terrain reaches with coarser tiles, in blocks (0: no tiles).
     pub horizon: i32,
+    /// Real minutes per game day, 0 to [`MAX_DAY_MINUTES`]; 0 keeps it noon. Only in the file.
+    pub day_minutes: i32,
 }
 
 impl Default for Settings {
@@ -140,6 +147,7 @@ impl Default for Settings {
         Self {
             view_radius: DEFAULT_VIEW_RADIUS,
             horizon: DEFAULT_HORIZON_BLOCKS,
+            day_minutes: DEFAULT_DAY_MINUTES,
         }
     }
 }
@@ -207,6 +215,7 @@ impl Settings {
             } else {
                 self.horizon
             },
+            ..self
         }
     }
 
@@ -226,6 +235,7 @@ impl Settings {
                 HORIZON_KEY => {
                     settings.horizon = value.clamp(MIN_HORIZON_BLOCKS, MAX_HORIZON_BLOCKS)
                 }
+                DAY_MINUTES_KEY => settings.day_minutes = value.clamp(0, MAX_DAY_MINUTES),
                 _ => {}
             }
         }
@@ -234,9 +244,10 @@ impl Settings {
 
     /// The file text of these settings.
     pub fn to_text(self) -> String {
+        let sep = KEY_VALUE_SEPARATOR;
         format!(
-            "{VIEW_RADIUS_KEY}{KEY_VALUE_SEPARATOR}{}\n{HORIZON_KEY}{KEY_VALUE_SEPARATOR}{}\n",
-            self.view_radius, self.horizon
+            "{VIEW_RADIUS_KEY}{sep}{}\n{HORIZON_KEY}{sep}{}\n{DAY_MINUTES_KEY}{sep}{}\n",
+            self.view_radius, self.horizon, self.day_minutes
         )
     }
 
@@ -246,12 +257,12 @@ impl Settings {
         fs::read_to_string(path).map_or_else(|_| Self::default(), |text| Self::parse(&text))
     }
 
-    /// Writes the settings to `path`.
+    /// Writes the settings and the shader pack choices `pack` to `path`.
     ///
     /// # Errors
     /// The error of writing the file.
-    pub fn save(self, path: &Path) -> io::Result<()> {
-        fs::write(path, self.to_text())
+    pub fn save(self, pack: &PackSettings, path: &Path) -> io::Result<()> {
+        fs::write(path, self.to_text() + &pack.to_text())
     }
 }
 
@@ -361,6 +372,7 @@ mod tests {
         let settings = Settings {
             view_radius: DEFAULT_VIEW_RADIUS,
             horizon: MAX_HORIZON_BLOCKS,
+            ..Settings::default()
         };
         let wide = settings.with_radius(MAX_VIEW_RADIUS);
         assert_eq!(wide.view_radius, MAX_VIEW_RADIUS);
@@ -386,6 +398,7 @@ mod tests {
         let settings = Settings {
             view_radius: 5,
             horizon: 1792,
+            day_minutes: 0,
         };
         assert_eq!(Settings::parse(&settings.to_text()), settings);
     }
@@ -396,6 +409,11 @@ mod tests {
         let parsed = Settings::parse(text);
         assert_eq!(parsed.view_radius, MAX_VIEW_RADIUS);
         assert_eq!(parsed.horizon, DEFAULT_HORIZON_BLOCKS);
+        assert_eq!(Settings::parse("day_minutes=-3").day_minutes, 0);
+        assert_eq!(
+            Settings::parse("day_minutes=99999").day_minutes,
+            MAX_DAY_MINUTES
+        );
         assert_eq!(
             Settings::parse("horizon=999999").horizon,
             MAX_HORIZON_BLOCKS
@@ -408,6 +426,7 @@ mod tests {
         let file = Settings {
             view_radius: 5,
             horizon: 512,
+            day_minutes: 7,
         };
         let none = Options::default();
         assert_eq!(file.with_overrides(&none), file);
@@ -420,7 +439,7 @@ mod tests {
             file.with_overrides(&radius),
             Settings {
                 view_radius: 12,
-                horizon: 512
+                ..file
             }
         );
         let horizon = Options {
@@ -430,10 +449,7 @@ mod tests {
         };
         assert_eq!(
             file.with_overrides(&horizon),
-            Settings {
-                view_radius: 5,
-                horizon: 0
-            }
+            Settings { horizon: 0, ..file }
         );
     }
 
@@ -446,9 +462,16 @@ mod tests {
         let settings = Settings {
             view_radius: 3,
             horizon: 256,
+            day_minutes: 5,
         };
-        settings.save(&path).unwrap();
+        let pack = PackSettings {
+            shader_pack: Some("test".to_owned()),
+            ..PackSettings::default()
+        };
+        settings.save(&pack, &path).unwrap();
         assert_eq!(Settings::load(&path), settings);
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(PackSettings::parse(&text), pack);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

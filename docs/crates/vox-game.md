@@ -7,6 +7,7 @@ the HUD and the pause menu.
 
 Rules that do not need a window live in pure modules with unit tests (`cli`, `controls`,
 `input_mode`, `physics`, `editing`, `selection`, `hud`, `settings`, `metrics`, `pacing`, `view_distance`,
+`shader_pack`, `day_cycle`,
 `streaming::{area, lod, plan, scheduler, swap, tracker}`). `main.rs` only applies their answers to the
 window, the renderer and the threads.
 
@@ -17,7 +18,9 @@ window, the renderer and the threads.
 | `main.rs` | `App` (all game state), the event loop, the frame, the startup and exit lines |
 | `cli` | `Options`, `parse`, `usage` |
 | `startup` | `assemble`: mods found, resolved and stacked with their packs; `Startup` |
-| `packs` | the built-in pack and mods folder, `pack_stack`, `load_shaders` |
+| `packs` | the built-in pack, mods and shader packs folders, `pack_stack`, `load_shaders`, shader pack discovery (`shader_packs`, `InstalledPack`, `read_pack_shader`) |
+| `shader_pack` | `PackManifest` (`pack.json` parse and validation), `PackSettings` (the pack lines of the settings file), `build` (the renderer's `ShaderPack`), the page's rows (`rows`, `row_label`, `step`, `copy_row`) |
+| `day_cycle` | `DayClock` (time of day), `sun_direction` |
 | `content` | `Content`: registry, `TerrainBlocks`, placeable blocks, textures |
 | `camera` | the flying camera and its projection |
 | `controls` | held keys and queued requests (edit, slot, wheel) |
@@ -26,7 +29,7 @@ window, the renderer and the threads.
 | `editing` | `plan`, `player_edit`, `apply_mod_edits`, `apply_streamed`, `EditedChunks` |
 | `selection` | `Selection`: the block the place key puts down |
 | `hud` | metrics panel, crosshair, pause menu and settings page as `OverlayRect`s, with their hit boxes |
-| `settings` | `Settings` (view radius and horizon), `Slider` (range, step, value mapping), the settings file |
+| `settings` | `Settings` (view radius, horizon, day length), `Slider` (range, step, value mapping), the settings file |
 | `metrics` | `FrameHistory`, `Summary` (FPS and lows) |
 | `route` | `Route`: the `--route` benchmark flight and its per-second figure lines |
 | `pacing` | `frame_interval`, `MAX_FRAME_TIME` |
@@ -44,7 +47,9 @@ window, the renderer and the threads.
      none is given. All errors of all folders are collected.
    - `resolve` puts the mods in load order against `MOD_API_VERSION`.
    - `packs::pack_stack` stacks, bottom to top: `assets/`, each mod's `assets/` in load order,
-     each `--pack` in command-line order. A `--pack` that is not a directory gives a warning.
+     each `--pack` without a `pack.json` in command-line order. A `--pack` that is not a
+     directory gives a warning. A `--pack` with a `pack.json` is a shader pack and is never
+     stacked, so it cannot replace `core:shaders/*`.
    - For every mod in load order, `<id>:blocks.json` is looked up in the whole stack, so a
      later mod or a pack may supply or replace it.
    - Any error stops the game with every problem of the failing stage listed.
@@ -59,6 +64,11 @@ window, the renderer and the threads.
    `Content: N blocks, M textures`.
 6. **Mod scripts.** `ModHost::start` runs each entry script once, in load order. One status
    line per scripted mod; a failing script disables only its mod (warning).
+   **Shader packs** (`packs::shader_packs`): every folder with a `pack.json` in the built-in
+   `packs/` folder, sorted, then every `--pack` shader pack; a later pack with the id of an
+   earlier one replaces it. A pack that cannot be read or is refused (a wrong `api` among
+   them) is left out with a message. The last valid `--pack` shader pack is the chosen pack
+   for the session.
 7. **Event loop.** Created with `ControlFlow::Poll`. `App::new` reads the settings file
    (see [Settings](#settings)), builds the `Terrain` (seed `WORLD_SEED` = 1) and places the
    camera above `vox_world::spawn_point`.
@@ -68,6 +78,8 @@ window, the renderer and the threads.
    - the horizon of the settings is clamped (`view_distance::effective_horizon`, see
      [Horizon and fog](#horizon-and-fog)); a note is printed if it was lowered;
    - fog and far plane are set from the view radius and the horizon;
+   - the shader pack is applied (see [Shader packs](#shader-packs)); log line
+     `Shader pack: <id>` or `none`;
    - `ChunkStreamer::new` starts the workers. No chunk is loaded yet: the first frames stream
      them in, nearest first.
 9. **Exit.** The run summary is printed however the loop ended. An error stored in
@@ -92,7 +104,9 @@ window, the renderer and the threads.
 3. **Selection**: number key and wheel steps since the last frame.
 4. **Edit** (`edit`): at most one queued edit, see [Editing](#editing).
 5. **Mod messages** are printed to stderr, tagged with the mod id.
-6. **Render**: `render_frame`, then `stats()`.
+6. **Render**: `render_frame`, then `stats()`. A `RenderError::DeviceLost` while a shader pack
+   is chosen writes `shader_pack=none` into the settings file at once (see
+   [Shader packs](#shader-packs)) before the game exits with the error.
 7. **Metrics**: the frame is recorded; the HUD is rebuilt every `REFRESH_INTERVAL` (500 ms).
    With `--route` the first frame of each new route second stores the previous second's line
    (`App::route_lines`, printed at exit, see [HUD](#hud)), and the game quits once the route
@@ -221,8 +235,8 @@ keys (`Plan::branches`), so a stale tile of level 7 costs a few lookups, not one
 
 ### Settings
 
-The Esc menu has three buttons: Resume, Settings, Quit. The settings page has two sliders and
-a Back button:
+The Esc menu has three buttons: Resume, Settings, Quit. The settings page has two sliders, a
+Shaders button (the shader pack page, see [Shader packs](#shader-packs)) and a Back button:
 
 | Row | Setting | Range | Step |
 |---|---|---|---|
@@ -243,14 +257,56 @@ a Back button:
   `ChunkStreamer::set_view` makes the next `update` select the tiles again. What is loaded
   and still wanted stays; the rest leaves as in any plan change. Leaving the settings page or
   losing the focus ends a drag.
-- The file `settings.txt` sits next to the executable: `view_radius=N` and `horizon=N`, one
-  per line. A missing file, a missing key or a bad value gives the default (8 chunks, 4096
-  blocks); numbers are limited to the ranges the command line accepts. `--view-radius` and
+- The file `settings.txt` sits next to the executable: `view_radius=N`, `horizon=N`,
+  `day_minutes=N` and the shader pack lines (`shader_pack=`, `pack.<effect>=`,
+  `pack.option.<name>=`, see [Shader packs](#shader-packs)), one per line. A missing file, a
+  missing key or a bad value gives the default (8 chunks, 4096 blocks, 20 minutes, no pack);
+  numbers are limited to the ranges the command line accepts. `--view-radius` and
   `--horizon` win over the file for that run (`Options::view_radius_given`,
   `horizon_given`).
-- It is written when the settings page is left (Back, Esc) and at exit, only if a slider
-  moved; a write error is a warning. Only the slider that moved is changed in the file
+- It is written when the settings page is left for the main page (Back, Esc) and at exit,
+  only if a slider moved or a shader pack row changed; a write error is a warning. Only the slider that moved is changed in the file
   (`App::stored`), so a value given on the command line is never saved.
+
+### Shader packs
+
+Decision 0021; the author reference is [docs/shader-packs.md](../shader-packs.md).
+
+- **Choice.** `PackSettings::shader_pack` from the settings file (`shader_pack=<id>`, `none`
+  by default); a `--pack` shader pack wins for the session and is not saved. An id that is not
+  available gives a note and the built-in shaders.
+- **Manifest** (`PackManifest::parse`): `format` 1, at most `MAX_MANIFEST_BYTES` (64 KiB),
+  a BOM skipped, unknown keys refused. `id` a namespace, not `core` or `none`; `version`
+  semver; `api` supported by `SHADER_API_VERSION` (same major, minor up to it), else
+  `ManifestError::UnsupportedApi` naming both versions. Effects: unique `[a-z0-9_]+` ids, at
+  least one stage, known stage names, every file in the pack's own namespace, known needs
+  (`scene_depth`). Options: names `[a-z][a-z0-9_]*` not starting with `gl_`, numbers as
+  values, the default among them; `shadow_resolution` and `shadow_distance` values must lie in
+  `SHADOW_RESOLUTION_RANGE` (powers of two) and `SHADOW_DISTANCE_RANGE`. When an effect has a
+  `shadow` stage and the pack does not declare them, both are added: doubling from the range's
+  bottom to its top, defaults `DEFAULT_SHADOW_RESOLUTION` (2048) and `DEFAULT_SHADOW_DISTANCE`
+  (128 blocks).
+- **Build** (`shader_pack::build`): the switched-on effects (`pack.<effect>=on|off`, else the
+  manifest's `default`) in file order, their files read from the pack's folder
+  (`packs::read_pack_shader`); an unreadable file skips its effect. Every option is a define of
+  its name in capitals with the chosen value (`pack.option.<name>=<value>`, else the default; a
+  value the pack does not offer counts as unset).
+- **Apply** (`App::apply_shader_pack`, at start and after every change on the page):
+  `Renderer::set_shader_pack`; the skipped effects of the build and of the renderer and the
+  refused packs become the page's notes, each printed once to stderr as a warning. A renderer
+  error other than `DeviceLost` leaves the built-in frame with a note.
+- **Page.** The settings page's **Shaders** button opens it: `Shader pack: <id>` (cycles
+  `none` and the available packs), `Effect <id>: on|off` per effect (`(skipped)` when it does
+  not run), `<option>: <value>` per option, Back, then the notes (yellow, first line of each,
+  cut to the window, at most `MAX_NOTE_LINES` 8). Left/Right, a click or Enter change a row
+  and apply at once. Only the changed row's key goes into the file (`shader_pack::copy_row`).
+- **Device loss.** `forget_pack_after_device_loss` writes `shader_pack=none` at once if a pack
+  was chosen, so the next start runs the built-in shaders.
+- **Sun.** `DayClock` starts at noon (0.5) and advances by the capped frame time; a day is
+  `day_minutes` real minutes (settings file, default `DEFAULT_DAY_MINUTES` 20, 0 to
+  `MAX_DAY_MINUTES` 1440, 0 keeps it noon). `sun_direction`: on the +X horizon at 0.25, highest
+  at 0.5, on the -X horizon at 0.75, the path leaning `SUN_PATH_TILT` (0.35 rad) towards +Z.
+  `Renderer::set_sun` every frame with the camera.
 
 ### Streaming constants
 
@@ -346,7 +402,7 @@ of solid blocks; flying is always allowed.
 | `--horizon BLOCKS` | tile horizon, 0 to `MAX_HORIZON_BLOCKS` (32768), default 4096; 0 means no tiles; may be lowered at start; wins over the settings file |
 | `--fly SECONDS` | fly sideways at `FLY_SPEED` (160 blocks/s), then quit |
 | `--route` | fly the fixed benchmark route (see [One frame](#one-frame)), print a line per second, then quit; not with `--fly` |
-| `--pack DIR` | layer a pack over the mods' assets; repeatable, a later one wins |
+| `--pack DIR` | layer a pack over the mods' assets; repeatable, a later one wins. With a `pack.json` in `DIR` it is a shader pack instead: the last one runs this session, over the settings |
 | `--mods DIR` | load mods from DIR instead of `mods/`; repeatable; a mod id may appear in one folder only |
 | `-h`, `--help` | print the usage |
 
@@ -367,8 +423,8 @@ of solid blocks; flying is always allowed.
 | G | toggle walking | - |
 | L | toggle the frame limit | - |
 | F3 | show or hide the metrics panel | - |
-| Left / Right, A / D | - | settings page: move the selected slider one step |
-| Esc | open the menu | settings page: back; main page: close the menu |
+| Left / Right, A / D | - | settings page: move the selected slider one step; shader pack page: previous / next value of the selected row |
+| Esc | open the menu | settings and shader pack pages: back; main page: close the menu |
 | Up / Down, Enter | - | select, use the button or row (Enter on Back goes back) |
 | Left button held | - | settings page: grab a slider and drag it; the value follows the cursor |
 
@@ -441,8 +497,10 @@ after the first fill.
   `cycle/ping`, `cycle/pong`).
 - `tests/startup_errors.rs` runs the built binary with a missing dependency and checks it exits
   with an error before a window opens.
+- `shader_pack`, `day_cycle` and `packs` tests cover the manifest rules, the build, the
+  settings lines, the page rows and discovery with temporary pack folders.
 - No test opens a window.
 
 Why it is built this way: decisions 0010 (streaming), 0011 (editing), 0012 (physics),
 0013 (packs and content), 0014 (mods), 0015 (deep world, LOD, fog), 0016 (input and menu),
-0017 (landscape and water), 0019 (far horizon, fog) in [`docs/decisions/`](../decisions/).
+0017 (landscape and water), 0019 (far horizon, fog), 0021 (shader packs) in [`docs/decisions/`](../decisions/).

@@ -57,27 +57,32 @@ impl MenuButton {
 pub enum Page {
     /// The buttons: resume, settings, quit.
     Main,
-    /// The sliders and the back button.
+    /// The sliders, the shader pack button and the back button.
     Settings,
+    /// The shader pack page: a row per choice, the back button last.
+    ShaderPack,
 }
 
 /// A row of the settings page, in the order it is drawn from top to bottom: the sliders first,
-/// then the back button.
+/// then the buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsRow {
     /// The slider of the horizon (how far the terrain reaches).
     DrawDistance,
     /// The slider of the full-detail radius.
     DetailDistance,
+    /// Opens the shader pack page.
+    ShaderPacks,
     /// Goes back to the main page.
     Back,
 }
 
 impl SettingsRow {
     /// Every row, top to bottom.
-    pub const ALL: [SettingsRow; 3] = [
+    pub const ALL: [SettingsRow; 4] = [
         SettingsRow::DrawDistance,
         SettingsRow::DetailDistance,
+        SettingsRow::ShaderPacks,
         SettingsRow::Back,
     ];
     /// How many rows are sliders; they come first in [`SettingsRow::ALL`].
@@ -88,7 +93,8 @@ impl SettingsRow {
         match self {
             SettingsRow::DrawDistance => 0,
             SettingsRow::DetailDistance => 1,
-            SettingsRow::Back => 2,
+            SettingsRow::ShaderPacks => 2,
+            SettingsRow::Back => 3,
         }
     }
 
@@ -156,6 +162,10 @@ pub struct InputMode {
     page: Page,
     /// The settings row that is selected; only meaningful on the settings page.
     row: SettingsRow,
+    /// The selected row of the shader pack page; only meaningful on that page.
+    pack_row: usize,
+    /// How many rows the shader pack page has, its back button last; at least 1.
+    pack_rows: usize,
 }
 
 impl InputMode {
@@ -171,7 +181,21 @@ impl InputMode {
             selected: MenuButton::Resume,
             page: Page::Main,
             row: SettingsRow::DrawDistance,
+            pack_row: 0,
+            pack_rows: 1,
         }
+    }
+
+    /// The selected row of the shader pack page.
+    pub fn pack_row(&self) -> usize {
+        self.pack_row
+    }
+
+    /// Tells how many rows the shader pack page has now (the active pack changed); the
+    /// selection stays in range.
+    pub fn set_pack_rows(&mut self, rows: usize) {
+        self.pack_rows = rows.max(1);
+        self.pack_row = self.pack_row.min(self.pack_rows - 1);
     }
 
     /// The page of the open menu.
@@ -217,6 +241,7 @@ impl InputMode {
         match (self.mode, self.page) {
             (Mode::Playing, _) => self.open_menu(),
             (Mode::Paused, Page::Settings) => self.page = Page::Main,
+            (Mode::Paused, Page::ShaderPack) => self.page = Page::Settings,
             (Mode::Paused, Page::Main) => self.mode = Mode::Playing,
             // No focus yet, so no key can have come from the player.
             (Mode::AwaitingFocus, _) => {}
@@ -262,6 +287,9 @@ impl InputMode {
                 let next = wrapped_step(self.row.index(), SettingsRow::ALL.len(), forward);
                 self.row = SettingsRow::ALL[next];
             }
+            Page::ShaderPack => {
+                self.pack_row = wrapped_step(self.pack_row, self.pack_rows, forward);
+            }
         }
     }
 
@@ -278,6 +306,27 @@ impl InputMode {
         if self.is_paused() && self.page == Page::Settings {
             self.row = row;
         }
+    }
+
+    /// Selects a row of the shader pack page, for example because the mouse is over it. Only on
+    /// that page and only an existing row.
+    pub fn select_pack_row(&mut self, row: usize) {
+        if self.is_paused() && self.page == Page::ShaderPack && row < self.pack_rows {
+            self.pack_row = row;
+        }
+    }
+
+    /// Uses a row of the shader pack page: the last one (back) returns to the settings page;
+    /// the others do nothing here (the window code changes their value).
+    pub fn activate_pack_row(&mut self, row: usize) {
+        if self.is_paused() && self.page == Page::ShaderPack && self.is_pack_back(row) {
+            self.page = Page::Settings;
+        }
+    }
+
+    /// Whether `row` is the back button of the shader pack page.
+    pub fn is_pack_back(&self, row: usize) -> bool {
+        row + 1 == self.pack_rows
     }
 
     /// Uses `button`. Only on the main page while paused; at any other time nothing happens.
@@ -299,11 +348,19 @@ impl InputMode {
         }
     }
 
-    /// Uses a settings row: the back button returns to the main page, a slider does nothing
-    /// here (the window code moves it).
+    /// Uses a settings row: the back button returns to the main page, the shader pack button
+    /// opens its page on the first row, a slider does nothing here (the window code moves it).
     pub fn activate_row(&mut self, row: SettingsRow) {
-        if self.is_paused() && self.page == Page::Settings && row == SettingsRow::Back {
-            self.page = Page::Main;
+        if !self.is_paused() || self.page != Page::Settings {
+            return;
+        }
+        match row {
+            SettingsRow::Back => self.page = Page::Main,
+            SettingsRow::ShaderPacks => {
+                self.page = Page::ShaderPack;
+                self.pack_row = 0;
+            }
+            SettingsRow::DrawDistance | SettingsRow::DetailDistance => {}
         }
     }
 
@@ -313,6 +370,10 @@ impl InputMode {
             Page::Main => self.activate(self.selected),
             Page::Settings => {
                 self.activate_row(self.row);
+                Outcome::Continue
+            }
+            Page::ShaderPack => {
+                self.activate_pack_row(self.pack_row);
                 Outcome::Continue
             }
         }
@@ -473,6 +534,51 @@ mod tests {
                 .all(|row| row.is_slider())
         );
         assert!(!SettingsRow::Back.is_slider());
+    }
+
+    fn pack_page(rows: usize) -> InputMode {
+        let mut input = settings_page();
+        input.set_pack_rows(rows);
+        input.select_row(SettingsRow::ShaderPacks);
+        input.activate_selected();
+        input
+    }
+
+    #[test]
+    fn the_shader_pack_button_opens_its_page_and_escape_returns_to_settings() {
+        let mut input = pack_page(3);
+        assert_eq!(input.page(), Page::ShaderPack);
+        assert_eq!(input.pack_row(), 0);
+        input.escape();
+        assert_eq!(input.page(), Page::Settings);
+    }
+
+    #[test]
+    fn pack_rows_wrap_and_only_the_last_one_goes_back() {
+        let mut input = pack_page(3);
+        input.select_previous();
+        assert_eq!(input.pack_row(), 2);
+        assert!(input.is_pack_back(2) && !input.is_pack_back(1));
+        input.select_next();
+        assert_eq!(input.pack_row(), 0);
+        input.activate_pack_row(1);
+        assert_eq!(input.page(), Page::ShaderPack);
+        input.select_pack_row(7);
+        assert_eq!(input.pack_row(), 0, "no such row");
+        input.select_pack_row(2);
+        input.activate_selected();
+        assert_eq!(input.page(), Page::Settings);
+    }
+
+    #[test]
+    fn fewer_pack_rows_keep_the_selection_in_range() {
+        let mut input = pack_page(5);
+        input.select_pack_row(4);
+        input.set_pack_rows(2);
+        assert_eq!(input.pack_row(), 1);
+        input.set_pack_rows(0);
+        assert_eq!(input.pack_row(), 0);
+        assert!(input.is_pack_back(0));
     }
 
     #[test]

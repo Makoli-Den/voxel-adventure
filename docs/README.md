@@ -20,6 +20,7 @@ They hold no history. If a page and the code disagree, the code is right and the
 | [crates/vox-resources.md](crates/vox-resources.md) | resource ids and layered packs |
 | [crates/vox-content.md](crates/vox-content.md) | the blocks file and the block texture array |
 | [mod-api.md](mod-api.md) | the reference for mod authors: the Lua API, events, limits |
+| [shader-packs.md](shader-packs.md) | the reference for shader pack authors: `pack.json`, stages, engine inputs, options, limits |
 
 ## Plans
 
