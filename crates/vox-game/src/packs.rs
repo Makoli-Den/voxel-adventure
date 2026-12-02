@@ -285,6 +285,23 @@ mod tests {
     }
 
     #[test]
+    fn the_reference_shader_pack_is_installed_and_reads_whole() {
+        let (packs, problems) = discover_shader_packs(&built_in_shader_packs_dir());
+        assert_eq!(problems, Vec::<String>::new());
+        let reference = packs
+            .iter()
+            .find(|pack| pack.manifest.id == "reference")
+            .unwrap();
+        let settings = crate::shader_pack::PackSettings::parse("");
+        let mut read = |id: &ResourceId| read_pack_shader(&reference.root, id);
+        let (pack, skipped) = crate::shader_pack::build(&reference.manifest, &settings, &mut read);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let ids: Vec<&str> = pack.effects.iter().map(|e| e.id.as_str()).collect();
+        // The same effects as vox-render's `reference_pack`, which runs the shader check.
+        assert_eq!(ids, ["sky", "shadows", "ssao", "ssao_blur", "beams"]);
+    }
+
+    #[test]
     fn a_missing_shader_names_its_resource_id() {
         let empty = TempPack::new("empty");
         let (stack, _) = pack_stack(DirPack::new(&empty.0), &[], &[]);

@@ -213,6 +213,42 @@ names. A value the pack does not offer counts as unset.
 - Effects cannot read each other's output except through the post chain (`previous`).
 - No compute shaders, no float render targets: post passes see the window's 8-bit colour.
 
+## Reference pack
+
+`packs/reference/` is the game's own pack (decision 0021, point 8) and a working example of
+every stage kind. It is installed, so the settings page offers it; `--pack packs/reference`
+runs it for one session. Each effect can be switched off on its own.
+
+| Effect | Stages | What it does | GPU cost |
+|---|---|---|---|
+| `sky` | `sky`, `chunk_fragment`, `water_fragment` | a sky from the horizon to the zenith that follows the time of day (blue by day, warm towards the sun and violet away from it at sunrise and sunset, dark at night), a glow around the sun and its disc. Terrain and water get cool sky light, brighter on top (the built-in face shade), plus warm sunlight by the angle to the sun; light is summed on squared colours, roughly linear. They fade with the engine's haze into the sky's horizon colour, so far land meets the sky; under water the engine's fog colour stays. Water shows a glint of the sun | see [benchmarks](benchmarks.md#reference-shader-pack-2026-12-02-step-6d-of-decision-0021) |
+| `shadows` | `shadow` | the sun's shadow map of the near chunks. The lookups (four filtered `shadow_compare` taps, a soft edge of about a fifth of a block) sit in the `sky` effect's terrain and water shaders, since two effects cannot both replace `chunk_fragment`: without `shadows` they read the engine's "all lit" map, so `shadows` needs `sky` to show and `sky` runs alone | same |
+| `ssao` | `post`, needs `scene_depth` | ambient occlusion from the depth alone: the point and its face normal (snapped to the block axes) are rebuilt from the depth, `ssao_samples` points in the half sphere of 1 block above the face are compared with the depth there. Darkens corners and the floor along walls, fades out from 64 to 96 blocks. The pattern turns with a 4 x 4 pixel pattern; the factor is applied and also stored in alpha | same |
+| `ssao_blur` | `post` | takes the grainy factor back out and applies its average over 4 x 4 pixels (four linear taps), which holds each turn of the pattern once, so the grain cancels. A separate effect because an effect has one post pass; without `ssao` the alpha is 1 and the picture passes through | same |
+| `beams` | `additive_vertex`, `additive_fragment`, 3,200 quads | shafts of sunlight after Vercidium's plane method: one quad per cell of a world grid around the camera (cells of 8 blocks, 160 x 64 x 160 blocks, most of it below the camera), 32 blocks long along the sun's direction through a hashed point of the cell, 2.5 wide, turned to face the camera. The vertex shader looks up 16 points around the quad in the shadow map; the quad shows by how partly lit they are (most at half), so only quads at a shadow's edge are drawn, and the fragment shader keeps the sunlit part. Quads fade near the camera, towards the grid's sides and towards the edge of the shadow map. The points are fixed in the world, so a quad does not change while the camera moves; his averaging over a second (transform feedback) is left out. Needs `shadows` | same |
+
+| Option | Values | Default | Meaning |
+|---|---|---|---|
+| `shadow_resolution` | 1024, 2048, 4096 | 2048 | the shadow map side in texels |
+| `shadow_distance` | 64, 128, 256 | 128 | the width of the shadowed area in blocks, centred on the camera; shadows fade out from 80 percent of the way to its edge |
+| `ssao_samples` | 4, 8, 16 | 8 | the points each pixel of `ssao` tests |
+
+How it is built:
+- The sky, terrain and water shaders share their sky code: the block between `BEGIN SKY COMMON`
+  and `END SKY COMMON` is the same text in `sky.frag`, `chunk_lit.frag` and `water_lit.frag`
+  (there is no `#include`; vox-render's tests compare the copies). Change one, copy it to all.
+- The shadow lookup is shared the same way: `BEGIN SHADOW COMMON` to `END SHADOW COMMON` in
+  `chunk_lit.frag` and `water_lit.frag`. It moves the point 1.5 texels along the face normal
+  and allows 0.032 blocks of depth bias against acne, and clamps the compared depth to 0..1 so
+  the "all lit" map and the identity sun matrix give full light.
+- `beams.vert` reads the shadow map with `textureLod(sampler2DShadow(...), ..., 0.0)`: a vertex
+  shader has no derivatives for `texture`. naga types `gl_InstanceIndex` as unsigned, so it is
+  converted with `int(...)`.
+- The terrain shaders rebuild the face normal from the screen-space change of the position
+  (`dFdx`, `dFdy`), so the built-in `chunk.vert` stays.
+- The noon look stays close to the game without a pack: the day horizon is the engine's fog
+  colour and a sunlit top comes out about as bright as the built-in shading.
+
 ## Example
 
 `crates/vox-render/test-pack/shaders/` holds small shaders for every stage kind, used by the

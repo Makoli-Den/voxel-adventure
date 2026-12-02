@@ -598,6 +598,119 @@ pub(crate) mod tests {
         assert!(skipped[0].reason.contains("binding 3"), "{}", skipped[0]);
     }
 
+    /// Where the reference pack's shaders live (`packs/reference/`, decision 0021 point 8).
+    const REFERENCE_PACK: &str = "../../packs/reference/reference/shaders";
+
+    /// A reference-pack shader.
+    fn reference_shader(file_name: &str) -> ShaderSource {
+        read(REFERENCE_PACK, file_name, "reference")
+    }
+
+    /// The reference pack with every effect on and the default options, as its `pack.json`
+    /// lists them (vox-game's `packs` tests read the manifest itself).
+    fn reference_pack() -> ShaderPack {
+        ShaderPack {
+            id: String::from("reference"),
+            effects: vec![
+                effect(
+                    "sky",
+                    EffectStages {
+                        sky: Some(reference_shader("sky.frag")),
+                        chunk_fragment: Some(reference_shader("chunk_lit.frag")),
+                        water_fragment: Some(reference_shader("water_lit.frag")),
+                        ..EffectStages::default()
+                    },
+                ),
+                effect(
+                    "shadows",
+                    EffectStages {
+                        shadow_vertex: Some(reference_shader("shadow.vert")),
+                        ..EffectStages::default()
+                    },
+                ),
+                Effect {
+                    needs: vec![Need::SceneDepth],
+                    ..effect(
+                        "ssao",
+                        EffectStages {
+                            post: Some(reference_shader("ssao.frag")),
+                            ..EffectStages::default()
+                        },
+                    )
+                },
+                effect(
+                    "ssao_blur",
+                    EffectStages {
+                        post: Some(reference_shader("ssao_blur.frag")),
+                        ..EffectStages::default()
+                    },
+                ),
+                effect(
+                    "beams",
+                    EffectStages {
+                        additive_vertex: Some(reference_shader("beams.vert")),
+                        additive_fragment: Some(reference_shader("beams.frag")),
+                        additive_instances: 3_200,
+                        ..EffectStages::default()
+                    },
+                ),
+            ],
+            defines: [
+                ("SHADOW_RESOLUTION", "2048"),
+                ("SHADOW_DISTANCE", "128"),
+                ("SSAO_SAMPLES", "8"),
+            ]
+            .map(|(name, value)| (String::from(name), String::from(value)))
+            .to_vec(),
+            shadow_resolution: 2_048,
+            shadow_distance: 128.0,
+        }
+    }
+
+    #[test]
+    fn the_reference_pack_passes_the_check() {
+        let (plan, skipped) = plan(&reference_pack(), &built_in(), EVERYTHING);
+        assert_eq!(skipped, []);
+        assert!(plan.chunk.is_some() && plan.water.is_some() && plan.sky.is_some());
+        assert!(plan.shadow.is_some());
+        let reads_depth: Vec<bool> = plan.post.iter().map(|pass| pass.reads_depth).collect();
+        assert_eq!(reads_depth, [true, false]);
+        assert_eq!(
+            plan.additive.as_ref().map(|(_, instances)| *instances),
+            Some(3_200)
+        );
+    }
+
+    /// The text between the `BEGIN <block>` and `END <block>` lines of a reference shader.
+    fn shared_block(file_name: &str, block: &str) -> String {
+        let text = reference_shader(file_name).text;
+        let start = text.find(&format!("// BEGIN {block}")).unwrap();
+        let end = text.find(&format!("// END {block}")).unwrap();
+        text[start..end].to_owned()
+    }
+
+    #[test]
+    fn the_reference_shaders_share_one_sky_and_one_shadow_lookup() {
+        let shared: [(&str, &[&str]); 2] = [
+            (
+                "SKY COMMON",
+                &["sky.frag", "chunk_lit.frag", "water_lit.frag"],
+            ),
+            ("SHADOW COMMON", &["chunk_lit.frag", "water_lit.frag"]),
+        ];
+        for (block, files) in shared {
+            let first = shared_block(files[0], block);
+            for file_name in &files[1..] {
+                let copy = shared_block(file_name, block);
+                assert!(
+                    copy == first,
+                    "{block} of {file_name} differs from {}",
+                    files[0]
+                );
+            }
+        }
+    }
+
     #[test]
     fn additive_instances_must_be_in_range() {
         let mut pack = test_pack();

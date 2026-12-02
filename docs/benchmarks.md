@@ -1208,3 +1208,80 @@ pixel-identical to `main`; from 300 blocks up 25 to 42 pixels differ, less than 
 (`crates/vox-render/test-pack`, a temporary hook in the game, reverted) the start view shows
 terraces and trees casting shadows away from a low sun, the gradient sky, the sparks, and with
 the two post effects the depth tint and the grey picture under an untouched crosshair.
+
+## Reference shader pack (2026-12-02, step 6d of decision 0021)
+
+The cost of each effect of `packs/reference/` (see [shader packs](shader-packs.md#reference-pack)),
+added in the order of decision 0021, point 8. Release build, RTX 4070 SUPER, `vox-game
+--background --route --view-radius 8 --horizon 2048` with `--pack packs/reference`, hidden
+console, `day_minutes=0` (noon all the way), no other build meanwhile, three rounds alternating
+the configurations. The window is the size the game opens it (800 x 600 client): a resize makes
+the game fail with "Initialization of an object has failed" on this machine (also with a build
+from before 6b), so 1920 x 1080 could not be measured; fragment work grows with the pixels, 4.3
+times at 1920 x 1080. Mean over flying route seconds 5 to 24. "Pack passes" is the GPU frame
+minus the chunk, water and overlay parts of the `Route` line: the shadow, sky, additive and post
+passes plus their timestamps.
+
+| Configuration | GPU frame | Chunk pass | Pack passes | Worst flying frame | FPS |
+|---|---|---|---|---|---|
+| no pack | 0.080, 0.081, 0.081 ms | 0.075, 0.075, 0.076 ms | 0.004, 0.005, 0.004 ms | 8.2, 7.7, 8.3 ms | 4553-4638 |
+| `sky` | 0.083, 0.082, 0.082 ms | 0.076, 0.076, 0.076 ms | 0.004, 0.004, 0.004 ms | 8.2, 12.1, 8.0 ms | 4398-4586 |
+
+`sky` costs about 0.002 ms (the lit terrain shader adds 0.001 to the chunk pass, the sky pass
+is under the print resolution); budget 0.2 ms.
+
+`shadows` (another session, so `sky` is measured again; the `pack.shadows` and
+`pack.option.shadow_resolution` settings switch it):
+
+| Configuration | GPU frame | Chunk pass | Pack passes | Worst flying frame | FPS |
+|---|---|---|---|---|---|
+| `sky` | 0.081, 0.081, 0.082 ms | 0.074, 0.073, 0.073 ms | 0.005, 0.005, 0.006 ms | 7.8, 4.8, 4.0 ms | 4419-4471 |
+| `sky`, `shadows` 2048 | 0.144, 0.145, 0.145 ms | 0.084, 0.082, 0.084 ms | 0.056, 0.058, 0.057 ms | 7.8, 8.3, 8.2 ms | 3615-3657 |
+| `sky`, `shadows` 4096 | 0.221, 0.219, 0.221 ms | 0.091, 0.090, 0.090 ms | 0.122, 0.121, 0.122 ms | 12.3, 8.2, 8.8 ms | 3065-3130 |
+
+`shadows` at the default 2048 costs about 0.064 ms: 0.052 for the shadow pass (it does not grow
+with the window) and 0.010 for the four lookups in the chunk pass (about 0.04 at 1920 x 1080);
+at 4096 about 0.14 ms. Budget 1.5 ms at 2048. Quiet shots (`day_minutes=1`, start view): soft
+shadow edges without acne on the sand terraces, short tree shadows in the afternoon, long
+shadows across the beach at sunset; mountains beyond the 64 blocks of the map's half width cast
+none.
+
+`ssao` and `ssao_blur` (the two post passes; `pack.option.ssao_samples` switches the count):
+
+| Configuration | GPU frame | Chunk pass | Pack passes | Worst flying frame | FPS |
+|---|---|---|---|---|---|
+| `sky`, `shadows` | 0.145, 0.143, 0.144 ms | 0.083, 0.083, 0.083 ms | 0.056, 0.057, 0.058 ms | 8.2, 7.9, 3.2 ms | 3669-3737 |
+| + `ssao` 8, `ssao_blur` | 0.197, 0.197, 0.198 ms | 0.086, 0.085, 0.084 ms | 0.102, 0.101, 0.103 ms | 8.0, 8.0, 8.1 ms | 3223-3247 |
+| + `ssao` 16, `ssao_blur` | 0.216, 0.214, 0.214 ms | 0.089, 0.087, 0.088 ms | 0.115, 0.114, 0.115 ms | 8.1, 8.2, 8.3 ms | 3072-3109 |
+
+The two passes cost about 0.053 ms with 8 samples and 0.071 ms with 16, of which about 0.002
+is the main pass writing the scene image instead of the window. All of it is per pixel: about
+0.23 and 0.31 ms at 1920 x 1080 by the pixel ratio. Budget 1.5 ms. The fixed part (two full
+screen passes) outweighs the samples at this size. Quiet shots: soft darkening at the foot of
+every terrace step and under the trees, no grain after the blur; a darker line on the lower
+floor behind steps that face away (the hidden wall's corner, which baked voxel occlusion would
+darken too).
+
+`beams` (3,200 quads). "Dusk" runs with `day_minutes=1`: the flying seconds go from about 0.58
+to 0.9 of the day, through sunset into night, where long shadows make more quads partly lit:
+
+| Configuration | GPU frame | Chunk pass | Pack passes | Worst flying frame | FPS |
+|---|---|---|---|---|---|
+| all but `beams`, noon | 0.198, 0.197, 0.197 ms | 0.087, 0.084, 0.085 ms | 0.100, 0.103, 0.103 ms | 7.9, 8.3, 7.9 ms | 3220-3238 |
+| full pack, noon | 0.203, 0.202, 0.202 ms | 0.086, 0.086, 0.086 ms | 0.109, 0.108, 0.109 ms | 8.2, 7.5, 8.6 ms | 3138-3242 |
+| all but `beams`, dusk | 0.223, 0.223, 0.223 ms | 0.084, 0.083, 0.082 ms | 0.131, 0.131, 0.131 ms | 7.5, 8.2, 3.6 ms | 3045-3113 |
+| full pack, dusk | 0.224, 0.224, 0.227 ms | 0.083, 0.083, 0.084 ms | 0.132, 0.133, 0.135 ms | 8.4, 8.2, 8.1 ms | 3026-3110 |
+
+`beams` costs about 0.005 ms at noon and 0.002 ms at dusk: the vertex shader's 16 lookups per
+vertex, while quads that are not partly lit collapse and draw no pixels. Budget 0.5 ms. The full
+pack holds 3,100 to 3,200 FPS on the route at 800 x 600; its per-pixel parts (the SSAO passes,
+the lookups, the sky) would grow about 4.3 times at 1920 x 1080, which puts the whole frame
+near 0.5 ms by that estimate, not measured. Dusk costs more than noon in the pack passes (0.03
+ms), probably because the low sun's map takes in more chunks (not isolated).
+
+Flicker: quiet shots 0.25 s apart at sunset with `day_minutes=1` (the sun 20 times faster than
+the default day) change 9,000 to 17,000 pixels by more than 4 levels with `beams` and 4,000 to
+5,000 without: the shafts follow the moving sun in steps of up to about 3 levels, smaller than the
+shadows' own movement. With a standing sun nothing moves: the quads are fixed in the world and
+the map is snapped to texels. Not checked: a slow flight through a forest at sunset (no scene
+of that kind can be posed without input).
