@@ -89,7 +89,12 @@ vec3 face_normal(ivec2 pixel, vec3 center) {
     vec3 dx = distance(right, center) < distance(left, center) ? right - center : center - left;
     vec3 dy = distance(down, center) < distance(up, center) ? down - center : center - up;
     vec3 n = cross(dx, dy);
+    // A zero or NaN cross (both neighbours of an axis off the surface, e.g. at the sky) falls
+    // back to the axis the view runs most along: the face seen head-on.
     vec3 a = abs(n);
+    if (!(a.x + a.y + a.z > 0.0)) {
+        a = abs(center);
+    }
     vec3 axis = a.x > a.y && a.x > a.z ? vec3(1.0, 0.0, 0.0) : (a.y > a.z ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0));
     // Facing the camera: the visible side.
     return dot(axis, center) > 0.0 ? -axis : axis;
