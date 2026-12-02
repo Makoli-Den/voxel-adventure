@@ -1286,3 +1286,114 @@ the default day) change 9,000 to 17,000 pixels by more than 4 levels with `beams
 shadows' own movement. With a standing sun nothing moves: the quads are fixed in the world and
 the map is snapped to texels. Not checked: a slow flight through a forest at sunset (no scene
 of that kind can be posed without input).
+
+## Frame budget at 1080p with the reference pack (2026-12-02, step 6e of decision 0021, roadmap phase 7)
+
+Release build, RTX 4070 SUPER (driver 621.14), `vox-game --background --route --view-radius R
+--horizon H` with and without `--pack packs/reference`, hidden console, no other build
+meanwhile, `day_minutes=0` (noon). The quiet window was resized right after it opened to a
+1920 x 1080 client area (`SetWindowPos` with `SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE`;
+`GetClientRect` read 1920x1080 in all 36 runs). Three rounds, every configuration once per round
+in a fixed order, so runs of one configuration are minutes apart. Each cell is the median of
+the three per-run means over flying route seconds 5 to 24 (the `Route` lines); the spread of the
+three runs is at most 3 percent for every GPU figure below, except where stated. Pack options at
+their defaults (shadow map 2048 over 128 blocks, 8 SSAO samples, 3,200 beam quads).
+
+**Whole frame, by configuration** (GPU frame is the `gpu` figure of the line: the first to the
+last timestamp):
+
+| Case | No pack: GPU frame / FPS | Reference pack: GPU frame / FPS | Worst flying frame, no pack / pack |
+|---|---|---|---|
+| r8, horizon 4096 (default) | 0.172 ms / 3335 | 0.449 ms / 2000 | 7.3 / 8.6 ms |
+| r8, horizon 16384 | 0.286 ms / 2559 | 0.553 ms / 1717 | 8.6 / 8.3 ms |
+| r8, horizon 32768 | 0.376 ms / 2181 | 0.626 ms / 1527 | 12.7 / 9.4 ms |
+| r16, horizon 4096 | 0.269 ms / 2667 | 0.530 ms / 1772 | 12.7 / 8.8 ms |
+
+Worst flying frame is the largest per-second worst over the three runs. The two 12.7 ms frames
+without a pack are single stalls in one run of three (the other two runs 2.8 to 8.4 ms), the kind
+described under "Route stalls"; every flying frame with the pack stayed under 9.5 ms.
+
+**Per pass** (ms, same cells; `overlay` is the HUD, `water` is the water draw):
+
+| Case | shadow | chunks | water | sky | additive | post | overlay | Meshes | Triangles |
+|---|---|---|---|---|---|---|---|---|---|
+| r8, 4096, no pack | 0.000 | 0.162 | 0.003 | 0.000 | 0.000 | 0.000 | 0.004 | 533 | 540,832 |
+| r8, 4096, pack | 0.064 | 0.183 | 0.011 | 0.009 | 0.017 | 0.156 | 0.010 | 533 | 540,896 |
+| r8, 16384, no pack | 0.000 | 0.264 | 0.007 | 0.000 | 0.000 | 0.000 | 0.013 | 801 | 918,640 |
+| r8, 16384, pack | 0.067 | 0.270 | 0.013 | 0.010 | 0.014 | 0.162 | 0.010 | 801 | 918,640 |
+| r8, 32768, no pack | 0.000 | 0.354 | 0.013 | 0.000 | 0.000 | 0.000 | 0.011 | 947 | 1,187,600 |
+| r8, 32768, pack | 0.062 | 0.314 | 0.015 | 0.009 | 0.015 | 0.194 | 0.012 | 947 | 1,187,600 |
+| r16, 4096, no pack | 0.000 | 0.250 | 0.007 | 0.000 | 0.000 | 0.000 | 0.009 | 820 | 829,370 |
+| r16, 4096, pack | 0.066 | 0.251 | 0.013 | 0.010 | 0.014 | 0.160 | 0.013 | 820 | 829,405 |
+
+The passes are read from back-to-back timestamps, so they are upper bounds that include the
+clear, the wait for the swapchain image (the chunk pass) and small neighbours' attribution:
+`sky` reads 0.00 in some seconds and 0.02 in others, and the chunk pass at 32768 reads smaller
+with the pack (0.314 ms) than without (0.354 ms), which is not explained. The pass columns sum to the GPU frame within 0.01 ms.
+Standing and turning parts of the route at r8, 4096 with the pack: 0.444 and 0.527 ms (1978 and
+1788 FPS); without: 0.188 and 0.189 ms.
+
+**Each effect switched off in turn** (`pack.<effect>=off` in `settings.txt`, r8, horizon 4096):
+
+| Configuration | GPU frame | Saved against the full pack | FPS | Worst flying frame |
+|---|---|---|---|---|
+| no pack | 0.172 ms | 0.277 ms | 3335 | 7.3 ms |
+| full pack | 0.449 ms | - | 2000 | 8.6 ms |
+| `sky` off | 0.436 ms | 0.013 ms | 2096 | 4.1 ms |
+| `shadows` off | 0.348 ms | 0.101 ms | 2347 | 8.4 ms |
+| `ssao` off | 0.277 ms | 0.172 ms | 2710 | 8.3 ms |
+| `beams` off | 0.433 ms | 0.016 ms | 2069 | 8.3 ms |
+
+The savings do not add up to the 0.277 ms the whole pack costs over no pack: `sky` off also
+removes the lit terrain shader and the shadow lookups that live in it (the shadow pass still
+runs), and `shadows` off leaves the lookups reading the "all lit" map.
+
+**Frame budget at 1080p.** Where the 11.1 ms (90 FPS) go, r8, horizon 4096, full pack, flying;
+the shares are of 11.1 ms:
+
+| Line | ms | Share |
+|---|---|---|
+| GPU: chunks (terrain, with the lit shader and lookups, plus clear and acquire wait) | 0.183 | 1.6% |
+| GPU: post, SSAO and its blur | 0.156 | 1.4% |
+| GPU: shadow pass (2048 map, 128 blocks) | 0.064 | 0.6% |
+| GPU: additive (beams), overlay, water, sky | 0.017 + 0.010 + 0.011 + 0.009 = 0.047 | 0.4% |
+| GPU frame | 0.449 | 4.0% |
+| CPU: recording the frame (`record`) | 0.080 | 0.7% |
+| CPU: work (`work`, GPU wait included) | 0.467 | 4.2% |
+| Whole frame (`frame`, the interval between frames) | 0.515 | 4.6% |
+| Left | 10.6 | 95.4% |
+
+**90 FPS holds with the full pack, with a wide margin** in all four cases: 1527 to 2000 FPS on
+the route (17 to 22 times the target), the GPU frame 0.45 to 0.63 ms (4 to 6 percent of 11.1 ms)
+and no flying frame over 9.5 ms. Decision 0021's pack budget of 4 ms is used to 0.28 ms
+(7 percent). Against the no-pack frame the pack costs 2.6 times at 4096 and 1.7 times at 32768
+on the GPU, a fixed 0.25 to 0.28 ms. Not covered: only this GPU and driver; the whole-run
+worst frame of 13 to 21 ms in the run summaries includes the start and the first fill, as in the
+sections above. The no-pack figures cannot be compared with the 6b baseline (0.105 ms at 800 x 600,
+4096): the window is 4.3 times larger, and the chunk pass grew from 0.100 to 0.162 ms with it.
+
+**The five biggest lines** (full pack, r8, 4096, 1080p), ranked, with the share of the 0.515 ms
+frame, since nothing is above 5 percent of the 11.1 ms budget:
+
+1. GPU chunk pass, 0.183 ms (36 percent of the frame); 0.314 ms (50 percent) at 32768. It grows
+   with the triangles drawn (541 k to 1.19 M) and is the biggest line of every no-pack case.
+   A lever above 5 percent: fewer triangles through culling and LOD (mesh and triangle counts at
+   the far horizons), not a cheaper shader.
+2. SSAO, two full-screen passes, 0.156 ms (30 percent); 0.194 ms at 32768. A lever above 5 percent
+   at the pack level: half-resolution SSAO or one pass; its fill rate is per pixel, so it scales
+   with the resolution (it saved 0.172 ms when off). It is the largest cost the pack adds.
+3. CPU recording, 0.080 ms (16 percent); 0.111 ms at 32768. A lever above 5 percent of the frame
+   in relative terms; it grows with draws, not with pixels, and is the share that stays on a
+   weak GPU.
+4. Shadow pass, 0.064 ms (12 percent); with its lookups `shadows` costs 0.101 ms (20 percent).
+   Does not grow with the window or the horizon (0.062 to 0.067 across the cases). A lever
+   above 5 percent: smaller map or distance (1024 or 64 blocks), but at 2048 it already costs
+   little.
+5. The gap between the frame and the GPU, 0.066 ms (13 percent): the HUD rebuild, the title and
+   the event loop, as in phase 0. Not a lever for a GPU-bound weak device.
+
+Under 5 percent of the frame: beams 0.016 ms (3 percent), sky 0.013 ms (3 percent), water and
+overlay. None of these lines is a lever for the 90 FPS target on this machine; they matter for
+the weaker reference device, which is still missing (roadmap, open items). Not measured: other
+resolutions, the SSAO sample count and shadow options at 1080p (the earlier section estimates
+them by the pixel ratio), and the dusk case.
