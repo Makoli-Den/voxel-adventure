@@ -462,7 +462,8 @@ glows on a world grid), `grayscale.frag` (post) and `depth_tint.frag` (post with
 
 **Reference pack.** `packs/reference/` (decision 0021, point 8; described in
 [shader packs](../shader-packs.md#reference-pack)) is the game's own pack. `pack_plan.rs` plans
-it with every effect on and checks that its shaders share one copy of the sky code.
+it with every effect on and checks that its shaders share one copy of the sky code and of the
+shadow lookup.
 
 ## 8. Decisions
 

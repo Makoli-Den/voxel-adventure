@@ -118,6 +118,15 @@ const vec3 SKY_LIGHT_NIGHT = vec3(0.030, 0.040, 0.075);
 // Sunlight (linear) on a face square to the sun, as a factor of the squared sun colour. With
 // SKY_LIGHT_DAY a sunlit top at noon comes out at about the built-in brightness.
 const float SUN_STRENGTH = 0.85;
+// The sunlight's gain at the horizon: a low sun meets the ground at a grazing angle, which alone
+// would leave sunset land dull; the gain keeps its warm light visible (a look, not physics).
+const float GOLDEN_SUN_GAIN = 1.8;
+
+vec3 sun_light(float height) {
+    vec3 color = sun_color(height);
+    float gain = mix(1.0, GOLDEN_SUN_GAIN, golden_hour(height));
+    return color * color * (SUN_STRENGTH * gain * daylight(height));
+}
 
 vec3 sky_light(float height) {
     vec3 light = mix(SKY_LIGHT_DAY, SKY_LIGHT_GOLDEN, golden_hour(height));

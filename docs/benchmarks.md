@@ -1229,3 +1229,19 @@ passes plus their timestamps.
 
 `sky` costs about 0.002 ms (the lit terrain shader adds 0.001 to the chunk pass, the sky pass
 is under the print resolution); budget 0.2 ms.
+
+`shadows` (another session, so `sky` is measured again; the `pack.shadows` and
+`pack.option.shadow_resolution` settings switch it):
+
+| Configuration | GPU frame | Chunk pass | Pack passes | Worst flying frame | FPS |
+|---|---|---|---|---|---|
+| `sky` | 0.081, 0.081, 0.082 ms | 0.074, 0.073, 0.073 ms | 0.005, 0.005, 0.006 ms | 7.8, 4.8, 4.0 ms | 4419-4471 |
+| `sky`, `shadows` 2048 | 0.144, 0.145, 0.145 ms | 0.084, 0.082, 0.084 ms | 0.056, 0.058, 0.057 ms | 7.8, 8.3, 8.2 ms | 3615-3657 |
+| `sky`, `shadows` 4096 | 0.221, 0.219, 0.221 ms | 0.091, 0.090, 0.090 ms | 0.122, 0.121, 0.122 ms | 12.3, 8.2, 8.8 ms | 3065-3130 |
+
+`shadows` at the default 2048 costs about 0.064 ms: 0.052 for the shadow pass (it does not grow
+with the window) and 0.010 for the four lookups in the chunk pass (about 0.04 at 1920 x 1080);
+at 4096 about 0.14 ms. Budget 1.5 ms at 2048. Quiet shots (`day_minutes=1`, start view): soft
+shadow edges without acne on the sand terraces, short tree shadows in the afternoon, long
+shadows across the beach at sunset; mountains beyond the 64 blocks of the map's half width cast
+none.

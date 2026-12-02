@@ -611,16 +611,27 @@ pub(crate) mod tests {
     fn reference_pack() -> ShaderPack {
         ShaderPack {
             id: String::from("reference"),
-            effects: vec![effect(
-                "sky",
-                EffectStages {
-                    sky: Some(reference_shader("sky.frag")),
-                    chunk_fragment: Some(reference_shader("chunk_lit.frag")),
-                    water_fragment: Some(reference_shader("water_lit.frag")),
-                    ..EffectStages::default()
-                },
-            )],
-            defines: Vec::new(),
+            effects: vec![
+                effect(
+                    "sky",
+                    EffectStages {
+                        sky: Some(reference_shader("sky.frag")),
+                        chunk_fragment: Some(reference_shader("chunk_lit.frag")),
+                        water_fragment: Some(reference_shader("water_lit.frag")),
+                        ..EffectStages::default()
+                    },
+                ),
+                effect(
+                    "shadows",
+                    EffectStages {
+                        shadow_vertex: Some(reference_shader("shadow.vert")),
+                        ..EffectStages::default()
+                    },
+                ),
+            ],
+            defines: [("SHADOW_RESOLUTION", "2048"), ("SHADOW_DISTANCE", "128")]
+                .map(|(name, value)| (String::from(name), String::from(value)))
+                .to_vec(),
             shadow_resolution: 2_048,
             shadow_distance: 128.0,
         }
@@ -631,24 +642,36 @@ pub(crate) mod tests {
         let (plan, skipped) = plan(&reference_pack(), &built_in(), EVERYTHING);
         assert_eq!(skipped, []);
         assert!(plan.chunk.is_some() && plan.water.is_some() && plan.sky.is_some());
+        assert!(plan.shadow.is_some());
     }
 
-    /// The text between the `BEGIN SKY COMMON` and `END SKY COMMON` lines of a reference shader.
-    fn sky_common(file_name: &str) -> String {
+    /// The text between the `BEGIN <block>` and `END <block>` lines of a reference shader.
+    fn shared_block(file_name: &str, block: &str) -> String {
         let text = reference_shader(file_name).text;
-        let start = text.find("// BEGIN SKY COMMON").unwrap();
-        let end = text.find("// END SKY COMMON").unwrap();
+        let start = text.find(&format!("// BEGIN {block}")).unwrap();
+        let end = text.find(&format!("// END {block}")).unwrap();
         text[start..end].to_owned()
     }
 
     #[test]
-    fn the_reference_shaders_share_one_sky() {
-        let sky = sky_common("sky.frag");
-        for file_name in ["chunk_lit.frag", "water_lit.frag"] {
-            assert!(
-                sky_common(file_name) == sky,
-                "{file_name} differs from sky.frag"
-            );
+    fn the_reference_shaders_share_one_sky_and_one_shadow_lookup() {
+        let shared: [(&str, &[&str]); 2] = [
+            (
+                "SKY COMMON",
+                &["sky.frag", "chunk_lit.frag", "water_lit.frag"],
+            ),
+            ("SHADOW COMMON", &["chunk_lit.frag", "water_lit.frag"]),
+        ];
+        for (block, files) in shared {
+            let first = shared_block(files[0], block);
+            for file_name in &files[1..] {
+                let copy = shared_block(file_name, block);
+                assert!(
+                    copy == first,
+                    "{block} of {file_name} differs from {}",
+                    files[0]
+                );
+            }
         }
     }
 

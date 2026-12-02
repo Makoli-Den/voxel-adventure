@@ -3,5 +3,11 @@
     { "id": "sky", "default": true,
       "stages": { "sky": "reference:shaders/sky.frag",
                   "chunk_fragment": "reference:shaders/chunk_lit.frag",
-                  "water_fragment": "reference:shaders/water_lit.frag" } }
-  ] }
+                  "water_fragment": "reference:shaders/water_lit.frag" } },
+    { "id": "shadows", "default": true,
+      "stages": { "shadow": "reference:shaders/shadow.vert" } }
+  ],
+  "options": {
+    "shadow_resolution": { "values": [1024, 2048, 4096], "default": 2048 },
+    "shadow_distance": { "values": [64, 128, 256], "default": 128 }
+  } }

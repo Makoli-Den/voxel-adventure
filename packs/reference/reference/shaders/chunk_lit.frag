@@ -2,7 +2,8 @@
 
 // Reference pack, effect `sky`: the opaque terrain lit by the sun and the sky. A face gets a
 // cool sky light, brighter on top than underneath (the built-in face shade), plus warm sunlight
-// by the angle between the face and the sun; then it fades into the sky's horizon colour with the
+// by the angle between the face and the sun where the shadow map (effect `shadows`) lets it
+// through; then it fades into the sky's horizon colour with the
 // engine's haze. The light is summed in a roughly linear space (squared colours) so the warm
 // and cool parts mix the way light does, and turned back to the engine's gamma space at the end.
 
@@ -121,6 +122,15 @@ const vec3 SKY_LIGHT_NIGHT = vec3(0.030, 0.040, 0.075);
 // Sunlight (linear) on a face square to the sun, as a factor of the squared sun colour. With
 // SKY_LIGHT_DAY a sunlit top at noon comes out at about the built-in brightness.
 const float SUN_STRENGTH = 0.85;
+// The sunlight's gain at the horizon: a low sun meets the ground at a grazing angle, which alone
+// would leave sunset land dull; the gain keeps its warm light visible (a look, not physics).
+const float GOLDEN_SUN_GAIN = 1.8;
+
+vec3 sun_light(float height) {
+    vec3 color = sun_color(height);
+    float gain = mix(1.0, GOLDEN_SUN_GAIN, golden_hour(height));
+    return color * color * (SUN_STRENGTH * gain * daylight(height));
+}
 
 vec3 sky_light(float height) {
     vec3 light = mix(SKY_LIGHT_DAY, SKY_LIGHT_GOLDEN, golden_hour(height));
@@ -132,6 +142,52 @@ vec3 haze_color(vec3 dir, vec3 sun, vec4 fog, vec3 fog_color) {
     return fog.w > DENSE_HAZE ? fog_color : sky_color(dir, sun, fog_color);
 }
 // END SKY COMMON
+
+// BEGIN SHADOW COMMON. The same text in chunk_lit.frag and water_lit.frag (vox-render's tests
+// compare the copies): the sunlight that reaches a point, from the shadow map of the effect
+// `shadows`. Without that effect the engine binds a 1x1 "all lit" map and the identity matrix;
+// the depth clamp below keeps every lookup lit then.
+layout(set = 1, binding = 4) uniform texture2D shadow_map;
+layout(set = 1, binding = 6) uniform samplerShadow shadow_compare;
+
+// One shadow-map texel in blocks: the pack options `shadow_distance` and `shadow_resolution`,
+// which the engine also builds the map from.
+const float SHADOW_TEXEL = float(SHADOW_DISTANCE) / float(SHADOW_RESOLUTION);
+// The map's depth range in blocks: the engine's sun matrix covers SHADOW_DISTANCE towards and
+// away from the sun.
+const float SHADOW_DEPTH_RANGE = 2.0 * float(SHADOW_DISTANCE);
+// How far the receiver moves along its normal before the lookup, in texels: a face never
+// shadows itself (acne) at any sun angle, and 1.5 texels stays well under a block.
+const float SHADOW_NORMAL_OFFSET = 1.5;
+// What a receiver may lie behind the stored depth and still count as lit, in blocks: two steps
+// of the 16-bit map at the largest shadow distance (2 * 512 / 65536 blocks each).
+const float SHADOW_BIAS_BLOCKS = 0.032;
+// The four taps around the point, in texels. Where the map filters linearly each tap already
+// blends 2 x 2 texels, so the four cover a 3.5-texel square: a soft edge of about a fifth of a
+// block at the default settings.
+const vec2 SHADOW_TAPS[4] = vec2[4](vec2(-0.75, -0.75), vec2(0.75, -0.75), vec2(-0.75, 0.75), vec2(0.75, 0.75));
+// From this part of the map's half width on, shadows fade out, so the shadowed area ends
+// without a line.
+const float SHADOW_FADE_START = 0.8;
+
+// The part of the sunlight that reaches `offset` (camera-relative) on a face with `normal`:
+// 1 lit, 0 in shadow.
+float sunlight(vec3 offset, vec3 normal) {
+    vec4 clip = engine.light_view_projection * vec4(offset + normal * (SHADOW_NORMAL_OFFSET * SHADOW_TEXEL), 1.0);
+    vec3 ndc = clip.xyz / clip.w;
+    vec2 uv = ndc.xy * 0.5 + 0.5;
+    // The depth is clamped to the map's range: a point nearer the sun than the range is lit,
+    // one beyond it is shadowed by the casters in the range.
+    float depth = clamp(ndc.z - SHADOW_BIAS_BLOCKS / SHADOW_DEPTH_RANGE, 0.0, 1.0);
+    float texel = 1.0 / float(SHADOW_RESOLUTION);
+    float lit = 0.0;
+    for (int i = 0; i < 4; i++) {
+        lit += texture(sampler2DShadow(shadow_map, shadow_compare), vec3(uv + SHADOW_TAPS[i] * texel, depth));
+    }
+    float edge = max(abs(ndc.x), abs(ndc.y));
+    return mix(lit * 0.25, 1.0, smoothstep(SHADOW_FADE_START, 1.0, edge));
+}
+// END SHADOW COMMON
 
 // The built-in fog amount (assets/core/shaders/chunk.frag), unchanged so the haze matches.
 float fog_amount(float distance) {
@@ -152,10 +208,9 @@ vec3 face_normal() {
 void main() {
     vec3 texel = texture(sampler2DArray(block_textures, block_sampler), vec3(v_uv, float(v_layer))).rgb;
     vec3 sun = engine.sun.xyz;
-    float day = daylight(sun.y);
-    vec3 sun_light = sun_color(sun.y) * sun_color(sun.y) * SUN_STRENGTH * day;
-    float facing = max(dot(face_normal(), sun), 0.0);
-    vec3 light = sky_light(sun.y) * v_shade + sun_light * facing;
+    vec3 normal = face_normal();
+    float facing = max(dot(normal, sun), 0.0) * sunlight(v_offset, normal);
+    vec3 light = sky_light(sun.y) * v_shade + sun_light(sun.y) * facing;
     vec3 color = sqrt(texel * texel * light);
     float distance = length(v_offset);
     vec3 haze = haze_color(v_offset / distance, sun, frame.fog, frame.fog_color.rgb);
