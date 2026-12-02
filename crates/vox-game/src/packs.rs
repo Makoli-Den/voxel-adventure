@@ -159,16 +159,32 @@ pub fn shader_packs(installed_dir: &Path, given: &[PathBuf]) -> ShaderPacks {
     }
 }
 
+/// The largest shader file a pack may hold, in bytes. Real shaders are a few KiB; the cap keeps
+/// a hostile pack from making the game read a huge file into memory.
+pub const MAX_SHADER_BYTES: u64 = 256 * 1024;
+
 /// Reads the shader `id` from the shader pack in `root`, as text.
 ///
 /// # Errors
-/// Why it cannot: not in the pack, unreadable, or not UTF-8.
+/// Why it cannot: not in the pack, larger than [`MAX_SHADER_BYTES`], a link that leads out of
+/// the pack folder, unreadable, or not UTF-8.
 pub fn read_pack_shader(root: &Path, id: &ResourceId) -> Result<String, String> {
-    match DirPack::new(root).read(id) {
-        Ok(Some(bytes)) => String::from_utf8(bytes).map_err(|_| "it is not UTF-8".to_owned()),
-        Ok(None) => Err("no such file in the pack".to_owned()),
-        Err(error) => Err(error.to_string()),
+    let path = root.join(id.namespace()).join(id.path());
+    let Ok(real) = path.canonicalize() else {
+        return Err("no such file in the pack".to_owned());
+    };
+    let inside = root
+        .canonicalize()
+        .is_ok_and(|real_root| real.starts_with(real_root));
+    if !inside {
+        return Err("it lies outside the pack folder".to_owned());
     }
+    let size = fs::metadata(&real).map_err(|e| e.to_string())?.len();
+    if size > MAX_SHADER_BYTES {
+        return Err(format!("it is larger than {MAX_SHADER_BYTES} bytes"));
+    }
+    let bytes = fs::read(&real).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| "it is not UTF-8".to_owned())
 }
 
 /// `relative` inside the source tree.
@@ -420,6 +436,47 @@ mod tests {
         let missing = ResourceId::parse("good:shaders/none.frag").unwrap();
         assert!(read_pack_shader(&packs[0].root, &missing).is_err());
         assert!(!is_shader_pack(&dir.0.join("plain")));
+    }
+
+    #[test]
+    fn a_shader_over_the_size_cap_is_refused() {
+        let dir = TempPack::new("big");
+        dir.write("p/pack.json", shader_manifest("p", "1.0"));
+        dir.write(
+            "p/p/shaders/big.frag",
+            vec![b' '; MAX_SHADER_BYTES as usize + 1],
+        );
+        dir.write("p/p/shaders/ok.frag", vec![b' '; MAX_SHADER_BYTES as usize]);
+        let root = dir.0.join("p");
+        let big = ResourceId::parse("p:shaders/big.frag").unwrap();
+        let ok = ResourceId::parse("p:shaders/ok.frag").unwrap();
+        assert!(
+            read_pack_shader(&root, &big)
+                .unwrap_err()
+                .contains("larger")
+        );
+        assert!(read_pack_shader(&root, &ok).is_ok());
+    }
+
+    #[test]
+    fn a_link_out_of_the_pack_folder_is_refused() {
+        let dir = TempPack::new("link");
+        dir.write("secret.frag", "void main() {}");
+        dir.write("p/p/shaders/a.frag", "void main() {}");
+        let root = dir.0.join("p");
+        let link = root.join("p/shaders/leak.frag");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(dir.0.join("secret.frag"), &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(dir.0.join("secret.frag"), &link).is_ok();
+        // Creating a link may need a privilege (Windows): then there is nothing to check.
+        if linked {
+            let leak = ResourceId::parse("p:shaders/leak.frag").unwrap();
+            let error = read_pack_shader(&root, &leak).unwrap_err();
+            assert!(error.contains("outside"), "{error}");
+        }
+        let inside = ResourceId::parse("p:shaders/a.frag").unwrap();
+        assert!(read_pack_shader(&root, &inside).is_ok());
     }
 
     #[test]
