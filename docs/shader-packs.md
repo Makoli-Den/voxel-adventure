@@ -238,7 +238,8 @@ How it is built:
   (there is no `#include`; vox-render's tests compare the copies). Change one, copy it to all.
 - The shadow lookup is shared the same way: `BEGIN SHADOW COMMON` to `END SHADOW COMMON` in
   `chunk_lit.frag` and `water_lit.frag`. It moves the point 1.5 texels along the face normal
-  and allows 0.032 blocks of depth bias against acne, and clamps the compared depth to 0..1 so
+  and allows a depth bias against acne of two 16-bit map steps at the largest shadow distance
+  (0.031 blocks), and clamps the compared depth to 0..1 so
   the "all lit" map and the identity sun matrix give full light.
 - `beams.vert` reads the shadow map with `textureLod(sampler2DShadow(...), ..., 0.0)`: a vertex
   shader has no derivatives for `texture`. naga types `gl_InstanceIndex` as unsigned, so it is

@@ -25,16 +25,18 @@ layout(location = 0) out vec4 out_color;
 const vec2 TAPS[4] = vec2[4](vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0));
 // The half-pixel shift that centres the four taps on that block.
 const vec2 TAP_SHIFT = vec2(-0.5, -0.5);
-// The smallest factor divided by: ssao never stores less (its 1 - STRENGTH is 0.4).
+// The smallest factor divided by, against a division by zero. Contract with ssao.frag: it must
+// stay below that pass's darkest factor 1 - STRENGTH (0.4), so it never clips a real factor
+// after the 8-bit alpha rounds it (vox-game's reference_pack test checks this).
 const float MIN_FACTOR = 0.25;
 
 void main() {
     vec4 color = texelFetch(sampler2D(previous, linear_clamp), ivec2(gl_FragCoord.xy), 0);
     float smooth_ao = 0.0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < TAPS.length(); i++) {
         vec2 uv = v_uv + (TAPS[i] + TAP_SHIFT) * engine.resolution.zw;
         smooth_ao += texture(sampler2D(previous, linear_clamp), uv).a;
     }
-    smooth_ao *= 0.25;
+    smooth_ao /= float(TAPS.length());
     out_color = vec4(color.rgb / max(color.a, MIN_FACTOR) * smooth_ao, 1.0);
 }

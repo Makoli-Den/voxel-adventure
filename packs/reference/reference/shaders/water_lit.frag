@@ -166,9 +166,16 @@ const float SHADOW_DEPTH_RANGE = 2.0 * float(SHADOW_DISTANCE);
 // How far the receiver moves along its normal before the lookup, in texels: a face never
 // shadows itself (acne) at any sun angle, and 1.5 texels stays well under a block.
 const float SHADOW_NORMAL_OFFSET = 1.5;
-// What a receiver may lie behind the stored depth and still count as lit, in blocks: two steps
-// of the 16-bit map at the largest shadow distance (2 * 512 / 65536 blocks each).
-const float SHADOW_BIAS_BLOCKS = 0.032;
+// The depth steps of the engine's 16-bit (D16_UNORM) shadow map: 2^16.
+const float SHADOW_DEPTH_STEPS = 65536.0;
+// The largest `shadow_distance` the engine accepts (vox-render's SHADOW_DISTANCE_RANGE end).
+const float SHADOW_DISTANCE_MAX = 512.0;
+// How many depth steps of the map the bias covers: one for rounding, one for the slope.
+const float SHADOW_BIAS_STEPS = 2.0;
+// What a receiver may lie behind the stored depth and still count as lit, in blocks: the bias
+// steps over the depth range of the largest shadow distance, so it holds for every
+// `shadow_distance` (0.031 blocks).
+const float SHADOW_BIAS_BLOCKS = SHADOW_BIAS_STEPS * 2.0 * SHADOW_DISTANCE_MAX / SHADOW_DEPTH_STEPS;
 // The four taps around the point, in texels. Where the map filters linearly each tap already
 // blends 2 x 2 texels, so the four cover a 3.5-texel square: a soft edge of about a fifth of a
 // block at the default settings.
@@ -188,11 +195,11 @@ float sunlight(vec3 offset, vec3 normal) {
     float depth = clamp(ndc.z - SHADOW_BIAS_BLOCKS / SHADOW_DEPTH_RANGE, 0.0, 1.0);
     float texel = 1.0 / float(SHADOW_RESOLUTION);
     float lit = 0.0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < SHADOW_TAPS.length(); i++) {
         lit += texture(sampler2DShadow(shadow_map, shadow_compare), vec3(uv + SHADOW_TAPS[i] * texel, depth));
     }
     float edge = max(abs(ndc.x), abs(ndc.y));
-    return mix(lit * 0.25, 1.0, smoothstep(SHADOW_FADE_START, 1.0, edge));
+    return mix(lit / float(SHADOW_TAPS.length()), 1.0, smoothstep(SHADOW_FADE_START, 1.0, edge));
 }
 // END SHADOW COMMON
 
