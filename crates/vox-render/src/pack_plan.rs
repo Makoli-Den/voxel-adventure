@@ -171,6 +171,20 @@ pub(crate) fn plan(
     (planner.plan, skipped)
 }
 
+/// Compiles, checks and links every stage of `pack` as [`crate::Renderer::set_shader_pack`]
+/// does, without a GPU and as if the device allowed every stage and need; `built_in` gives the
+/// stages no effect replaces. Returns the effects that would be skipped, each with the reason;
+/// empty means every effect runs on a device that has what it needs. For tests and tools that
+/// check a pack before it ships.
+pub fn check_shader_pack(pack: &ShaderPack, built_in: &ShaderSources) -> Vec<SkippedEffect> {
+    let everything = Capabilities {
+        scene_depth: true,
+        post: true,
+        blending: true,
+    };
+    plan(pack, built_in, everything).1
+}
+
 /// The state of [`plan`] between effects.
 struct Planner<'a> {
     pack: &'a ShaderPack,
@@ -485,6 +499,16 @@ pub(crate) mod tests {
     };
 
     #[test]
+    fn the_public_check_reports_what_the_plan_skips() {
+        assert_eq!(check_shader_pack(&test_pack(), &built_in()), []);
+        let mut pack = test_pack();
+        pack.effects[1].stages.sky.as_mut().unwrap().text = String::from("broken");
+        let skipped = check_shader_pack(&pack, &built_in());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].effect, "sky");
+    }
+
+    #[test]
     fn the_test_pack_fills_every_stage() {
         let (plan, skipped) = plan(&test_pack(), &built_in(), EVERYTHING);
         assert_eq!(skipped, []);
@@ -644,76 +668,8 @@ pub(crate) mod tests {
         read(REFERENCE_PACK, file_name, "reference")
     }
 
-    /// The reference pack with every effect on and the default options, as its `pack.json`
-    /// lists them (vox-game's `packs` tests read the manifest itself).
-    fn reference_pack() -> ShaderPack {
-        ShaderPack {
-            id: String::from("reference"),
-            effects: vec![
-                effect(
-                    "sky",
-                    EffectStages {
-                        sky: Some(reference_shader("sky.frag")),
-                        chunk_fragment: Some(reference_shader("chunk_lit.frag")),
-                        water_fragment: Some(reference_shader("water_lit.frag")),
-                        ..EffectStages::default()
-                    },
-                ),
-                effect(
-                    "shadows",
-                    EffectStages {
-                        shadow_vertex: Some(reference_shader("shadow.vert")),
-                        ..EffectStages::default()
-                    },
-                ),
-                Effect {
-                    needs: vec![Need::SceneDepth],
-                    ..effect(
-                        "ssao",
-                        EffectStages {
-                            post: vec![
-                                reference_shader("ssao.frag"),
-                                reference_shader("ssao_blur.frag"),
-                            ],
-                            ..EffectStages::default()
-                        },
-                    )
-                },
-                effect(
-                    "beams",
-                    EffectStages {
-                        additive_vertex: Some(reference_shader("beams.vert")),
-                        additive_fragment: Some(reference_shader("beams.frag")),
-                        additive_instances: 3_200,
-                        ..EffectStages::default()
-                    },
-                ),
-            ],
-            defines: [
-                ("SHADOW_RESOLUTION", "2048"),
-                ("SHADOW_DISTANCE", "128"),
-                ("SSAO_SAMPLES", "8"),
-            ]
-            .map(|(name, value)| (String::from(name), String::from(value)))
-            .to_vec(),
-            shadow_resolution: 2_048,
-            shadow_distance: 128.0,
-        }
-    }
-
-    #[test]
-    fn the_reference_pack_passes_the_check() {
-        let (plan, skipped) = plan(&reference_pack(), &built_in(), EVERYTHING);
-        assert_eq!(skipped, []);
-        assert!(plan.chunk.is_some() && plan.water.is_some() && plan.sky.is_some());
-        assert!(plan.shadow.is_some());
-        let reads_depth: Vec<bool> = plan.post.iter().map(|pass| pass.reads_depth).collect();
-        assert_eq!(reads_depth, [true, true]);
-        assert_eq!(
-            plan.additive.as_ref().map(|(_, instances)| *instances),
-            Some(3_200)
-        );
-    }
+    // The reference pack itself is checked from its `pack.json` by vox-game's `packs` tests
+    // (`check_shader_pack`), so its effects are not repeated here.
 
     /// The text between the `BEGIN <block>` and `END <block>` lines of a reference shader.
     fn shared_block(file_name: &str, block: &str) -> String {

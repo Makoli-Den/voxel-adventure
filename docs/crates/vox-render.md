@@ -368,6 +368,9 @@ matrix, `src/vulkan/pack.rs` the GPU objects.
 `MAX_POST_PASSES` = 8 in all effects, an effect that would pass it is skipped) and
 `additive_instances`; `Need::SceneDepth`;
 `SkippedEffect { effect, reason }` (`Display`: "effect `x` skipped: reason"); `Sun`;
+`check_shader_pack(&ShaderPack, &ShaderSources) -> Vec<SkippedEffect>` runs the same compile,
+check and link as `set_shader_pack` without a GPU, as if the device allowed every stage and need
+(vox-game's tests check the reference pack's `pack.json` with it);
 `SHADER_API_VERSION` = (1, 0); `SHADOW_RESOLUTION_RANGE` = 512..=4096 (a power of two),
 `SHADOW_DISTANCE_RANGE` = 32..=512 blocks. `defines` become naga `#define`s in every stage of the
 pack (built-in shaders compiled for the pack get them too). `RenderError::DeviceLost`

@@ -297,8 +297,11 @@ mod tests {
         let (pack, skipped) = crate::shader_pack::build(&reference.manifest, &settings, &mut read);
         assert!(skipped.is_empty(), "{skipped:?}");
         let ids: Vec<&str> = pack.effects.iter().map(|e| e.id.as_str()).collect();
-        // The same effects as vox-render's `reference_pack`, which runs the shader check.
         assert_eq!(ids, ["sky", "shadows", "ssao", "beams"]);
+        // Every stage compiles, passes the shader check and links with the built-in ones.
+        let (stack, _) = pack_stack(built_in_pack(), &[], &[]);
+        let built_in = load_shaders(&stack).unwrap();
+        assert_eq!(vox_render::check_shader_pack(&pack, &built_in), []);
     }
 
     #[test]
