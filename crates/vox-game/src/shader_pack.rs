@@ -106,9 +106,9 @@ impl Stage {
         }
     }
 
-    /// The slot of `stages` this stage fills.
-    fn slot(self, stages: &mut EffectStages) -> &mut Option<ShaderSource> {
-        match self {
+    /// Puts `source` into the slot of `stages` this stage fills; a post pass is appended.
+    fn fill(self, stages: &mut EffectStages, source: ShaderSource) {
+        let slot = match self {
             Self::Shadow => &mut stages.shadow_vertex,
             Self::ShadowFragment => &mut stages.shadow_fragment,
             Self::ChunkVertex => &mut stages.chunk_vertex,
@@ -118,8 +118,9 @@ impl Stage {
             Self::Sky => &mut stages.sky,
             Self::AdditiveVertex => &mut stages.additive_vertex,
             Self::AdditiveFragment => &mut stages.additive_fragment,
-            Self::Post => &mut stages.post,
-        }
+            Self::Post => return stages.post.push(source),
+        };
+        *slot = Some(source);
     }
 }
 
@@ -256,7 +257,8 @@ pub struct PackEffect {
     pub default: bool,
     /// What the device must offer.
     pub needs: Vec<Need>,
-    /// The stages it fills and their files, all in the pack's namespace; never empty.
+    /// The stages it fills and their files, all in the pack's namespace; never empty. `post`
+    /// may appear several times, once per pass in order.
     stages: Vec<(Stage, ResourceId)>,
     /// How many quads the additive stage draws (0 when not given; the renderer then skips an
     /// additive effect with the reason).
@@ -338,9 +340,17 @@ struct RawEffect {
     default: bool,
     #[serde(default)]
     needs: Vec<String>,
-    stages: Pairs<String>,
+    stages: Pairs<StageFiles>,
     #[serde(default)]
     additive_instances: u32,
+}
+
+/// A stage's file as written: one resource id, or a list of them for several post passes.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StageFiles {
+    One(String),
+    Many(Vec<String>),
 }
 
 /// An option as written.
@@ -519,7 +529,7 @@ fn parse_effect(raw: RawEffect, pack_id: &str) -> Result<PackEffect, ManifestErr
         return Err(ManifestError::NoStages(id));
     }
     let mut stages = Vec::with_capacity(raw.stages.0.len());
-    for (name, file) in raw.stages.0 {
+    for (name, files) in raw.stages.0 {
         let stage = Stage::ALL
             .into_iter()
             .find(|stage| stage.name() == name)
@@ -527,16 +537,29 @@ fn parse_effect(raw: RawEffect, pack_id: &str) -> Result<PackEffect, ManifestErr
         if stages.iter().any(|(known, _)| *known == stage) {
             return Err(ManifestError::UnknownStage(id, format!("{name} (twice)")));
         }
-        let resource = ResourceId::parse(&file)
-            .map_err(|e| ManifestError::BadStage(id.clone(), file.clone(), e.to_string()))?;
-        if resource.namespace() != pack_id {
-            return Err(ManifestError::BadStage(
-                id,
-                file,
-                format!("a pack's files live in its own namespace, `{pack_id}:`"),
-            ));
+        let files = match files {
+            StageFiles::One(file) => vec![file],
+            StageFiles::Many(files) if stage == Stage::Post && !files.is_empty() => files,
+            StageFiles::Many(_) => {
+                return Err(ManifestError::BadStage(
+                    id,
+                    name,
+                    "only `post` takes a list of files, and not an empty one".to_owned(),
+                ));
+            }
+        };
+        for file in files {
+            let resource = ResourceId::parse(&file)
+                .map_err(|e| ManifestError::BadStage(id.clone(), file.clone(), e.to_string()))?;
+            if resource.namespace() != pack_id {
+                return Err(ManifestError::BadStage(
+                    id,
+                    file,
+                    format!("a pack's files live in its own namespace, `{pack_id}:`"),
+                ));
+            }
+            stages.push((stage, resource));
         }
-        stages.push((stage, resource));
     }
     Ok(PackEffect {
         id,
@@ -723,10 +746,13 @@ fn load_stages(effect: &PackEffect, read: &mut ReadShader<'_>) -> Result<EffectS
     };
     for (stage, id) in &effect.stages {
         let text = read(id).map_err(|why| format!("cannot read {id}: {why}"))?;
-        *stage.slot(&mut stages) = Some(ShaderSource {
-            name: id.to_string(),
-            text,
-        });
+        stage.fill(
+            &mut stages,
+            ShaderSource {
+                name: id.to_string(),
+                text,
+            },
+        );
     }
     Ok(stages)
 }
@@ -875,7 +901,9 @@ mod tests {
             { "id": "shadows", "default": true, "needs": ["scene_depth"],
               "stages": { "shadow": "test:shaders/shadow.vert",
                           "chunk_fragment": "test:shaders/lit.frag" } },
-            { "id": "gray", "stages": { "post": "test:shaders/gray.frag" } }
+            { "id": "gray", "stages": { "post": "test:shaders/gray.frag" } },
+            { "id": "blur",
+              "stages": { "post": ["test:shaders/blur_x.frag", "test:shaders/blur_y.frag"] } }
         ],
         "options": { "darkness": { "values": [0.25, 0.45, 0.6], "default": 0.45 },
                      "shadow_resolution": { "values": [1024, 2048], "default": 1024 } } }"#;
@@ -901,7 +929,7 @@ mod tests {
         assert_eq!(manifest.id, "test");
         assert_eq!(manifest.version, Version::new(0, 1, 0));
         let ids: Vec<_> = manifest.effects.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["sky", "shadows", "gray"]);
+        assert_eq!(ids, ["sky", "shadows", "gray", "blur"]);
         assert_eq!(manifest.effects[1].needs, vec![Need::SceneDepth]);
         assert!(!manifest.effects[2].default);
         let names: Vec<_> = manifest.options.iter().map(|o| o.name.as_str()).collect();
@@ -938,7 +966,16 @@ mod tests {
 
     #[test]
     fn broken_manifests_are_refused() {
-        let cases: [(&str, &str); 12] = [
+        let cases: [(&str, &str); 15] = [
+            (
+                r#"["test:shaders/blur_x.frag", "test:shaders/blur_y.frag"]"#,
+                "[]",
+            ),
+            (
+                r#""sky": "test:shaders/sky.frag""#,
+                r#""sky": ["test:sky.frag"]"#,
+            ),
+            (r#""test:shaders/blur_y.frag""#, r#""core:blur_y.frag""#),
             (r#""format": 1"#, r#""format": 2"#),
             (r#""id": "test""#, r#""id": "Test""#),
             (r#""id": "test""#, r#""id": "none""#),
@@ -976,6 +1013,21 @@ mod tests {
             ),
             Err(ManifestError::NoStages(_))
         ));
+        for (from, to) in [
+            (
+                r#""sky": "test:shaders/sky.frag""#,
+                r#""sky": ["test:sky.frag"]"#,
+            ),
+            (
+                r#"["test:shaders/blur_x.frag", "test:shaders/blur_y.frag"]"#,
+                "[]",
+            ),
+        ] {
+            assert!(
+                matches!(with(from, to), Err(ManifestError::BadStage(..))),
+                "{to}"
+            );
+        }
         assert!(matches!(
             with(r#""values": [1024, 2048]"#, r#""values": []"#),
             Err(ManifestError::NoValues(_))
@@ -1018,9 +1070,10 @@ mod tests {
         let mut settings = PackSettings::default();
         settings.effects.insert("sky".into(), false);
         settings.effects.insert("gray".into(), true);
+        settings.effects.insert("blur".into(), true);
         let (pack, _) = build(&manifest(), &settings, &mut echo);
         let ids: Vec<_> = pack.effects.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, ["shadows", "gray"]);
+        assert_eq!(ids, ["shadows", "gray", "blur"]);
         let shadows = &pack.effects[0].stages;
         assert_eq!(
             shadows.shadow_vertex.as_ref().map(|s| s.text.as_str()),
@@ -1031,7 +1084,17 @@ mod tests {
             Some("test:shaders/lit.frag")
         );
         assert!(shadows.sky.is_none());
-        assert!(pack.effects[1].stages.post.is_some());
+        assert_eq!(pack.effects[1].stages.post.len(), 1);
+        let blur: Vec<_> = pack.effects[2]
+            .stages
+            .post
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(
+            blur,
+            ["test:shaders/blur_x.frag", "test:shaders/blur_y.frag"]
+        );
     }
 
     #[test]
@@ -1085,9 +1148,9 @@ mod tests {
         assert_eq!(rows(None), vec![PackRow::Choice, PackRow::Back]);
         let manifest = manifest();
         let rows = rows(Some(&manifest));
-        assert_eq!(rows.len(), 1 + 3 + 3 + 1);
+        assert_eq!(rows.len(), 1 + 4 + 3 + 1);
         assert_eq!(rows[1], PackRow::Effect(0));
-        assert_eq!(rows[4], PackRow::Option(0));
+        assert_eq!(rows[5], PackRow::Option(0));
         assert_eq!(rows.last(), Some(&PackRow::Back));
     }
 

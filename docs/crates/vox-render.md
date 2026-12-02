@@ -364,7 +364,9 @@ matrix, `src/vulkan/pack.rs` the GPU objects.
 `Effect { id, needs: Vec<Need>, stages: EffectStages }`; `EffectStages` has an
 `Option<ShaderSource>` per stage (`shadow_vertex`, `shadow_fragment`, `chunk_vertex`,
 `chunk_fragment`, `water_vertex`, `water_fragment`, `sky`, `additive_vertex`,
-`additive_fragment`, `post`) and `additive_instances`; `Need::SceneDepth`;
+`additive_fragment`), `post: Vec<ShaderSource>` (the effect's post passes in order; at most
+`MAX_POST_PASSES` = 8 in all effects, an effect that would pass it is skipped) and
+`additive_instances`; `Need::SceneDepth`;
 `SkippedEffect { effect, reason }` (`Display`: "effect `x` skipped: reason"); `Sun`;
 `SHADER_API_VERSION` = (1, 0); `SHADOW_RESOLUTION_RANGE` = 512..=4096 (a power of two),
 `SHADOW_DISTANCE_RANGE` = 32..=512 blocks. `defines` become naga `#define`s in every stage of the

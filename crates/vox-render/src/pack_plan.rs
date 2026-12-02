@@ -328,29 +328,39 @@ impl<'a> Planner<'a> {
         Ok(Some((shaders, instances)))
     }
 
-    /// The effect's post pass, compiled, if it has one.
-    fn post(&self, effect: &Effect) -> Result<Option<PostPass>, String> {
-        let Some(fragment) = &effect.stages.post else {
-            return Ok(None);
-        };
+    /// The effect's post passes, compiled, in order (none if it has none).
+    fn post(&self, effect: &Effect) -> Result<Vec<PostPass>, String> {
+        let fragments = &effect.stages.post;
+        if fragments.is_empty() {
+            return Ok(Vec::new());
+        }
         if !self.capabilities.post {
             return Err(String::from("the window's image format cannot be sampled"));
         }
-        if self.plan.post.len() == MAX_POST_PASSES {
-            return Err(format!("there are already {MAX_POST_PASSES} post passes"));
+        if self.plan.post.len() + fragments.len() > MAX_POST_PASSES {
+            return Err(format!(
+                "its {} post passes would make more than {MAX_POST_PASSES} post passes in all",
+                fragments.len()
+            ));
         }
+        // The need is the effect's, so every pass of the effect may read the depth.
         let reads_depth = effect.needs.contains(&Need::SceneDepth);
         let interface = if reads_depth { &POST_WITH_DEPTH } else { &POST };
-        let shaders = compile(
-            self.fullscreen,
-            Some(fragment),
-            interface,
-            &self.pack.defines,
-        )?;
-        Ok(Some(PostPass {
-            shaders,
-            reads_depth,
-        }))
+        fragments
+            .iter()
+            .map(|fragment| {
+                let shaders = compile(
+                    self.fullscreen,
+                    Some(fragment),
+                    interface,
+                    &self.pack.defines,
+                )?;
+                Ok(PostPass {
+                    shaders,
+                    reads_depth,
+                })
+            })
+            .collect()
     }
 }
 
@@ -420,7 +430,7 @@ pub(crate) mod tests {
             ..effect(
                 "depth_tint",
                 EffectStages {
-                    post: Some(test_shader("depth_tint.frag")),
+                    post: vec![test_shader("depth_tint.frag")],
                     ..EffectStages::default()
                 },
             )
@@ -457,7 +467,7 @@ pub(crate) mod tests {
                 effect(
                     "grayscale",
                     EffectStages {
-                        post: Some(test_shader("grayscale.frag")),
+                        post: vec![test_shader("grayscale.frag")],
                         ..EffectStages::default()
                     },
                 ),
@@ -571,6 +581,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_effect_runs_all_its_post_passes_in_order_or_none() {
+        let mut pack = test_pack();
+        let grayscale = test_shader("grayscale.frag");
+        pack.effects[3].stages.post.push(grayscale.clone());
+        let (two_passes, skipped) = plan(&pack, &built_in(), EVERYTHING);
+        assert_eq!(skipped, []);
+        // Both passes of `depth_tint` may read the depth, then `grayscale`.
+        let reads_depth: Vec<bool> = two_passes
+            .post
+            .iter()
+            .map(|pass| pass.reads_depth)
+            .collect();
+        assert_eq!(reads_depth, [true, true, false]);
+
+        // Seven more on the last effect: ten in all, so that whole effect is refused.
+        let last = pack.effects.last_mut().unwrap();
+        last.stages.post.extend(std::iter::repeat_n(grayscale, 7));
+        let (plan, skipped) = plan(&pack, &built_in(), EVERYTHING);
+        assert_eq!(plan.post.len(), 2);
+        assert_eq!(skipped[0].effect, "grayscale");
+        assert!(
+            skipped[0].reason.contains("8 post passes"),
+            "{}",
+            skipped[0]
+        );
+    }
+
+    #[test]
     fn shadow_settings_out_of_range_skip_the_shadow_effect() {
         for (resolution, distance) in [
             (1_000, 128.0),
@@ -633,18 +671,14 @@ pub(crate) mod tests {
                     ..effect(
                         "ssao",
                         EffectStages {
-                            post: Some(reference_shader("ssao.frag")),
+                            post: vec![
+                                reference_shader("ssao.frag"),
+                                reference_shader("ssao_blur.frag"),
+                            ],
                             ..EffectStages::default()
                         },
                     )
                 },
-                effect(
-                    "ssao_blur",
-                    EffectStages {
-                        post: Some(reference_shader("ssao_blur.frag")),
-                        ..EffectStages::default()
-                    },
-                ),
                 effect(
                     "beams",
                     EffectStages {
@@ -674,7 +708,7 @@ pub(crate) mod tests {
         assert!(plan.chunk.is_some() && plan.water.is_some() && plan.sky.is_some());
         assert!(plan.shadow.is_some());
         let reads_depth: Vec<bool> = plan.post.iter().map(|pass| pass.reads_depth).collect();
-        assert_eq!(reads_depth, [true, false]);
+        assert_eq!(reads_depth, [true, true]);
         assert_eq!(
             plan.additive.as_ref().map(|(_, instances)| *instances),
             Some(3_200)

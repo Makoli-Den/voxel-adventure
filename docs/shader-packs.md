@@ -74,7 +74,7 @@ cannot run.
 | `id` | `[a-z0-9_]+`, unique in the pack |
 | `default` | on until the player switches it (default `false`) |
 | `needs` | device facts the effect requires: only `scene_depth` (the depth buffer can be read in post passes) |
-| `stages` | the stages it fills, stage name to file; at least one |
+| `stages` | the stages it fills, stage name to file; at least one. `post` also takes a list of files, run in order as that many post passes |
 | `additive_instances` | quads the `additive` stage draws, 1 to 4,096 |
 
 An effect is **skipped**, with one warning naming it and the reason, when a need is missing,
@@ -92,7 +92,7 @@ shader pack page marks a skipped effect `(skipped)` and lists the reasons.
 | `water_vertex`, `water_fragment` | replace | the water |
 | `sky` | fragment shader | a screen triangle where nothing else was drawn, after the water |
 | `additive_vertex`, `additive_fragment` | both | `additive_instances` quads (6 vertices each, no buffers), added to the colour, depth tested, no depth write |
-| `post` | fragment shader | a screen pass reading the previous result; at most 8 in the pack |
+| `post` | fragment shader, or a list of them | one screen pass per file, each reading the previous result; at most 8 in all switched-on effects (an effect that would pass 8 is skipped) |
 
 Frame order: shadow, then opaque, water, sky, additive, then the post passes, then the game's
 menus and panel (never touched by a pack). A stage left empty keeps the built-in shader. The
@@ -208,7 +208,7 @@ names. A value the pack does not offer counts as unset.
 ## Limits
 
 - One active pack at a time.
-- At most 8 post passes in a pack, 4,096 additive quads per effect.
+- At most 8 post passes in all switched-on effects, 4,096 additive quads per effect.
 - Far terrain tiles cast no shadows; the shadow map covers `shadow_distance` blocks.
 - Effects cannot read each other's output except through the post chain (`previous`).
 - No compute shaders, no float render targets: post passes see the window's 8-bit colour.
@@ -223,8 +223,7 @@ runs it for one session. Each effect can be switched off on its own.
 |---|---|---|---|
 | `sky` | `sky`, `chunk_fragment`, `water_fragment` | a sky from the horizon to the zenith that follows the time of day (blue by day, warm towards the sun and violet away from it at sunrise and sunset, dark at night), a glow around the sun and its disc. Terrain and water get cool sky light, brighter on top (the built-in face shade), plus warm sunlight by the angle to the sun; light is summed on squared colours, roughly linear. They fade with the engine's haze into the sky's horizon colour, so far land meets the sky; under water the engine's fog colour stays. Water shows a glint of the sun | see [benchmarks](benchmarks.md#reference-shader-pack-2026-12-02-step-6d-of-decision-0021) |
 | `shadows` | `shadow` | the sun's shadow map of the near chunks. The lookups (four filtered `shadow_compare` taps, a soft edge of about a fifth of a block) sit in the `sky` effect's terrain and water shaders, since two effects cannot both replace `chunk_fragment`: without `shadows` they read the engine's "all lit" map, so `shadows` needs `sky` to show and `sky` runs alone | same |
-| `ssao` | `post`, needs `scene_depth` | ambient occlusion from the depth alone: the point and its face normal (snapped to the block axes) are rebuilt from the depth, `ssao_samples` points in the half sphere of 1 block above the face are compared with the depth there. Darkens corners and the floor along walls, fades out from 64 to 96 blocks. The pattern turns with a 4 x 4 pixel pattern; the factor is applied and also stored in alpha | same |
-| `ssao_blur` | `post` | takes the grainy factor back out and applies its average over 4 x 4 pixels (four linear taps), which holds each turn of the pattern once, so the grain cancels. A separate effect because an effect has one post pass; without `ssao` the alpha is 1 and the picture passes through | same |
+| `ssao` | `post` (two passes), needs `scene_depth` | ambient occlusion from the depth alone: the point and its face normal (snapped to the block axes) are rebuilt from the depth, `ssao_samples` points in the half sphere of 1 block above the face are compared with the depth there. Darkens corners and the floor along walls, fades out from 64 to 96 blocks. The pattern turns with a 4 x 4 pixel pattern; the first pass (`ssao.frag`) applies the factor and also stores it in alpha, the second (`ssao_blur.frag`) takes the grainy factor back out and applies its average over 4 x 4 pixels (four linear taps), which holds each turn of the pattern once, so the grain cancels | same |
 | `beams` | `additive_vertex`, `additive_fragment`, 3,200 quads | shafts of sunlight after Vercidium's plane method: one quad per cell of a world grid around the camera (cells of 8 blocks, 160 x 64 x 160 blocks, most of it below the camera), 32 blocks long along the sun's direction through a hashed point of the cell, 2.5 wide, turned to face the camera. The vertex shader looks up 16 points around the quad in the shadow map; the quad shows by how partly lit they are (most at half), so only quads at a shadow's edge are drawn, and the fragment shader keeps the sunlit part. Quads fade near the camera, towards the grid's sides and towards the edge of the shadow map. The points are fixed in the world, so a quad does not change while the camera moves; his averaging over a second (transform feedback) is left out. Needs `shadows` | same |
 
 | Option | Values | Default | Meaning |

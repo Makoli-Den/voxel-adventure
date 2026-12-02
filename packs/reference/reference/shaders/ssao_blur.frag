@@ -1,10 +1,9 @@
 #version 450
 
-// Reference pack, effect `ssao_blur`: smooths the occlusion of the effect `ssao`. That pass
-// darkened the picture by its grainy factor and kept the factor in alpha; this one takes the
+// Reference pack, effect `ssao`, second post pass: smooths the occlusion of `ssao.frag`. That
+// pass darkened the picture by its grainy factor and kept the factor in alpha; this one takes the
 // factor back out and darkens by the factor averaged over 4 x 4 pixels, which holds each of the
-// 16 sample turns once, so the grain cancels. Without `ssao` the alpha is 1 everywhere (the
-// engine's passes keep it so) and the picture passes through unchanged.
+// 16 sample turns once, so the grain cancels.
 
 layout(set = 1, binding = 2) uniform texture2D previous;
 layout(set = 1, binding = 5) uniform sampler linear_clamp;
