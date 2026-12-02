@@ -460,6 +460,10 @@ used only by tests and quiet window checks: `shadow.vert`, `lit.frag` and `lit_w
 (shadowed by `SHADOW_DARKNESS`, a define), `sky.frag`, `sparks.vert`/`.frag` (64 additive
 glows on a world grid), `grayscale.frag` (post) and `depth_tint.frag` (post with `SceneDepth`).
 
+**Reference pack.** `packs/reference/` (decision 0021, point 8; described in
+[shader packs](../shader-packs.md#reference-pack)) is the game's own pack. `pack_plan.rs` plans
+it with every effect on and checks that its shaders share one copy of the sky code.
+
 ## 8. Decisions
 
 | Decision | Reason | ADR |
@@ -517,7 +521,8 @@ glows on a world grid), `grayscale.frag` (post) and `depth_tint.frag` (post with
   `water.frag`'s depth-to-alpha rule), draw commands and the index pattern, the far-to-near
   water order, the water quad counts, the draw path choice, mip chains, overlay bytes, retirement, timestamp math
   and the pool allocator (100,000 random operations against a reference model). Shader packs:
-  `pack_plan.rs` plans the test pack (every stage, no skip) and each skip reason; the shader
+  `pack_plan.rs` plans the test pack (every stage, no skip), each skip reason and the
+  reference pack (no skip); the shader
   tests pin the check extensions and naga's `samplerShadow`; `frame_uniform.rs` pins the
   `Frame` values, the near plane and the shadow map's texel snapping.
 - `cargo clippy -p vox-render -- -D warnings` and `cargo fmt` before every commit.

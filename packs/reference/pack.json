@@ -1,0 +1,7 @@
+{ "format": 1, "id": "reference", "version": "0.1.0", "api": "1.0",
+  "effects": [
+    { "id": "sky", "default": true,
+      "stages": { "sky": "reference:shaders/sky.frag",
+                  "chunk_fragment": "reference:shaders/chunk_lit.frag",
+                  "water_fragment": "reference:shaders/water_lit.frag" } }
+  ] }

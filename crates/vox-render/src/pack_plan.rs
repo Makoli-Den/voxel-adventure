@@ -598,6 +598,60 @@ pub(crate) mod tests {
         assert!(skipped[0].reason.contains("binding 3"), "{}", skipped[0]);
     }
 
+    /// Where the reference pack's shaders live (`packs/reference/`, decision 0021 point 8).
+    const REFERENCE_PACK: &str = "../../packs/reference/reference/shaders";
+
+    /// A reference-pack shader.
+    fn reference_shader(file_name: &str) -> ShaderSource {
+        read(REFERENCE_PACK, file_name, "reference")
+    }
+
+    /// The reference pack with every effect on and the default options, as its `pack.json`
+    /// lists them (vox-game's `packs` tests read the manifest itself).
+    fn reference_pack() -> ShaderPack {
+        ShaderPack {
+            id: String::from("reference"),
+            effects: vec![effect(
+                "sky",
+                EffectStages {
+                    sky: Some(reference_shader("sky.frag")),
+                    chunk_fragment: Some(reference_shader("chunk_lit.frag")),
+                    water_fragment: Some(reference_shader("water_lit.frag")),
+                    ..EffectStages::default()
+                },
+            )],
+            defines: Vec::new(),
+            shadow_resolution: 2_048,
+            shadow_distance: 128.0,
+        }
+    }
+
+    #[test]
+    fn the_reference_pack_passes_the_check() {
+        let (plan, skipped) = plan(&reference_pack(), &built_in(), EVERYTHING);
+        assert_eq!(skipped, []);
+        assert!(plan.chunk.is_some() && plan.water.is_some() && plan.sky.is_some());
+    }
+
+    /// The text between the `BEGIN SKY COMMON` and `END SKY COMMON` lines of a reference shader.
+    fn sky_common(file_name: &str) -> String {
+        let text = reference_shader(file_name).text;
+        let start = text.find("// BEGIN SKY COMMON").unwrap();
+        let end = text.find("// END SKY COMMON").unwrap();
+        text[start..end].to_owned()
+    }
+
+    #[test]
+    fn the_reference_shaders_share_one_sky() {
+        let sky = sky_common("sky.frag");
+        for file_name in ["chunk_lit.frag", "water_lit.frag"] {
+            assert!(
+                sky_common(file_name) == sky,
+                "{file_name} differs from sky.frag"
+            );
+        }
+    }
+
     #[test]
     fn additive_instances_must_be_in_range() {
         let mut pack = test_pack();

@@ -1208,3 +1208,24 @@ pixel-identical to `main`; from 300 blocks up 25 to 42 pixels differ, less than 
 (`crates/vox-render/test-pack`, a temporary hook in the game, reverted) the start view shows
 terraces and trees casting shadows away from a low sun, the gradient sky, the sparks, and with
 the two post effects the depth tint and the grey picture under an untouched crosshair.
+
+## Reference shader pack (2026-12-02, step 6d of decision 0021)
+
+The cost of each effect of `packs/reference/` (see [shader packs](shader-packs.md#reference-pack)),
+added in the order of decision 0021, point 8. Release build, RTX 4070 SUPER, `vox-game
+--background --route --view-radius 8 --horizon 2048` with `--pack packs/reference`, hidden
+console, `day_minutes=0` (noon all the way), no other build meanwhile, three rounds alternating
+the configurations. The window is the size the game opens it (800 x 600 client): a resize makes
+the game fail with "Initialization of an object has failed" on this machine (also with a build
+from before 6b), so 1920 x 1080 could not be measured; fragment work grows with the pixels, 4.3
+times at 1920 x 1080. Mean over flying route seconds 5 to 24. "Pack passes" is the GPU frame
+minus the chunk, water and overlay parts of the `Route` line: the shadow, sky, additive and post
+passes plus their timestamps.
+
+| Configuration | GPU frame | Chunk pass | Pack passes | Worst flying frame | FPS |
+|---|---|---|---|---|---|
+| no pack | 0.080, 0.081, 0.081 ms | 0.075, 0.075, 0.076 ms | 0.004, 0.005, 0.004 ms | 8.2, 7.7, 8.3 ms | 4553-4638 |
+| `sky` | 0.083, 0.082, 0.082 ms | 0.076, 0.076, 0.076 ms | 0.004, 0.004, 0.004 ms | 8.2, 12.1, 8.0 ms | 4398-4586 |
+
+`sky` costs about 0.002 ms (the lit terrain shader adds 0.001 to the chunk pass, the sky pass
+is under the print resolution); budget 0.2 ms.

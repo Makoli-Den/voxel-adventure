@@ -213,6 +213,25 @@ names. A value the pack does not offer counts as unset.
 - Effects cannot read each other's output except through the post chain (`previous`).
 - No compute shaders, no float render targets: post passes see the window's 8-bit colour.
 
+## Reference pack
+
+`packs/reference/` is the game's own pack (decision 0021, point 8) and a working example of
+every stage kind. It is installed, so the settings page offers it; `--pack packs/reference`
+runs it for one session. Each effect can be switched off on its own.
+
+| Effect | Stages | What it does | GPU cost |
+|---|---|---|---|
+| `sky` | `sky`, `chunk_fragment`, `water_fragment` | a sky from the horizon to the zenith that follows the time of day (blue by day, warm towards the sun and violet away from it at sunrise and sunset, dark at night), a glow around the sun and its disc. Terrain and water get cool sky light, brighter on top (the built-in face shade), plus warm sunlight by the angle to the sun; light is summed on squared colours, roughly linear. They fade with the engine's haze into the sky's horizon colour, so far land meets the sky; under water the engine's fog colour stays. Water shows a glint of the sun | see [benchmarks](benchmarks.md#reference-shader-pack-2026-12-02-step-6d-of-decision-0021) |
+
+How it is built:
+- The sky, terrain and water shaders share their sky code: the block between `BEGIN SKY COMMON`
+  and `END SKY COMMON` is the same text in `sky.frag`, `chunk_lit.frag` and `water_lit.frag`
+  (there is no `#include`; vox-render's tests compare the copies). Change one, copy it to all.
+- The terrain shaders rebuild the face normal from the screen-space change of the position
+  (`dFdx`, `dFdy`), so the built-in `chunk.vert` stays.
+- The noon look stays close to the game without a pack: the day horizon is the engine's fog
+  colour and a sunlit top comes out about as bright as the built-in shading.
+
 ## Example
 
 `crates/vox-render/test-pack/shaders/` holds small shaders for every stage kind, used by the
