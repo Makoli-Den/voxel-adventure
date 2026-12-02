@@ -454,8 +454,8 @@ Console: with `--route`, one line per route second, all printed at exit before t
 (a write to a redirected standard output blocked a frame for 76-242 ms every few seconds, which
 the route measured as its own stalls): FPS, average frame interval and the
 second's worst one, average `work`, average renderer recording time
-(`RenderStats::cpu_record_time`), average GPU time with its chunk-pass, water-pass and overlay parts (over
-the frames that had one), and the meshes and triangles of the second's last frame. The first
+(`RenderStats::cpu_record_time`), average GPU time with its parts in frame order: shadow, chunks, water, sky, additive, post,
+overlay (over the frames that had one; the pack passes are about 0 without a pack), and the meshes and triangles of the second's last frame. The first
 time nothing is queued, one line gives the fill time, mesh count and memory (the packed-quad
 payload, `job::mesh_bytes`: 8 bytes per quad, water quads included),
 average job and upload times and the worker count. At exit the run summary adds triangles per

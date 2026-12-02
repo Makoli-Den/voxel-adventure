@@ -77,8 +77,9 @@ pub struct EffectStages {
     pub additive_fragment: Option<ShaderSource>,
     /// How many quads the additive stage draws, 6 vertices each: 1 to 4,096.
     pub additive_instances: u32,
-    /// A post pass: a fragment shader over the whole screen reading the previous result.
-    pub post: Option<ShaderSource>,
+    /// The effect's post passes in the order they run: each a fragment shader over the whole
+    /// screen reading the previous result. All effects together have at most eight.
+    pub post: Vec<ShaderSource>,
 }
 
 /// A device fact an effect may require.

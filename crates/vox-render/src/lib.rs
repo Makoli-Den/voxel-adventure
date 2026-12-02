@@ -31,6 +31,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 pub use depth_mode::{D24_MAX_HORIZON, DepthMode};
 pub use error::RenderError;
 pub use overlay::OverlayRect;
+pub use pack_plan::check_shader_pack;
 pub use shader::{ShaderSource, ShaderSources};
 pub use shader_pack::{
     Effect, EffectStages, Need, SHADER_API_VERSION, SHADOW_DISTANCE_RANGE, SHADOW_RESOLUTION_RANGE,

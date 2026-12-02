@@ -4,7 +4,7 @@
 // the pixel and its face normal are rebuilt from the depth; SSAO_SAMPLES points in the half
 // sphere above the face are projected back to the screen and count as occluded where the
 // terrain there lies in front of them. The picture is darkened by the result, and the result
-// goes into alpha for the effect `ssao_blur`, which smooths it.
+// goes into alpha for the effect's second post pass, `ssao_blur.frag`, which smooths it.
 //
 // The sample pattern turns with a 4 x 4 pixel pattern, so a 4 x 4 blur averages all 16 turns and
 // the noise vanishes; without the blur it shows as a fine grain.

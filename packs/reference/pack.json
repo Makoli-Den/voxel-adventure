@@ -7,9 +7,7 @@
     { "id": "shadows", "default": true,
       "stages": { "shadow": "reference:shaders/shadow.vert" } },
     { "id": "ssao", "default": true, "needs": ["scene_depth"],
-      "stages": { "post": "reference:shaders/ssao.frag" } },
-    { "id": "ssao_blur", "default": true,
-      "stages": { "post": "reference:shaders/ssao_blur.frag" } },
+      "stages": { "post": ["reference:shaders/ssao.frag", "reference:shaders/ssao_blur.frag"] } },
     { "id": "beams", "default": true, "additive_instances": 3200,
       "stages": { "additive_vertex": "reference:shaders/beams.vert",
                   "additive_fragment": "reference:shaders/beams.frag" } }

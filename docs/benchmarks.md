@@ -1215,9 +1215,10 @@ The cost of each effect of `packs/reference/` (see [shader packs](shader-packs.m
 added in the order of decision 0021, point 8. Release build, RTX 4070 SUPER, `vox-game
 --background --route --view-radius 8 --horizon 2048` with `--pack packs/reference`, hidden
 console, `day_minutes=0` (noon all the way), no other build meanwhile, three rounds alternating
-the configurations. The window is the size the game opens it (800 x 600 client): a resize makes
-the game fail with "Initialization of an object has failed" on this machine (also with a build
-from before 6b), so 1920 x 1080 could not be measured; fragment work grows with the pixels, 4.3
+the configurations. The window is the size the game opens it (800 x 600 client): the resize in the
+measuring script stretched the window to about 40,000 pixels high, past the GPU's 32,768 limit,
+and the game then failed with "Initialization of an object has failed" (since fixed: it waits
+until the window fits), so 1920 x 1080 was not measured; fragment work grows with the pixels, 4.3
 times at 1920 x 1080. Mean over flying route seconds 5 to 24. "Pack passes" is the GPU frame
 minus the chunk, water and overlay parts of the `Route` line: the shadow, sky, additive and post
 passes plus their timestamps.

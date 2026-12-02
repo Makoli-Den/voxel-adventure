@@ -171,6 +171,20 @@ pub(crate) fn plan(
     (planner.plan, skipped)
 }
 
+/// Compiles, checks and links every stage of `pack` as [`crate::Renderer::set_shader_pack`]
+/// does, without a GPU and as if the device allowed every stage and need; `built_in` gives the
+/// stages no effect replaces. Returns the effects that would be skipped, each with the reason;
+/// empty means every effect runs on a device that has what it needs. For tests and tools that
+/// check a pack before it ships.
+pub fn check_shader_pack(pack: &ShaderPack, built_in: &ShaderSources) -> Vec<SkippedEffect> {
+    let everything = Capabilities {
+        scene_depth: true,
+        post: true,
+        blending: true,
+    };
+    plan(pack, built_in, everything).1
+}
+
 /// The state of [`plan`] between effects.
 struct Planner<'a> {
     pack: &'a ShaderPack,
@@ -328,29 +342,39 @@ impl<'a> Planner<'a> {
         Ok(Some((shaders, instances)))
     }
 
-    /// The effect's post pass, compiled, if it has one.
-    fn post(&self, effect: &Effect) -> Result<Option<PostPass>, String> {
-        let Some(fragment) = &effect.stages.post else {
-            return Ok(None);
-        };
+    /// The effect's post passes, compiled, in order (none if it has none).
+    fn post(&self, effect: &Effect) -> Result<Vec<PostPass>, String> {
+        let fragments = &effect.stages.post;
+        if fragments.is_empty() {
+            return Ok(Vec::new());
+        }
         if !self.capabilities.post {
             return Err(String::from("the window's image format cannot be sampled"));
         }
-        if self.plan.post.len() == MAX_POST_PASSES {
-            return Err(format!("there are already {MAX_POST_PASSES} post passes"));
+        if self.plan.post.len() + fragments.len() > MAX_POST_PASSES {
+            return Err(format!(
+                "its {} post passes would make more than {MAX_POST_PASSES} post passes in all",
+                fragments.len()
+            ));
         }
+        // The need is the effect's, so every pass of the effect may read the depth.
         let reads_depth = effect.needs.contains(&Need::SceneDepth);
         let interface = if reads_depth { &POST_WITH_DEPTH } else { &POST };
-        let shaders = compile(
-            self.fullscreen,
-            Some(fragment),
-            interface,
-            &self.pack.defines,
-        )?;
-        Ok(Some(PostPass {
-            shaders,
-            reads_depth,
-        }))
+        fragments
+            .iter()
+            .map(|fragment| {
+                let shaders = compile(
+                    self.fullscreen,
+                    Some(fragment),
+                    interface,
+                    &self.pack.defines,
+                )?;
+                Ok(PostPass {
+                    shaders,
+                    reads_depth,
+                })
+            })
+            .collect()
     }
 }
 
@@ -420,7 +444,7 @@ pub(crate) mod tests {
             ..effect(
                 "depth_tint",
                 EffectStages {
-                    post: Some(test_shader("depth_tint.frag")),
+                    post: vec![test_shader("depth_tint.frag")],
                     ..EffectStages::default()
                 },
             )
@@ -457,7 +481,7 @@ pub(crate) mod tests {
                 effect(
                     "grayscale",
                     EffectStages {
-                        post: Some(test_shader("grayscale.frag")),
+                        post: vec![test_shader("grayscale.frag")],
                         ..EffectStages::default()
                     },
                 ),
@@ -473,6 +497,16 @@ pub(crate) mod tests {
         post: true,
         blending: true,
     };
+
+    #[test]
+    fn the_public_check_reports_what_the_plan_skips() {
+        assert_eq!(check_shader_pack(&test_pack(), &built_in()), []);
+        let mut pack = test_pack();
+        pack.effects[1].stages.sky.as_mut().unwrap().text = String::from("broken");
+        let skipped = check_shader_pack(&pack, &built_in());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].effect, "sky");
+    }
 
     #[test]
     fn the_test_pack_fills_every_stage() {
@@ -571,6 +605,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_effect_runs_all_its_post_passes_in_order_or_none() {
+        let mut pack = test_pack();
+        let grayscale = test_shader("grayscale.frag");
+        pack.effects[3].stages.post.push(grayscale.clone());
+        let (two_passes, skipped) = plan(&pack, &built_in(), EVERYTHING);
+        assert_eq!(skipped, []);
+        // Both passes of `depth_tint` may read the depth, then `grayscale`.
+        let reads_depth: Vec<bool> = two_passes
+            .post
+            .iter()
+            .map(|pass| pass.reads_depth)
+            .collect();
+        assert_eq!(reads_depth, [true, true, false]);
+
+        // Seven more on the last effect: ten in all, so that whole effect is refused.
+        let last = pack.effects.last_mut().unwrap();
+        last.stages.post.extend(std::iter::repeat_n(grayscale, 7));
+        let (plan, skipped) = plan(&pack, &built_in(), EVERYTHING);
+        assert_eq!(plan.post.len(), 2);
+        assert_eq!(skipped[0].effect, "grayscale");
+        assert!(
+            skipped[0].reason.contains("8 post passes"),
+            "{}",
+            skipped[0]
+        );
+    }
+
+    #[test]
     fn shadow_settings_out_of_range_skip_the_shadow_effect() {
         for (resolution, distance) in [
             (1_000, 128.0),
@@ -606,80 +668,8 @@ pub(crate) mod tests {
         read(REFERENCE_PACK, file_name, "reference")
     }
 
-    /// The reference pack with every effect on and the default options, as its `pack.json`
-    /// lists them (vox-game's `packs` tests read the manifest itself).
-    fn reference_pack() -> ShaderPack {
-        ShaderPack {
-            id: String::from("reference"),
-            effects: vec![
-                effect(
-                    "sky",
-                    EffectStages {
-                        sky: Some(reference_shader("sky.frag")),
-                        chunk_fragment: Some(reference_shader("chunk_lit.frag")),
-                        water_fragment: Some(reference_shader("water_lit.frag")),
-                        ..EffectStages::default()
-                    },
-                ),
-                effect(
-                    "shadows",
-                    EffectStages {
-                        shadow_vertex: Some(reference_shader("shadow.vert")),
-                        ..EffectStages::default()
-                    },
-                ),
-                Effect {
-                    needs: vec![Need::SceneDepth],
-                    ..effect(
-                        "ssao",
-                        EffectStages {
-                            post: Some(reference_shader("ssao.frag")),
-                            ..EffectStages::default()
-                        },
-                    )
-                },
-                effect(
-                    "ssao_blur",
-                    EffectStages {
-                        post: Some(reference_shader("ssao_blur.frag")),
-                        ..EffectStages::default()
-                    },
-                ),
-                effect(
-                    "beams",
-                    EffectStages {
-                        additive_vertex: Some(reference_shader("beams.vert")),
-                        additive_fragment: Some(reference_shader("beams.frag")),
-                        additive_instances: 3_200,
-                        ..EffectStages::default()
-                    },
-                ),
-            ],
-            defines: [
-                ("SHADOW_RESOLUTION", "2048"),
-                ("SHADOW_DISTANCE", "128"),
-                ("SSAO_SAMPLES", "8"),
-            ]
-            .map(|(name, value)| (String::from(name), String::from(value)))
-            .to_vec(),
-            shadow_resolution: 2_048,
-            shadow_distance: 128.0,
-        }
-    }
-
-    #[test]
-    fn the_reference_pack_passes_the_check() {
-        let (plan, skipped) = plan(&reference_pack(), &built_in(), EVERYTHING);
-        assert_eq!(skipped, []);
-        assert!(plan.chunk.is_some() && plan.water.is_some() && plan.sky.is_some());
-        assert!(plan.shadow.is_some());
-        let reads_depth: Vec<bool> = plan.post.iter().map(|pass| pass.reads_depth).collect();
-        assert_eq!(reads_depth, [true, false]);
-        assert_eq!(
-            plan.additive.as_ref().map(|(_, instances)| *instances),
-            Some(3_200)
-        );
-    }
+    // The reference pack itself is checked from its `pack.json` by vox-game's `packs` tests
+    // (`check_shader_pack`), so its effects are not repeated here.
 
     /// The text between the `BEGIN <block>` and `END <block>` lines of a reference shader.
     fn shared_block(file_name: &str, block: &str) -> String {

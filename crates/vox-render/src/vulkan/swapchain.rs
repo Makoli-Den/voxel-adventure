@@ -75,8 +75,10 @@ impl Swapchain {
     /// pass on each image.
     ///
     /// Returns `None` when the surface currently has no area (for example a minimized
-    /// window on Windows), because Vulkan forbids zero-sized swapchains. The caller
-    /// should try again later.
+    /// window on Windows), because Vulkan forbids zero-sized swapchains, or when it is larger
+    /// than the GPU can draw into (a window stretched past [`Gpu::max_screen_extent`], where
+    /// the driver fails the swapchain with "initialization failed"). The caller should try
+    /// again later.
     ///
     /// Pass the previous swapchain as `old` when recreating after a resize,
     /// so the driver can reuse its resources. `depth_sampled` makes the depth image sampleable
@@ -97,7 +99,7 @@ impl Swapchain {
                 .get_physical_device_surface_capabilities(gpu.physical(), surface.handle())?
         };
         let extent = choose_extent(&capabilities, size);
-        if extent.width == 0 || extent.height == 0 {
+        if !is_drawable(extent, gpu.max_screen_extent()) {
             return Ok(None);
         }
         check_capabilities(&capabilities)?;
@@ -344,6 +346,15 @@ fn choose_extent(capabilities: &vk::SurfaceCapabilitiesKHR, size: (u32, u32)) ->
     }
 }
 
+/// Whether a swapchain of `extent` can be made and drawn into: not empty and within `max`.
+///
+/// The extent must match the window on Windows (the surface allows no other), so a window
+/// larger than the GPU's limits cannot be drawn at all until it shrinks.
+fn is_drawable(extent: vk::Extent2D, max: vk::Extent2D) -> bool {
+    let empty = extent.width == 0 || extent.height == 0;
+    !empty && extent.width <= max.width && extent.height <= max.height
+}
+
 /// Prefers MAILBOX, and falls back to FIFO, the one mode every driver must support.
 ///
 /// Why not FIFO: on one Windows test machine the game hung for good inside the present
@@ -501,6 +512,43 @@ mod tests {
         };
         let extent = choose_extent(&capabilities, (800, 600));
         assert_eq!((extent.width, extent.height), (0, 0));
+    }
+
+    #[test]
+    fn extent_within_the_limits_is_drawable() {
+        let max = vk::Extent2D {
+            width: 4096,
+            height: 4096,
+        };
+        let full = vk::Extent2D {
+            width: 4096,
+            height: 4096,
+        };
+        assert!(is_drawable(full, max));
+    }
+
+    #[test]
+    fn empty_or_oversized_extent_is_not_drawable() {
+        let max = vk::Extent2D {
+            width: 32768,
+            height: 32768,
+        };
+        let minimized = vk::Extent2D {
+            width: 0,
+            height: 0,
+        };
+        let no_height = vk::Extent2D {
+            width: 800,
+            height: 0,
+        };
+        // Seen on Windows: a window stretched to 1932 x 39961 pixels.
+        let too_tall = vk::Extent2D {
+            width: 1932,
+            height: 39961,
+        };
+        assert!(!is_drawable(minimized, max));
+        assert!(!is_drawable(no_height, max));
+        assert!(!is_drawable(too_tall, max));
     }
 
     #[test]
