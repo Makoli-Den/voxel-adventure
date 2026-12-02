@@ -5,9 +5,14 @@
                   "chunk_fragment": "reference:shaders/chunk_lit.frag",
                   "water_fragment": "reference:shaders/water_lit.frag" } },
     { "id": "shadows", "default": true,
-      "stages": { "shadow": "reference:shaders/shadow.vert" } }
+      "stages": { "shadow": "reference:shaders/shadow.vert" } },
+    { "id": "ssao", "default": true, "needs": ["scene_depth"],
+      "stages": { "post": "reference:shaders/ssao.frag" } },
+    { "id": "ssao_blur", "default": true,
+      "stages": { "post": "reference:shaders/ssao_blur.frag" } }
   ],
   "options": {
     "shadow_resolution": { "values": [1024, 2048, 4096], "default": 2048 },
-    "shadow_distance": { "values": [64, 128, 256], "default": 128 }
+    "shadow_distance": { "values": [64, 128, 256], "default": 128 },
+    "ssao_samples": { "values": [4, 8, 16], "default": 8 }
   } }

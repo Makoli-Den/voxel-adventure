@@ -628,10 +628,31 @@ pub(crate) mod tests {
                         ..EffectStages::default()
                     },
                 ),
+                Effect {
+                    needs: vec![Need::SceneDepth],
+                    ..effect(
+                        "ssao",
+                        EffectStages {
+                            post: Some(reference_shader("ssao.frag")),
+                            ..EffectStages::default()
+                        },
+                    )
+                },
+                effect(
+                    "ssao_blur",
+                    EffectStages {
+                        post: Some(reference_shader("ssao_blur.frag")),
+                        ..EffectStages::default()
+                    },
+                ),
             ],
-            defines: [("SHADOW_RESOLUTION", "2048"), ("SHADOW_DISTANCE", "128")]
-                .map(|(name, value)| (String::from(name), String::from(value)))
-                .to_vec(),
+            defines: [
+                ("SHADOW_RESOLUTION", "2048"),
+                ("SHADOW_DISTANCE", "128"),
+                ("SSAO_SAMPLES", "8"),
+            ]
+            .map(|(name, value)| (String::from(name), String::from(value)))
+            .to_vec(),
             shadow_resolution: 2_048,
             shadow_distance: 128.0,
         }
@@ -643,6 +664,8 @@ pub(crate) mod tests {
         assert_eq!(skipped, []);
         assert!(plan.chunk.is_some() && plan.water.is_some() && plan.sky.is_some());
         assert!(plan.shadow.is_some());
+        let reads_depth: Vec<bool> = plan.post.iter().map(|pass| pass.reads_depth).collect();
+        assert_eq!(reads_depth, [true, false]);
     }
 
     /// The text between the `BEGIN <block>` and `END <block>` lines of a reference shader.

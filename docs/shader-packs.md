@@ -223,11 +223,14 @@ runs it for one session. Each effect can be switched off on its own.
 |---|---|---|---|
 | `sky` | `sky`, `chunk_fragment`, `water_fragment` | a sky from the horizon to the zenith that follows the time of day (blue by day, warm towards the sun and violet away from it at sunrise and sunset, dark at night), a glow around the sun and its disc. Terrain and water get cool sky light, brighter on top (the built-in face shade), plus warm sunlight by the angle to the sun; light is summed on squared colours, roughly linear. They fade with the engine's haze into the sky's horizon colour, so far land meets the sky; under water the engine's fog colour stays. Water shows a glint of the sun | see [benchmarks](benchmarks.md#reference-shader-pack-2026-12-02-step-6d-of-decision-0021) |
 | `shadows` | `shadow` | the sun's shadow map of the near chunks. The lookups (four filtered `shadow_compare` taps, a soft edge of about a fifth of a block) sit in the `sky` effect's terrain and water shaders, since two effects cannot both replace `chunk_fragment`: without `shadows` they read the engine's "all lit" map, so `shadows` needs `sky` to show and `sky` runs alone | same |
+| `ssao` | `post`, needs `scene_depth` | ambient occlusion from the depth alone: the point and its face normal (snapped to the block axes) are rebuilt from the depth, `ssao_samples` points in the half sphere of 1 block above the face are compared with the depth there. Darkens corners and the floor along walls, fades out from 64 to 96 blocks. The pattern turns with a 4 x 4 pixel pattern; the factor is applied and also stored in alpha | same |
+| `ssao_blur` | `post` | takes the grainy factor back out and applies its average over 4 x 4 pixels (four linear taps), which holds each turn of the pattern once, so the grain cancels. A separate effect because an effect has one post pass; without `ssao` the alpha is 1 and the picture passes through | same |
 
 | Option | Values | Default | Meaning |
 |---|---|---|---|
 | `shadow_resolution` | 1024, 2048, 4096 | 2048 | the shadow map side in texels |
 | `shadow_distance` | 64, 128, 256 | 128 | the width of the shadowed area in blocks, centred on the camera; shadows fade out from 80 percent of the way to its edge |
+| `ssao_samples` | 4, 8, 16 | 8 | the points each pixel of `ssao` tests |
 
 How it is built:
 - The sky, terrain and water shaders share their sky code: the block between `BEGIN SKY COMMON`

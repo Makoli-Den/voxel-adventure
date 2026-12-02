@@ -1245,3 +1245,19 @@ at 4096 about 0.14 ms. Budget 1.5 ms at 2048. Quiet shots (`day_minutes=1`, star
 shadow edges without acne on the sand terraces, short tree shadows in the afternoon, long
 shadows across the beach at sunset; mountains beyond the 64 blocks of the map's half width cast
 none.
+
+`ssao` and `ssao_blur` (the two post passes; `pack.option.ssao_samples` switches the count):
+
+| Configuration | GPU frame | Chunk pass | Pack passes | Worst flying frame | FPS |
+|---|---|---|---|---|---|
+| `sky`, `shadows` | 0.145, 0.143, 0.144 ms | 0.083, 0.083, 0.083 ms | 0.056, 0.057, 0.058 ms | 8.2, 7.9, 3.2 ms | 3669-3737 |
+| + `ssao` 8, `ssao_blur` | 0.197, 0.197, 0.198 ms | 0.086, 0.085, 0.084 ms | 0.102, 0.101, 0.103 ms | 8.0, 8.0, 8.1 ms | 3223-3247 |
+| + `ssao` 16, `ssao_blur` | 0.216, 0.214, 0.214 ms | 0.089, 0.087, 0.088 ms | 0.115, 0.114, 0.115 ms | 8.1, 8.2, 8.3 ms | 3072-3109 |
+
+The two passes cost about 0.053 ms with 8 samples and 0.071 ms with 16, of which about 0.002
+is the main pass writing the scene image instead of the window. All of it is per pixel: about
+0.23 and 0.31 ms at 1920 x 1080 by the pixel ratio. Budget 1.5 ms. The fixed part (two full
+screen passes) outweighs the samples at this size. Quiet shots: soft darkening at the foot of
+every terrace step and under the trees, no grain after the blur; a darker line on the lower
+floor behind steps that face away (the hidden wall's corner, which baked voxel occlusion would
+darken too).
