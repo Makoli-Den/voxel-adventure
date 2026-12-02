@@ -3,13 +3,17 @@
 //!
 //! The built-in pack is the `assets/` folder at the bottom (the engine's own resources, the
 //! shaders); the `assets/` of every mod goes above it in load order (decision 0014) and every
-//! `--pack` above those in command-line order (decision 0013). A shader pack is just a pack
-//! with `core/shaders/...`.
+//! `--pack` above those in command-line order (decision 0013). A folder with a `pack.json` is
+//! a shader pack (decision 0021) instead: it is never stacked, so it cannot replace
+//! `core:shaders/*`, and its files are read from its own folder in its own namespace.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use vox_render::{ShaderSource, ShaderSources};
 use vox_resources::{DirPack, PackStack, ResourceError, ResourceId};
+
+use crate::shader_pack::{MANIFEST_FILE, MAX_MANIFEST_BYTES, PackManifest};
 
 /// The root of the source tree, relative to this crate's directory. Temporary, like the shader
 /// folder before it (decision 0003): the path is baked in at build time, so a copied executable
@@ -23,6 +27,9 @@ const BUILT_IN_PACK: &str = "assets";
 /// The built-in mods folder, the `mods/` folder inside [`WORKSPACE_ROOT`], which holds the base
 /// game.
 const BUILT_IN_MODS: &str = "mods";
+
+/// The installed shader packs, the `packs/` folder inside [`WORKSPACE_ROOT`], next to `mods/`.
+const BUILT_IN_SHADER_PACKS: &str = "packs";
 
 /// Resource id of the terrain vertex shader ([`ShaderSources::chunk_vertex`]).
 const CHUNK_VERTEX_SHADER: &str = "core:shaders/chunk.vert";
@@ -43,6 +50,125 @@ pub fn built_in_pack() -> DirPack {
 /// The built-in mods folder from the source tree, used when no `--mods` is given.
 pub fn built_in_mods_dir() -> PathBuf {
     workspace_path(BUILT_IN_MODS)
+}
+
+/// The folder of the installed shader packs, one folder each.
+pub fn built_in_shader_packs_dir() -> PathBuf {
+    workspace_path(BUILT_IN_SHADER_PACKS)
+}
+
+/// A shader pack found on disk: its folder and its validated manifest.
+#[derive(Clone, Debug)]
+pub struct InstalledPack {
+    /// The pack's folder; its files are `<root>/<id>/...`.
+    pub root: PathBuf,
+    /// The pack's `pack.json`.
+    pub manifest: PackManifest,
+}
+
+/// Whether `root` is a shader pack: a folder with a `pack.json`.
+pub fn is_shader_pack(root: &Path) -> bool {
+    root.join(MANIFEST_FILE).is_file()
+}
+
+/// Reads the shader pack in `root`.
+///
+/// # Errors
+/// The reason, naming the folder: the manifest cannot be read or is refused (a wrong `api`
+/// among them).
+pub fn read_shader_pack(root: &Path) -> Result<InstalledPack, String> {
+    let path = root.join(MANIFEST_FILE);
+    let refused = |why: String| format!("shader pack {} refused: {why}", describe_root(root));
+    let size = fs::metadata(&path)
+        .map_err(|e| refused(e.to_string()))?
+        .len();
+    if size > MAX_MANIFEST_BYTES as u64 {
+        return Err(refused(format!(
+            "{MANIFEST_FILE} is larger than {MAX_MANIFEST_BYTES} bytes"
+        )));
+    }
+    let bytes = fs::read(&path).map_err(|e| refused(e.to_string()))?;
+    let manifest = PackManifest::parse(&bytes).map_err(|e| refused(e.to_string()))?;
+    Ok(InstalledPack {
+        root: root.to_owned(),
+        manifest,
+    })
+}
+
+/// The shader packs in the folders inside `dir`, sorted by folder name, and a message for each
+/// one that was refused. A missing `dir` holds no packs. A second pack with an id already found
+/// is refused.
+pub fn discover_shader_packs(dir: &Path) -> (Vec<InstalledPack>, Vec<String>) {
+    let mut roots: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| is_shader_pack(path))
+                .collect()
+        })
+        .unwrap_or_default();
+    roots.sort();
+    let mut packs = Vec::new();
+    let mut problems = Vec::new();
+    for root in roots {
+        add_shader_pack(&mut packs, &mut problems, &root);
+    }
+    (packs, problems)
+}
+
+/// Reads the shader pack in `root` and adds it to `packs`, or a message to `problems`. A later
+/// pack with the id of an earlier one replaces it, so a `--pack` wins over an installed copy.
+pub fn add_shader_pack(packs: &mut Vec<InstalledPack>, problems: &mut Vec<String>, root: &Path) {
+    match read_shader_pack(root) {
+        Ok(pack) => {
+            packs.retain(|known| known.manifest.id != pack.manifest.id);
+            packs.push(pack);
+        }
+        Err(problem) => problems.push(problem),
+    }
+}
+
+/// The shader packs the player can choose from.
+#[derive(Clone, Debug, Default)]
+pub struct ShaderPacks {
+    /// The installed packs, then the `--pack` ones (which replace an installed pack of the same
+    /// id).
+    pub available: Vec<InstalledPack>,
+    /// A message for every pack that was refused.
+    pub problems: Vec<String>,
+    /// The id of the last `--pack` shader pack: it runs this session, whatever the settings say.
+    pub from_command_line: Option<String>,
+}
+
+/// The installed shader packs in `installed_dir`, and those among the `--pack` folders `given`.
+pub fn shader_packs(installed_dir: &Path, given: &[PathBuf]) -> ShaderPacks {
+    let (mut available, mut problems) = discover_shader_packs(installed_dir);
+    let mut from_command_line = None;
+    for root in given.iter().filter(|root| is_shader_pack(root)) {
+        let before = problems.len();
+        add_shader_pack(&mut available, &mut problems, root);
+        if problems.len() == before {
+            from_command_line = available.last().map(|pack| pack.manifest.id.clone());
+        }
+    }
+    ShaderPacks {
+        available,
+        problems,
+        from_command_line,
+    }
+}
+
+/// Reads the shader `id` from the shader pack in `root`, as text.
+///
+/// # Errors
+/// Why it cannot: not in the pack, unreadable, or not UTF-8.
+pub fn read_pack_shader(root: &Path, id: &ResourceId) -> Result<String, String> {
+    match DirPack::new(root).read(id) {
+        Ok(Some(bytes)) => String::from_utf8(bytes).map_err(|_| "it is not UTF-8".to_owned()),
+        Ok(None) => Err("no such file in the pack".to_owned()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// `relative` inside the source tree.
@@ -240,6 +366,84 @@ mod tests {
         let (stack, missing) = pack_stack(built_in_pack(), &[nowhere], &[]);
         assert!(missing.is_empty());
         assert_eq!(stack.len(), 2);
+    }
+
+    /// A minimal shader pack manifest with the id `id` and one sky effect.
+    fn shader_manifest(id: &str, api: &str) -> String {
+        format!(
+            r#"{{ "format": 1, "id": "{id}", "version": "0.1.0", "api": "{api}",
+                 "effects": [ {{ "id": "sky", "default": true,
+                                 "stages": {{ "sky": "{id}:shaders/sky.frag" }} }} ] }}"#
+        )
+    }
+
+    #[test]
+    fn shader_packs_are_found_and_a_wrong_api_is_refused() {
+        let dir = TempPack::new("shader-packs");
+        dir.write("good/pack.json", shader_manifest("good", "1.0"));
+        dir.write("good/good/shaders/sky.frag", "void main() {}");
+        dir.write("future/pack.json", shader_manifest("future", "2.0"));
+        dir.write("plain/core/shaders/chunk.frag", "not a shader pack");
+        let (packs, problems) = discover_shader_packs(&dir.0);
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].manifest.id, "good");
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].contains("future") && problems[0].contains("2.0"),
+            "{problems:?}"
+        );
+        let sky = ResourceId::parse("good:shaders/sky.frag").unwrap();
+        assert_eq!(
+            read_pack_shader(&packs[0].root, &sky).unwrap(),
+            "void main() {}"
+        );
+        let missing = ResourceId::parse("good:shaders/none.frag").unwrap();
+        assert!(read_pack_shader(&packs[0].root, &missing).is_err());
+        assert!(!is_shader_pack(&dir.0.join("plain")));
+    }
+
+    #[test]
+    fn a_later_pack_with_the_same_id_replaces_the_earlier_one() {
+        let first = TempPack::new("shader-first");
+        first.write("pack.json", shader_manifest("same", "1.0"));
+        let second = TempPack::new("shader-second");
+        second.write("pack.json", shader_manifest("same", "1.0"));
+        let (mut packs, mut problems) = (Vec::new(), Vec::new());
+        add_shader_pack(&mut packs, &mut problems, &first.0);
+        add_shader_pack(&mut packs, &mut problems, &second.0);
+        assert!(problems.is_empty());
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].root, second.0);
+    }
+
+    #[test]
+    fn a_command_line_shader_pack_is_chosen_and_a_refused_one_is_not() {
+        let installed = TempPack::new("shader-installed");
+        installed.write("one/pack.json", shader_manifest("one", "1.0"));
+        let given = TempPack::new("shader-given");
+        given.write("two/pack.json", shader_manifest("two", "1.0"));
+        given.write("bad/pack.json", shader_manifest("bad", "9.0"));
+        let roots = [
+            given.0.join("two"),
+            given.0.join("bad"),
+            given.0.join("resource-pack"),
+        ];
+        let packs = shader_packs(&installed.0, &roots);
+        let ids: Vec<_> = packs
+            .available
+            .iter()
+            .map(|p| p.manifest.id.as_str())
+            .collect();
+        assert_eq!(ids, ["one", "two"]);
+        assert_eq!(packs.from_command_line.as_deref(), Some("two"));
+        assert_eq!(packs.problems.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_shader_packs_folder_holds_no_packs() {
+        let (packs, problems) =
+            discover_shader_packs(&std::env::temp_dir().join("vox-game-no-shader-packs"));
+        assert!(packs.is_empty() && problems.is_empty());
     }
 
     #[test]

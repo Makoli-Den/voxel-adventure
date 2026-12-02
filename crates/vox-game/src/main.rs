@@ -13,6 +13,7 @@ mod camera;
 mod cli;
 mod content;
 mod controls;
+mod day_cycle;
 mod editing;
 mod hud;
 mod input_mode;
@@ -24,15 +25,17 @@ mod physics;
 mod route;
 mod selection;
 mod settings;
+mod shader_pack;
 mod startup;
 mod streaming;
 mod view_distance;
 
+use std::collections::HashSet;
 use std::env;
 use std::error::Error;
 use std::fmt::Display;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,8 +44,8 @@ use glam::Vec3;
 use vox_content::BlockTextures;
 use vox_mods::{DiscoveredMod, ModHost, ModStatus};
 use vox_render::{
-    CameraView, DepthMode, Fog, RenderError, RenderStats, Renderer, ShaderSources, TextureLayers,
-    create_renderer,
+    CameraView, DepthMode, Fog, RenderError, RenderStats, Renderer, ShaderSources, SkippedEffect,
+    TextureLayers, create_renderer,
 };
 use vox_world::{BlockId, BlockRegistry, ChunkMesh, ChunkQuad, TilePos, World, raycast_with};
 use winit::application::ApplicationHandler;
@@ -57,14 +60,17 @@ use camera::{Camera, Movement};
 use cli::{Command, Options};
 use content::Content;
 use controls::Controls;
+use day_cycle::DayClock;
 use editing::{Edit, EditAction, EditedChunks, REACH};
 use input_mode::{InputMode, MenuButton, Outcome, Page, SettingsRow};
 use metrics::FrameHistory;
 use pacing::MAX_FRAME_TIME;
+use packs::{InstalledPack, ShaderPacks};
 use physics::{Body, Space, WalkInput};
 use route::Route;
 use selection::Selection;
 use settings::{Settings, Slider};
+use shader_pack::PackSettings;
 use streaming::{ChunkStreamer, ColumnSpans, StreamStats, Terrain, area, remesh};
 
 /// The window title.
@@ -259,6 +265,23 @@ struct App {
     settings_dirty: bool,
     /// The slider the left button holds while it is down on the settings page.
     dragging: Option<SettingsRow>,
+    /// The shader pack choices the game runs with: the file's, with a `--pack` shader pack as
+    /// the chosen pack for the session; the shader pack page changes them.
+    pack_settings: PackSettings,
+    /// The shader pack choices the file holds: the file's, with only what the player changed
+    /// on the page replaced, so a `--pack` shader pack is never saved.
+    stored_pack: PackSettings,
+    /// The shader packs the player can choose and the ones that were refused.
+    shader_packs: ShaderPacks,
+    /// The effects of the active pack that do not run, with the reason (the page marks them).
+    skipped_effects: Vec<SkippedEffect>,
+    /// The warnings the shader pack page shows: refused packs, a pack that cannot run, the
+    /// skipped effects.
+    pack_notes: Vec<String>,
+    /// Every warning already printed, so applying the pack again does not repeat one.
+    printed_notes: HashSet<String>,
+    /// The time of day; the renderer gets the sun from it every frame.
+    day: DayClock,
     /// The GLSL of every pipeline, read from the packs before the window opens.
     shaders: ShaderSources,
     /// The block textures, read from the packs before the window opens and handed to the
@@ -354,7 +377,13 @@ struct App {
 }
 
 impl App {
-    fn new(options: Options, shaders: ShaderSources, content: Content, mods: ModHost) -> Self {
+    fn new(
+        options: Options,
+        shaders: ShaderSources,
+        content: Content,
+        mods: ModHost,
+        shader_packs: ShaderPacks,
+    ) -> Self {
         let input_mode = InputMode::new(input_mode::starts_awaiting(&options));
         // Without tiles until `start` knows what the renderer's depth buffer allows.
         let route = options.route.then(|| {
@@ -367,13 +396,25 @@ impl App {
         let settings_path = settings::file_path();
         let stored = Settings::load(&settings_path);
         let settings = stored.with_overrides(&options);
+        let stored_pack = load_pack_settings(&settings_path);
+        let mut pack_settings = stored_pack.clone();
+        if let Some(id) = &shader_packs.from_command_line {
+            pack_settings.shader_pack = Some(id.clone());
+        }
         let fog = view_distance::fog(settings.view_radius, 0);
         Self {
+            day: DayClock::new(settings.day_minutes),
             settings,
             stored,
             settings_path,
             settings_dirty: false,
             dragging: None,
+            pack_settings,
+            stored_pack,
+            shader_packs,
+            skipped_effects: Vec::new(),
+            pack_notes: Vec::new(),
+            printed_notes: HashSet::new(),
             terrain: Arc::new(Terrain::new(
                 WORLD_SEED,
                 content.terrain,
@@ -476,6 +517,14 @@ impl App {
         ));
         self.window = Some(window);
         self.renderer = Some(renderer);
+        self.apply_shader_pack()?;
+        println!(
+            "Shader pack: {}",
+            self.pack_settings
+                .shader_pack
+                .as_deref()
+                .unwrap_or(shader_pack::NO_PACK)
+        );
         self.apply_cursor();
         self.update_frame_interval();
         self.refresh_hud()?;
@@ -500,6 +549,7 @@ impl App {
     /// Moves the camera for the time since the last frame and hands it to the renderer.
     fn update_camera(&mut self, since_last_frame: Duration) {
         let dt = since_last_frame.as_secs_f32().min(MAX_FRAME_TIME);
+        self.day.advance(dt);
         // The autopilots always fly, whatever mode the player toggled.
         if let Some(route) = self.route.as_mut() {
             self.camera = route.camera();
@@ -552,6 +602,7 @@ impl App {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_camera(&view);
             renderer.set_fog(fog);
+            renderer.set_sun(self.day.sun());
         }
     }
 
@@ -781,6 +832,9 @@ impl App {
             .as_mut()
             .map(|renderer| renderer.render_frame());
         if let Some(Err(error)) = result {
+            if matches!(error, RenderError::DeviceLost) {
+                self.forget_pack_after_device_loss();
+            }
             self.fail(event_loop, error);
             return;
         }
@@ -823,6 +877,7 @@ impl App {
     /// Hands the renderer the current metrics panel, or removes it while it is hidden.
     fn refresh_hud(&mut self) -> Result<(), RenderError> {
         let settings_view = self.settings_view();
+        let pack_view = (self.input_mode.page() == Page::ShaderPack).then(|| self.pack_view());
         let Some(renderer) = self.renderer.as_mut() else {
             return Ok(());
         };
@@ -850,6 +905,9 @@ impl App {
                 rects.extend(match self.input_mode.page() {
                     Page::Main => hud::menu(size.width, size.height, self.input_mode.selected()),
                     Page::Settings => hud::settings_menu(size.width, size.height, &settings_view),
+                    Page::ShaderPack => pack_view
+                        .map(|view| hud::pack_menu(size.width, size.height, &view))
+                        .unwrap_or_default(),
                 });
             } else {
                 // The crosshair is always visible, also while the metrics panel is hidden.
@@ -888,6 +946,133 @@ impl App {
         )
     }
 
+    /// The row of the shader pack page under the mouse cursor, if that page is open and the
+    /// cursor is on one.
+    fn pack_row_under_cursor(&self) -> Option<usize> {
+        let window = self.window.as_ref()?;
+        if !self.input_mode.is_paused() || self.input_mode.page() != Page::ShaderPack {
+            return None;
+        }
+        let size = window.inner_size();
+        let rows = hud::pack_layout(size.width, size.height, &self.pack_view());
+        hud::pack_row_at(&rows, self.cursor.0, self.cursor.1)
+    }
+
+    /// What the shader pack page shows: a label per row of the active pack and the warnings.
+    fn pack_view(&self) -> hud::PackView {
+        let manifest = active_pack(&self.shader_packs.available, &self.pack_settings)
+            .map(|pack| &pack.manifest);
+        hud::PackView {
+            rows: shader_pack::rows(manifest)
+                .into_iter()
+                .map(|row| {
+                    shader_pack::row_label(
+                        row,
+                        manifest,
+                        &self.pack_settings,
+                        &self.skipped_effects,
+                    )
+                })
+                .collect(),
+            selected: self.input_mode.pack_row(),
+            notes: self.pack_notes.clone(),
+        }
+    }
+
+    /// Hands the renderer the chosen shader pack with the chosen effects and options, or the
+    /// built-in frame; collects what does not run for the page and prints each warning once.
+    /// Waits for the GPU, so it runs at startup and after a change on the page only.
+    ///
+    /// # Errors
+    /// [`RenderError::DeviceLost`] (the settings then say `shader_pack=none`, see
+    /// [`Self::forget_pack_after_device_loss`]). Any other renderer error only leaves the
+    /// built-in frame running, with a warning.
+    fn apply_shader_pack(&mut self) -> Result<(), RenderError> {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return Ok(());
+        };
+        let active = active_pack(&self.shader_packs.available, &self.pack_settings);
+        let mut notes = self.shader_packs.problems.clone();
+        if let (Some(id), None) = (&self.pack_settings.shader_pack, active) {
+            notes.push(format!(
+                "shader pack `{id}` is not installed; the built-in shaders run"
+            ));
+        }
+        let mut skipped = Vec::new();
+        let pack = active.map(|installed| {
+            let mut read =
+                |id: &vox_resources::ResourceId| packs::read_pack_shader(&installed.root, id);
+            let (pack, unread) =
+                shader_pack::build(&installed.manifest, &self.pack_settings, &mut read);
+            skipped.extend(unread);
+            pack
+        });
+        let rows = shader_pack::rows(active.map(|pack| &pack.manifest)).len();
+        match renderer.set_shader_pack(pack.as_ref()) {
+            Ok(refused) => skipped.extend(refused),
+            Err(RenderError::DeviceLost) => {
+                self.forget_pack_after_device_loss();
+                return Err(RenderError::DeviceLost);
+            }
+            Err(error) => notes.push(format!(
+                "the shader pack cannot run ({error}); the built-in shaders run"
+            )),
+        }
+        notes.extend(skipped.iter().map(ToString::to_string));
+        for note in &notes {
+            if self.printed_notes.insert(note.clone()) {
+                eprintln!("warning: {note}");
+            }
+        }
+        self.input_mode.set_pack_rows(rows);
+        self.skipped_effects = skipped;
+        self.pack_notes = notes;
+        Ok(())
+    }
+
+    /// After the GPU device was lost while a shader pack ran (a pack shader may hang the GPU,
+    /// decision 0021), writes `shader_pack=none` into the settings at once, so the next start
+    /// runs the built-in shaders.
+    fn forget_pack_after_device_loss(&mut self) {
+        if self.pack_settings.shader_pack.is_none() {
+            return;
+        }
+        eprintln!(
+            "error: the GPU device was lost while a shader pack ran; the settings now say {}, so the next start uses the built-in shaders",
+            PackSettings::default().to_text().trim()
+        );
+        self.stored_pack.shader_pack = None;
+        self.settings_dirty = true;
+        self.save_settings();
+    }
+
+    /// Moves the row `index` of the shader pack page by `steps` values and applies the result
+    /// at once: another pack, an effect switched, another option value. Only that row's
+    /// setting goes to the file.
+    fn step_pack_row(&mut self, event_loop: &ActiveEventLoop, index: usize, steps: i32) {
+        let manifest = active_pack(&self.shader_packs.available, &self.pack_settings)
+            .map(|pack| &pack.manifest);
+        let Some(&row) = shader_pack::rows(manifest).get(index) else {
+            return;
+        };
+        let ids: Vec<&str> = self
+            .shader_packs
+            .available
+            .iter()
+            .map(|pack| pack.manifest.id.as_str())
+            .collect();
+        if !shader_pack::step(row, steps, &ids, manifest, &mut self.pack_settings) {
+            return;
+        }
+        shader_pack::copy_row(row, manifest, &self.pack_settings, &mut self.stored_pack);
+        self.settings_dirty = true;
+        if let Err(error) = self.apply_shader_pack() {
+            self.fail(event_loop, error);
+            return;
+        }
+        self.refresh_after_toggle(event_loop);
+    }
+
     /// What the settings page shows: the values and where they sit on their sliders.
     fn settings_view(&self) -> hud::SettingsView {
         let depth = self.depth_mode.max_horizon();
@@ -923,7 +1108,7 @@ impl App {
                 let slider = Settings::radius_slider();
                 settings.with_radius(pick(slider, settings.view_radius))
             }
-            SettingsRow::Back => return,
+            SettingsRow::ShaderPacks | SettingsRow::Back => return,
         };
         if self.settings == settings {
             return;
@@ -980,7 +1165,7 @@ impl App {
             return;
         }
         self.settings_dirty = false;
-        if let Err(error) = self.stored.save(&self.settings_path) {
+        if let Err(error) = self.stored.save(&self.stored_pack, &self.settings_path) {
             eprintln!(
                 "warning: cannot save the settings to {}: {error}",
                 self.settings_path.display()
@@ -1091,20 +1276,37 @@ impl App {
         ))
     }
 
-    /// Moves the selected slider of the settings page `steps` steps; nothing on other pages or
-    /// rows.
-    fn step_selected_slider(&mut self, event_loop: &ActiveEventLoop, steps: i32) {
-        if self.input_mode.page() == Page::Settings {
-            let row = self.input_mode.row();
-            self.set_slider(event_loop, row, |slider, value| {
-                slider.stepped(value, steps)
-            });
+    /// Moves the selected slider of the settings page, or the selected row of the shader pack
+    /// page, `steps` steps; nothing on other pages or rows.
+    fn step_selected(&mut self, event_loop: &ActiveEventLoop, steps: i32) {
+        match self.input_mode.page() {
+            Page::Settings => {
+                let row = self.input_mode.row();
+                self.set_slider(event_loop, row, |slider, value| {
+                    slider.stepped(value, steps)
+                });
+            }
+            Page::ShaderPack => {
+                let row = self.input_mode.pack_row();
+                self.step_pack_row(event_loop, row, steps);
+            }
+            Page::Main => {}
         }
     }
 
-    /// Handles a key while the menu is open: Escape closes it (or goes back from the settings
-    /// page), Up/W and Down/S move the selection, Left/A and Right/D move a slider, Enter uses
-    /// the selected button. Everything else is ignored.
+    /// Uses a row of the shader pack page (a click or Enter): the back button goes back, any
+    /// other row moves to its next value.
+    fn use_pack_row(&mut self, event_loop: &ActiveEventLoop, row: usize) {
+        if self.input_mode.is_pack_back(row) {
+            self.change_input_mode(event_loop, |input| input.activate_pack_row(row));
+        } else {
+            self.step_pack_row(event_loop, row, 1);
+        }
+    }
+
+    /// Handles a key while the menu is open: Escape closes it (or goes back a page), Up/W and
+    /// Down/S move the selection, Left/A and Right/D move a slider or change a pack row, Enter
+    /// uses the selected button or row. Everything else is ignored.
     /// The selection keys repeat when held; Escape and Enter act on the press only.
     fn handle_menu_key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, repeat: bool) {
         match code {
@@ -1116,11 +1318,15 @@ impl App {
                 self.change_input_mode(event_loop, InputMode::select_next);
             }
             KeyCode::Enter | KeyCode::NumpadEnter if !repeat => {
-                self.use_menu_button(event_loop, None);
+                if self.input_mode.page() == Page::ShaderPack {
+                    self.use_pack_row(event_loop, self.input_mode.pack_row());
+                } else {
+                    self.use_menu_button(event_loop, None);
+                }
             }
-            // Left and right move the selected slider one step; held keys repeat.
-            KeyCode::ArrowLeft | KeyCode::KeyA => self.step_selected_slider(event_loop, -1),
-            KeyCode::ArrowRight | KeyCode::KeyD => self.step_selected_slider(event_loop, 1),
+            // Left and right move the selected slider or pack row one step; held keys repeat.
+            KeyCode::ArrowLeft | KeyCode::KeyA => self.step_selected(event_loop, -1),
+            KeyCode::ArrowRight | KeyCode::KeyD => self.step_selected(event_loop, 1),
             _ => {}
         }
     }
@@ -1231,6 +1437,8 @@ impl ApplicationHandler for App {
                     self.change_input_mode(event_loop, |input| input.select(button));
                 } else if let Some(row) = self.settings_row_under_cursor() {
                     self.change_input_mode(event_loop, |input| input.select_row(row));
+                } else if let Some(row) = self.pack_row_under_cursor() {
+                    self.change_input_mode(event_loop, |input| input.select_pack_row(row));
                 }
             }
             WindowEvent::MouseInput {
@@ -1250,12 +1458,17 @@ impl ApplicationHandler for App {
                     if input_mode::click_activates(self.controls.just_focused()) {
                         // Both asked first: the click that changes the page must not also
                         // hit what the new page shows under the cursor.
-                        let (button, row) =
-                            (self.button_under_cursor(), self.settings_row_under_cursor());
+                        let (button, row, pack_row) = (
+                            self.button_under_cursor(),
+                            self.settings_row_under_cursor(),
+                            self.pack_row_under_cursor(),
+                        );
                         if let Some(button) = button {
                             self.use_menu_button(event_loop, Some(button));
                         } else if let Some(row) = row {
                             self.click_settings_row(event_loop, row);
+                        } else if let Some(row) = pack_row {
+                            self.use_pack_row(event_loop, row);
                         }
                     }
                 } else {
@@ -1366,6 +1579,22 @@ fn start_mods(mods: &[DiscoveredMod]) -> ModHost {
     host
 }
 
+/// The pack of `packs` that `settings` chooses, if it is available.
+fn active_pack<'a>(
+    packs: &'a [InstalledPack],
+    settings: &PackSettings,
+) -> Option<&'a InstalledPack> {
+    let id = settings.shader_pack.as_deref()?;
+    packs.iter().find(|pack| pack.manifest.id == id)
+}
+
+/// The shader pack choices in the settings file at `path`; none when it is missing.
+fn load_pack_settings(path: &Path) -> PackSettings {
+    std::fs::read_to_string(path)
+        .map(|text| PackSettings::parse(&text))
+        .unwrap_or_default()
+}
+
 /// The renderer's borrowed view of the block textures the content loader built.
 fn texture_layers(textures: &BlockTextures) -> TextureLayers<'_> {
     TextureLayers {
@@ -1389,10 +1618,18 @@ fn main() -> ExitCode {
     };
     // Everything is read before the window opens, so a missing shader or a broken blocks file
     // is reported without flashing one.
+    // A `--pack` with a `pack.json` is a shader pack: it is never stacked, so it cannot
+    // replace the built-in shaders (decision 0021).
+    let resource_packs: Vec<PathBuf> = options
+        .packs
+        .iter()
+        .filter(|root| !packs::is_shader_pack(root))
+        .cloned()
+        .collect();
     let startup = match startup::assemble(
         &startup::mod_dirs(&options.mods),
         packs::built_in_pack(),
-        &options.packs,
+        &resource_packs,
     ) {
         Ok(startup) => startup,
         Err(errors) => {
@@ -1441,7 +1678,8 @@ fn main() -> ExitCode {
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let mods = start_mods(&startup.mods);
-    let mut app = App::new(options, shaders, content, mods);
+    let shader_packs = packs::shader_packs(&packs::built_in_shader_packs_dir(), &options.packs);
+    let mut app = App::new(options, shaders, content, mods, shader_packs);
     let result = event_loop.run_app(&mut app);
     // A slider moved just before the window closed is not lost.
     app.save_settings();

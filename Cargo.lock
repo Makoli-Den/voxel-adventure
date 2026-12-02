@@ -1920,6 +1920,9 @@ version = "0.1.0"
 dependencies = [
  "font8x8",
  "glam",
+ "semver",
+ "serde",
+ "serde_json",
  "vox-content",
  "vox-mods",
  "vox-render",

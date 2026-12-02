@@ -122,8 +122,11 @@ Measured numbers live in [docs/benchmarks.md](../benchmarks.md).
 - **Mods.** A folder with `mod.json`; `vox-mods` finds, orders and runs them. Scripts react to
   block events and write blocks through a world handle, inside a Lua sandbox with budgets. See
   [docs/mod-api.md](../mod-api.md).
-- **Shader packs** are packs that override `core:shaders/*`. The renderer compiles and checks
-  them at start against the pipeline interfaces.
+- **Shader packs** are folders with a `pack.json` (`packs/` or `--pack`), never stacked: the
+  game reads their effects and options, builds a `ShaderPack` and hands it to the renderer,
+  which compiles and checks every stage and skips an effect that cannot run. A plain pack can
+  still override `core:shaders/*` file by file, without fallback. See
+  [docs/shader-packs.md](../shader-packs.md).
 
 ## Glossary
 

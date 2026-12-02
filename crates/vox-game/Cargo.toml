@@ -10,6 +10,9 @@ publish.workspace = true
 [dependencies]
 font8x8 = { version = "0.3.1", default-features = false }
 glam = "0.34.3"
+semver = "1.0.28"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 vox-content = { path = "../vox-content" }
 vox-mods = { path = "../vox-mods" }
 vox-render = { path = "../vox-render" }

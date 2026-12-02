@@ -295,6 +295,9 @@ const fn button_label(button: MenuButton) -> &'static str {
 const SETTINGS_TITLE: &str = "Settings";
 /// The label of the settings page's back button.
 const BACK_LABEL: &str = "Back";
+/// The label of the settings page's button that opens the shader pack page; no longer than the
+/// main page's labels, which set the button width.
+const SHADER_PACKS_LABEL: &str = "Shaders";
 /// Window pixels per font pixel of a slider's label line.
 const SLIDER_LABEL_SCALE: f32 = 2.0;
 /// Width of a slider's track, in window pixels.
@@ -328,13 +331,26 @@ pub struct SettingsLayout {
     pub tracks: [HitBox; SettingsRow::SLIDER_COUNT],
 }
 
-/// The height of the settings page's title, the sliders and the back button together.
+/// The buttons of the settings page, below its sliders.
+const SETTINGS_BUTTON_COUNT: usize = SettingsRow::ALL.len() - SettingsRow::SLIDER_COUNT;
+
+/// The height of the settings page's title, the sliders and the buttons together.
 fn settings_block_height() -> f32 {
     let sliders = SettingsRow::SLIDER_COUNT as f32;
+    let buttons = SETTINGS_BUTTON_COUNT as f32;
     GLYPH_PIXELS as f32 * MENU_TITLE_SCALE
         + MENU_TITLE_GAP
         + sliders * (SLIDER_ROW_HEIGHT + MENU_BUTTON_GAP)
-        + MENU_BUTTON_HEIGHT
+        + buttons * MENU_BUTTON_HEIGHT
+        + (buttons - 1.0) * MENU_BUTTON_GAP
+}
+
+/// The label of a button row of the settings page.
+const fn settings_button_label(row: SettingsRow) -> &'static str {
+    match row {
+        SettingsRow::ShaderPacks => SHADER_PACKS_LABEL,
+        _ => BACK_LABEL,
+    }
 }
 
 /// Where the settings rows are in a window of `width` by `height` pixels.
@@ -345,7 +361,10 @@ pub fn settings_layout(width: u32, height: u32) -> SettingsLayout {
     let slider_x = centred(width, SLIDER_TRACK_WIDTH);
     let label_height = GLYPH_PIXELS as f32 * SLIDER_LABEL_SCALE + SLIDER_LABEL_GAP;
     let slider_y = |index: usize| first_y + index as f32 * (SLIDER_ROW_HEIGHT + MENU_BUTTON_GAP);
-    let back_y = slider_y(SettingsRow::SLIDER_COUNT);
+    let button_y = |index: usize| {
+        slider_y(SettingsRow::SLIDER_COUNT)
+            + (index - SettingsRow::SLIDER_COUNT) as f32 * (MENU_BUTTON_HEIGHT + MENU_BUTTON_GAP)
+    };
     let rows = std::array::from_fn(|index| {
         if index < SettingsRow::SLIDER_COUNT {
             HitBox {
@@ -357,7 +376,7 @@ pub fn settings_layout(width: u32, height: u32) -> SettingsLayout {
         } else {
             HitBox {
                 x: centred(width, MENU_BUTTON_WIDTH),
-                y: back_y,
+                y: button_y(index),
                 width: MENU_BUTTON_WIDTH,
                 height: MENU_BUTTON_HEIGHT,
             }
@@ -458,21 +477,159 @@ pub fn settings_menu(width: u32, height: u32, view: &SettingsView) -> Vec<Overla
             SLIDER_KNOB_COLOR,
         ));
     }
-    let back = layout.rows[SettingsRow::SLIDER_COUNT];
-    let color = if view.selected == SettingsRow::Back {
-        MENU_BUTTON_SELECTED_COLOR
-    } else {
-        MENU_BUTTON_COLOR
-    };
-    rects.push(rect(back.x, back.y, back.width, back.height, color));
-    let label_x = back.x + centred(back.width, text_width(BACK_LABEL, MENU_LABEL_SCALE));
-    let label_y = back.y + centred(back.height, GLYPH_PIXELS as f32 * MENU_LABEL_SCALE);
+    for row in &SettingsRow::ALL[SettingsRow::SLIDER_COUNT..] {
+        let button = layout.rows[row.index()];
+        let color = if view.selected == *row {
+            MENU_BUTTON_SELECTED_COLOR
+        } else {
+            MENU_BUTTON_COLOR
+        };
+        rects.push(rect(button.x, button.y, button.width, button.height, color));
+        let label = settings_button_label(*row);
+        let label_x = button.x + centred(button.width, text_width(label, MENU_LABEL_SCALE));
+        let label_y = button.y + centred(button.height, GLYPH_PIXELS as f32 * MENU_LABEL_SCALE);
+        rects.extend(text_rects_scaled(label, label_x, label_y, MENU_LABEL_SCALE));
+    }
+    rects
+}
+
+/// The title of the shader pack page.
+const PACK_TITLE: &str = "Shader pack";
+/// Width of a row of the shader pack page, in window pixels: as wide as a slider track.
+const PACK_ROW_WIDTH: f32 = SLIDER_TRACK_WIDTH;
+/// Height of a row of the shader pack page, in window pixels.
+const PACK_ROW_HEIGHT: f32 = 32.0;
+/// Space between two rows of the shader pack page, in window pixels.
+const PACK_ROW_GAP: f32 = 8.0;
+/// Space between a row's left edge and its label, in window pixels.
+const PACK_ROW_PADDING: f32 = 12.0;
+/// Window pixels per font pixel of a row's label and of a note.
+const PACK_TEXT_SCALE: f32 = 2.0;
+/// The notes under the rows (skipped effects, refused packs): a warm yellow, so they read as
+/// warnings.
+const NOTE_COLOR: [f32; 4] = [1.0, 0.85, 0.4, 1.0];
+/// The most notes shown; more are cut, the console has them all.
+const MAX_NOTE_LINES: usize = 8;
+/// Marks a note cut to the window's width.
+const ELLIPSIS: &str = "...";
+
+/// What the shader pack page shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackView {
+    /// The label of every row, top to bottom; the back button last.
+    pub rows: Vec<String>,
+    /// The selected row.
+    pub selected: usize,
+    /// Warnings to show under the rows, one per item (only their first line is shown).
+    pub notes: Vec<String>,
+}
+
+/// The notes as drawn in a window `width` pixels wide: the first line of each, cut to the
+/// window with [`ELLIPSIS`], at most [`MAX_NOTE_LINES`].
+fn note_lines(notes: &[String], width: u32) -> Vec<String> {
+    let cell = GLYPH_PIXELS as f32 * PACK_TEXT_SCALE;
+    let fits = ((width as f32 - 2.0 * PANEL_MARGIN) / cell).max(0.0) as usize;
+    notes
+        .iter()
+        .take(MAX_NOTE_LINES)
+        .map(|note| {
+            let first = note.lines().next().unwrap_or_default();
+            if first.chars().count() <= fits {
+                first.to_owned()
+            } else {
+                let kept = fits.saturating_sub(ELLIPSIS.len());
+                first.chars().take(kept).collect::<String>() + ELLIPSIS
+            }
+        })
+        .collect()
+}
+
+/// The height of one note line.
+fn note_line_height() -> f32 {
+    (GLYPH_PIXELS + LINE_GAP_PIXELS) as f32 * PACK_TEXT_SCALE
+}
+
+/// The top of the shader pack page's title: the title, the rows and the notes centred.
+fn pack_top(height: f32, rows: usize, notes: usize) -> f32 {
+    let rows = rows as f32;
+    let mut block = GLYPH_PIXELS as f32 * MENU_TITLE_SCALE
+        + MENU_TITLE_GAP
+        + rows * PACK_ROW_HEIGHT
+        + (rows - 1.0).max(0.0) * PACK_ROW_GAP;
+    if notes > 0 {
+        block += MENU_BUTTON_GAP + notes as f32 * note_line_height();
+    }
+    centred(height, block)
+}
+
+/// The hit box of every row of the shader pack page in a window of `width` by `height` pixels.
+pub fn pack_layout(width: u32, height: u32, view: &PackView) -> Vec<HitBox> {
+    let notes = note_lines(&view.notes, width).len();
+    let (width, height) = (width as f32, height as f32);
+    let first_y = pack_top(height, view.rows.len(), notes)
+        + GLYPH_PIXELS as f32 * MENU_TITLE_SCALE
+        + MENU_TITLE_GAP;
+    (0..view.rows.len())
+        .map(|index| HitBox {
+            x: centred(width, PACK_ROW_WIDTH),
+            y: first_y + index as f32 * (PACK_ROW_HEIGHT + PACK_ROW_GAP),
+            width: PACK_ROW_WIDTH,
+            height: PACK_ROW_HEIGHT,
+        })
+        .collect()
+}
+
+/// The row of the shader pack page under the point `(x, y)`, if any.
+pub fn pack_row_at(rows: &[HitBox], x: f32, y: f32) -> Option<usize> {
+    rows.iter().position(|hit_box| hit_box.contains(x, y))
+}
+
+/// The shader pack page: the dimmed window, the title, a row per label (the selected one
+/// highlighted) and the notes below in [`NOTE_COLOR`].
+pub fn pack_menu(width: u32, height: u32, view: &PackView) -> Vec<OverlayRect> {
+    let rows = pack_layout(width, height, view);
+    let notes = note_lines(&view.notes, width);
+    let (width_px, height_px) = (width as f32, height as f32);
+    let mut rects = vec![rect(0.0, 0.0, width_px, height_px, MENU_DIM_COLOR)];
     rects.extend(text_rects_scaled(
-        BACK_LABEL,
-        label_x,
-        label_y,
-        MENU_LABEL_SCALE,
+        PACK_TITLE,
+        centred(width_px, text_width(PACK_TITLE, MENU_TITLE_SCALE)),
+        pack_top(height_px, view.rows.len(), notes.len()),
+        MENU_TITLE_SCALE,
     ));
+    let label_height = GLYPH_PIXELS as f32 * PACK_TEXT_SCALE;
+    for (index, (label, hit_box)) in view.rows.iter().zip(&rows).enumerate() {
+        let color = if index == view.selected {
+            MENU_BUTTON_SELECTED_COLOR
+        } else {
+            MENU_BUTTON_COLOR
+        };
+        rects.push(rect(
+            hit_box.x,
+            hit_box.y,
+            hit_box.width,
+            hit_box.height,
+            color,
+        ));
+        rects.extend(text_rects_scaled(
+            label,
+            hit_box.x + PACK_ROW_PADDING,
+            hit_box.y + centred(hit_box.height, label_height),
+            PACK_TEXT_SCALE,
+        ));
+    }
+    let below = rows.last().map_or(0.0, |last| last.y + last.height) + MENU_BUTTON_GAP;
+    for (index, note) in notes.iter().enumerate() {
+        let y = below + index as f32 * note_line_height();
+        rects.extend(
+            text_rects_scaled(note, PANEL_MARGIN, y, PACK_TEXT_SCALE)
+                .into_iter()
+                .map(|r| OverlayRect {
+                    color: NOTE_COLOR,
+                    ..r
+                }),
+        );
+    }
     rects
 }
 
@@ -1218,6 +1375,94 @@ mod tests {
             }
         }
         assert!(SETTINGS_TITLE.is_ascii() && BACK_LABEL.is_ascii());
+    }
+
+    #[test]
+    fn the_settings_buttons_are_stacked_below_the_sliders() {
+        let layout = settings_layout(1280, 720);
+        let shader = layout.rows[SettingsRow::ShaderPacks.index()];
+        let back = layout.rows[SettingsRow::Back.index()];
+        assert_eq!(back.y, shader.y + MENU_BUTTON_HEIGHT + MENU_BUTTON_GAP);
+        assert!(text_width(SHADER_PACKS_LABEL, MENU_LABEL_SCALE) < MENU_BUTTON_WIDTH);
+        let rects = settings_menu(1280, 720, &settings_view(SettingsRow::ShaderPacks));
+        assert_eq!(
+            fill_of(&rects, &shader).map(|r| r.color),
+            Some(MENU_BUTTON_SELECTED_COLOR)
+        );
+        assert_eq!(
+            fill_of(&rects, &back).map(|r| r.color),
+            Some(MENU_BUTTON_COLOR)
+        );
+    }
+
+    fn pack_view(notes: Vec<String>) -> PackView {
+        PackView {
+            rows: vec![
+                "Shader pack: test".to_owned(),
+                "Effect sky: on".to_owned(),
+                "Back".to_owned(),
+            ],
+            selected: 1,
+            notes,
+        }
+    }
+
+    #[test]
+    fn the_pack_rows_are_stacked_found_by_the_mouse_and_the_selected_one_is_lit() {
+        let view = pack_view(Vec::new());
+        let rows = pack_layout(1280, 720, &view);
+        assert_eq!(rows.len(), 3);
+        for pair in rows.windows(2) {
+            assert_eq!(pair[1].y, pair[0].y + PACK_ROW_HEIGHT + PACK_ROW_GAP);
+        }
+        for (index, hit_box) in rows.iter().enumerate() {
+            assert_eq!(
+                pack_row_at(&rows, hit_box.x + 1.0, hit_box.y + 1.0),
+                Some(index)
+            );
+        }
+        assert_eq!(pack_row_at(&rows, 0.0, 0.0), None);
+        let rects = pack_menu(1280, 720, &view);
+        assert_eq!(
+            fill_of(&rects, &rows[1]).map(|r| r.color),
+            Some(MENU_BUTTON_SELECTED_COLOR)
+        );
+        assert_eq!(
+            fill_of(&rects, &rows[0]).map(|r| r.color),
+            Some(MENU_BUTTON_COLOR)
+        );
+    }
+
+    #[test]
+    fn notes_show_their_first_line_cut_to_the_window_in_their_colour() {
+        let long = format!("effect `x` skipped: {}\nsecond line", "y".repeat(500));
+        let lines = note_lines(&[long, "short".to_owned()], 640);
+        assert_eq!(lines.len(), 2);
+        let fits =
+            ((640.0 - 2.0 * PANEL_MARGIN) / (GLYPH_PIXELS as f32 * PACK_TEXT_SCALE)) as usize;
+        assert_eq!(lines[0].chars().count(), fits);
+        assert!(lines[0].ends_with(ELLIPSIS) && !lines[0].contains("second"));
+        assert_eq!(lines[1], "short");
+        let many = vec!["n".to_owned(); MAX_NOTE_LINES + 3];
+        assert_eq!(note_lines(&many, 1280).len(), MAX_NOTE_LINES);
+        let rects = pack_menu(1280, 720, &pack_view(vec!["warning".to_owned()]));
+        assert!(rects.iter().any(|r| r.color == NOTE_COLOR));
+        assert!(
+            !pack_menu(1280, 720, &pack_view(Vec::new()))
+                .iter()
+                .any(|r| r.color == NOTE_COLOR)
+        );
+    }
+
+    #[test]
+    fn the_pack_page_is_finite_in_any_window() {
+        for (width, height) in [(0, 0), (1, 1), (1280, 720)] {
+            let view = pack_view(vec!["a note".to_owned()]);
+            for r in pack_menu(width, height, &view) {
+                assert!([r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()));
+            }
+        }
+        assert!(PACK_TITLE.is_ascii() && SHADER_PACKS_LABEL.is_ascii());
     }
 
     #[test]
