@@ -37,6 +37,8 @@ pub struct Gpu {
     timestamp_clock: Option<TimestampClock>,
     /// How large the block texture array may be on this GPU.
     texture_limits: TextureLimits,
+    /// `maxStorageBufferRange`: the most of the mesh pool a shader can address.
+    max_storage_buffer_range: u32,
     /// How chunk draws are submitted, from the optional features the device has.
     draw_path: DrawPath,
     /// The largest image the screen's attachments may have: the smaller of the 2D image and
@@ -112,6 +114,7 @@ impl Gpu {
             memory_properties,
             timestamp_clock,
             texture_limits,
+            max_storage_buffer_range: properties.limits.max_storage_buffer_range,
             draw_path: draw_path(
                 features.multi_draw_indirect == vk::TRUE,
                 features.draw_indirect_first_instance == vk::TRUE,
@@ -172,6 +175,11 @@ impl Gpu {
     /// The largest swapchain, depth or screen target image this GPU can draw into.
     pub fn max_screen_extent(&self) -> vk::Extent2D {
         self.max_screen_extent
+    }
+
+    /// The largest storage buffer range a shader can address, in bytes.
+    pub fn max_storage_buffer_range(&self) -> u32 {
+        self.max_storage_buffer_range
     }
 
     /// How chunk draws are submitted on this GPU.

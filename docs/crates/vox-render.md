@@ -226,7 +226,9 @@ The frustum extraction works unchanged for both.
 host-visible, host-coherent `STORAGE_BUFFER` of `MESH_POOL_BYTES` = 128 MiB (the guaranteed
 `maxStorageBufferRange`; the largest settings measured 32.5 MiB of payload, up to twice that in
 buddy blocks), mapped for its
-whole life. A mesh is a range of 8-byte packed quads in it (`ChunkQuad`: cell x, y, z, width - 1,
+whole life. A device that reports a smaller `maxStorageBufferRange` (against the spec) gets a
+pool shrunk to that limit in whole `MAX_BLOCK_QUADS` blocks (`pool_quads_for_limit`) and a
+warning; not even one block fitting is `RenderError::OutOfMeshMemory` at creation. A mesh is a range of 8-byte packed quads in it (`ChunkQuad`: cell x, y, z, width - 1,
 height - 1, face; texture layer; water depth; see `interface/chunk.rs`), the water quads after
 the face groups, so the meshes at the maximum
 settings (radius 16, horizon 32,768) take 31 to 33 MiB (measured). The vertex shader has no vertex inputs: it reads the quad with

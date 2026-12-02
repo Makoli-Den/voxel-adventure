@@ -104,8 +104,9 @@ window, the renderer and the threads.
 3. **Selection**: number key and wheel steps since the last frame.
 4. **Edit** (`edit`): at most one queued edit, see [Editing](#editing).
 5. **Mod messages** are printed to stderr, tagged with the mod id.
-6. **Render**: `render_frame`, then `stats()`. A `RenderError::DeviceLost` while a shader pack
-   is chosen writes `shader_pack=none` into the settings file at once (see
+6. **Render**: `render_frame`, then `stats()`. A `RenderError::DeviceLost` from any renderer
+   call (frame, mesh upload, shader pack change) ends in `App::fail`, which writes
+   `shader_pack=none` into the settings file at once if a pack is chosen (see
    [Shader packs](#shader-packs)) before the game exits with the error.
 7. **Metrics**: the frame is recorded; the HUD is rebuilt every `REFRESH_INTERVAL` (500 ms).
    With `--route` the first frame of each new route second stores the previous second's line
@@ -300,10 +301,13 @@ Decision 0021; the author reference is [docs/shader-packs.md](../shader-packs.md
   not run), `<option>: <value>` per option, Back, then the notes (yellow, first line of each,
   cut to the window, at most `MAX_NOTE_LINES` 8). Left/Right, a click or Enter change a row
   and apply at once. Only the changed row's key goes into the file (`shader_pack::copy_row`).
-- **Device loss.** `forget_pack_after_device_loss` writes `shader_pack=none` at once if a pack
+- **Pack files.** `read_pack_shader` refuses a shader file larger than `MAX_SHADER_BYTES`
+  (256 KiB) and a path that, once links are resolved, leaves the pack folder.
+- **Device loss.** `App::fail` (every error path; `is_device_lost` decides) calls
+  `forget_pack_after_device_loss`, which writes `shader_pack=none` at once if a pack
   was chosen, so the next start runs the built-in shaders.
 - **Sun.** `DayClock` starts at noon (0.5) and advances by the capped frame time; a day is
-  `day_minutes` real minutes (settings file, default `DEFAULT_DAY_MINUTES` 20, 0 to
+  `day_minutes` real minutes (the clock keeps the time in `f64` and gives the renderer an `f32`; settings file, default `DEFAULT_DAY_MINUTES` 20, 0 to
   `MAX_DAY_MINUTES` 1440, 0 keeps it noon). `sun_direction`: on the +X horizon at 0.25, highest
   at 0.5, on the -X horizon at 0.75, the path leaning `SUN_PATH_TILT` (0.35 rad) towards +Z.
   `Renderer::set_sun` every frame with the camera.
@@ -317,6 +321,7 @@ Decision 0021; the author reference is [docs/shader-packs.md](../shader-packs.md
 | `DEFAULT_HORIZON_BLOCKS` | 4096 | `streaming::lod` |
 | `MAX_HORIZON_BLOCKS` | 32768 | `streaming::lod` |
 | `MAX_LEAVES` | 6000 meshes | `streaming::lod` |
+| `RENDERER_MAX_MESHES` | 8,192 (equal to the renderer's `MAX_MESHES`); the old and new plan of a swap together measured 7,506 | `streaming::lod` |
 | `HORIZON_STEP_BLOCKS` | 256 | `streaming::lod` |
 | `HORIZON_COARSE_FROM_BLOCKS` / `HORIZON_COARSE_STEP_BLOCKS` | 4096 / 1024 | `settings` |
 | `SPLIT_RATIO_PER_RADIUS_CHUNK` | 0.5 (level 1) | `streaming::lod` |
