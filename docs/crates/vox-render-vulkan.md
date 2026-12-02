@@ -50,9 +50,9 @@ is for someone changing the backend.
 and `DepthMode` -> `RenderPass` -> `MeshPool` -> shared index buffer -> `DrawBuffers` ->
 `ChunkSets` (from `chunk::INTERFACE`; sampler and buffers written here) -> chunk `Pipeline`
 (shaders compiled and checked here) -> water `Pipeline` -> overlay `Pipeline` -> `PackSupport`
-(format features, nothing created) -> `Swapchain` (may be `None` if the window has no area) ->
-missing texture uploaded and bound -> `Frames` -> per-image semaphores. No pack objects exist
-until `set_shader_pack`.
+(format features, nothing created) -> `Swapchain` (may be `None` if the window has no area or
+is larger than `Gpu::max_screen_extent`) -> missing texture uploaded and bound -> `Frames` ->
+per-image semaphores. No pack objects exist until `set_shader_pack`.
 
 **Field order is drop order.** `VulkanRenderer` declares its fields so that each object is
 dropped before what it depends on: frames, meshes, overlay, retired buffers, the pack (its

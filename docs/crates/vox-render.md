@@ -48,7 +48,7 @@ outlives the surface.
 | Method | Contract |
 |---|---|
 | `resize(width, height)` | Physical pixels. Only records the size; the swapchain is rebuilt on the next frame. A zero side pauses drawing. |
-| `render_frame()` | Draws and presents one frame (section 3). **Waits** on the fence of the frame slot it reuses, so the CPU is at most `FRAMES_IN_FLIGHT` (2) frames ahead. A swapchain rebuild waits for the device to go idle. Returns `Ok` without drawing while minimized, while the swapchain cannot be rebuilt, or when the image is out of date. **Any error is final: drop the renderer.** A lost GPU is `RenderError::DeviceLost`, so the game can reset the shader pack before it exits. Dropping waits for the GPU and is always safe. |
+| `render_frame()` | Draws and presents one frame (section 3). **Waits** on the fence of the frame slot it reuses, so the CPU is at most `FRAMES_IN_FLIGHT` (2) frames ahead. A swapchain rebuild waits for the device to go idle. Returns `Ok` without drawing while minimized, while the window is larger than the GPU can draw into, while the swapchain cannot be rebuilt, or when the image is out of date. **Any error is final: drop the renderer.** A lost GPU is `RenderError::DeviceLost`, so the game can reset the shader pack before it exits. Dropping waits for the GPU and is always safe. |
 | `device_name()` | The GPU name, or `"unknown GPU"` if the driver reports invalid text. |
 | `set_tile_mesh(tile, &quads, face_quads, water_quads)` | Adds or replaces the mesh of a chunk (`TilePos::chunk(pos)`, level 0) or a level-of-detail tile, given as packed 8-byte quads (`ChunkQuad`) grouped by face in `Face::ALL` order, `face_quads[i]` of each, then `water_quads` water quads (decision 0020; the game passes 0 until the mesher writes them). Cells count **cells** of the tile, `0..=32` per axis at the corners; a cell is `vox_world::cell_extent(level)` blocks per axis (the axes may differ). No quads removes the entry. Copies the quads on the calling thread into a free range of the mesh pool (section 4); the replaced range returns to the pool a few frames later. Waits for the GPU only when the pool is full (then it waits for idle, returns every retired range and tries once more). Errors: `RenderError::InvalidMesh` (`face_quads` plus `water_quads` not adding up to the quads, more than `MAX_MESH_QUADS` = 98,304 quads), `RenderError::OutOfMeshMemory` (no free range even after the wait, or a new tile beyond `MAX_MESHES` = 8,192), or a backend error from the wait. **On error the previous mesh is kept.** |
 | `remove_tile_mesh(tile)` | Removes the mesh if there is one and retires its pool range. Never waits, no driver call. |
@@ -70,7 +70,9 @@ in blocks; overlay in window pixels; fog in blocks from the camera; texture size
 
 1. Return if the window size is zero. If `needs_recreate`, rebuild the swapchain (device wait
    idle, free all retired buffers, recreate the per-image semaphores and the pack's screen
-   targets); return if the surface has no area yet.
+   targets); return if the surface has no area yet or is larger than the GPU can draw into
+   (`Gpu::max_screen_extent`: the smaller of the 2D image and framebuffer limits; the window
+   keeps its last picture until it shrinks).
 2. Take the current slot (`submitted % FRAMES_IN_FLIGHT`) and wait on its fence
    (`NO_TIMEOUT`).
 3. Read the GPU time of the frame that last used this slot, if it was measured.

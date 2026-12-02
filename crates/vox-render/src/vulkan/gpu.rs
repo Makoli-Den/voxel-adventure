@@ -39,6 +39,9 @@ pub struct Gpu {
     texture_limits: TextureLimits,
     /// How chunk draws are submitted, from the optional features the device has.
     draw_path: DrawPath,
+    /// The largest image the screen's attachments may have: the smaller of the 2D image and
+    /// framebuffer limits (4096 on the oldest Vulkan devices).
+    max_screen_extent: vk::Extent2D,
 }
 
 impl Gpu {
@@ -113,6 +116,16 @@ impl Gpu {
                 features.multi_draw_indirect == vk::TRUE,
                 features.draw_indirect_first_instance == vk::TRUE,
             ),
+            max_screen_extent: vk::Extent2D {
+                width: properties
+                    .limits
+                    .max_image_dimension2_d
+                    .min(properties.limits.max_framebuffer_width),
+                height: properties
+                    .limits
+                    .max_image_dimension2_d
+                    .min(properties.limits.max_framebuffer_height),
+            },
         })
     }
 
@@ -154,6 +167,11 @@ impl Gpu {
     /// How large the block texture array may be on this GPU.
     pub fn texture_limits(&self) -> TextureLimits {
         self.texture_limits
+    }
+
+    /// The largest swapchain, depth or screen target image this GPU can draw into.
+    pub fn max_screen_extent(&self) -> vk::Extent2D {
+        self.max_screen_extent
     }
 
     /// How chunk draws are submitted on this GPU.
